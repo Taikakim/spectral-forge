@@ -133,7 +133,7 @@ pub fn forward_fft(frame: &[f32]) -> Vec<Complex<f32>> {
         .iter()
         .enumerate()
         .map(|(i, &s)| {
-            let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (fft_size - 1) as f32).cos());
+            let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / fft_size as f32).cos()); // periodic Hann, matches pipeline
             s * w
         })
         .collect();

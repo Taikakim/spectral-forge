@@ -169,10 +169,7 @@ impl Pipeline {
         let fft_plan  = planner.plan_fft_forward(fft_size);
         let ifft_plan = planner.plan_fft_inverse(fft_size);
 
-        let window: Vec<f32> = (0..fft_size)
-            .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32
-                / (fft_size - 1) as f32).cos()))
-            .collect();
+        let window: Vec<f32> = crate::dsp::utils::hann_periodic(fft_size);
 
         let complex_buf = fft_plan.make_output_vec();
 
@@ -344,10 +341,7 @@ impl Pipeline {
         self.fft_plan  = planner.plan_fft_forward(fft_size);
         self.ifft_plan = planner.plan_fft_inverse(fft_size);
 
-        self.window = (0..fft_size)
-            .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32
-                / (fft_size - 1) as f32).cos()))
-            .collect();
+        self.window = crate::dsp::utils::hann_periodic(fft_size);
         self.complex_buf = self.fft_plan.make_output_vec();
         for buf in &mut self.sc_complex_bufs {
             buf.resize(num_bins, Complex::new(0.0, 0.0));
@@ -1513,10 +1507,7 @@ pub fn process_block_for_test(input: &[f32], _sample_rate: f32) -> Vec<f32> {
     let hop  = FFT_SIZE / OVERLAP;
     let norm = 2.0_f32 / (3.0 * FFT_SIZE as f32);
 
-    let window: Vec<f32> = (0..FFT_SIZE)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32
-            / (FFT_SIZE - 1) as f32).cos()))
-        .collect();
+    let window: Vec<f32> = crate::dsp::utils::hann_periodic(FFT_SIZE);
 
     // Pre-pad by FFT_SIZE zeros to model pipeline latency
     let mut padded = vec![0.0f32; FFT_SIZE + input.len()];

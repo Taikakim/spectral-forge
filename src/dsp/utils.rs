@@ -25,3 +25,16 @@ pub fn ms_to_coeff(ms: f32, sample_rate: f32, hop_size: usize) -> f32 {
     let time_hops = ms * 0.001 * hops_per_sec;
     (-1.0_f32 / time_hops).exp()
 }
+
+/// Periodic Hann window of length `n`: `0.5·(1 − cos(2πi/n))`.
+///
+/// Periodic (denominator `n`), not symmetric (`n − 1`): only the periodic form
+/// satisfies exact constant-overlap-add for Hann² at 4× overlap (sum = 1.5),
+/// which the pipeline's `NORM = 2 / (3·fft_size)` assumes. Allocates — call
+/// only from `new()` / `reset()`, never from the audio path.
+pub fn hann_periodic(n: usize) -> Vec<f32> {
+    // Compute in f64 so the window itself contributes no f32 rounding ripple.
+    (0..n)
+        .map(|i| (0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / n as f64).cos())) as f32)
+        .collect()
+}
