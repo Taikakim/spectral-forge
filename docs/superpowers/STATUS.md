@@ -1,6 +1,6 @@
 # Superpowers plans & specs — implementation status
 
-**Last updated:** 2026-05-04 (Past UX overhaul: per-mode CurveLayout infrastructure shipped + Past as first consumer; UI spec gains §7 internal-range guide and §8 CurveLayout + help-box).
+**Last updated:** 2026-11-21 (catch-up refresh: stabilization sweeps A–F, graph-display correctness, prototyping-scalars, and the module-spec rows that still said DEFERRED after their plans shipped. Code state verified through commit `5903fbf`, 2026-05-09.)
 
 This index is the authoritative status of every plan and design spec under
 `docs/superpowers/`. **Agents: consult this file before following any plan or
@@ -63,6 +63,13 @@ but if the two disagree, this index wins.
 | 2026-04-27-phase-6.1-instantaneous-freq.md | IMPLEMENTED | All 9 tasks merged on `feature/next-gen-modules-plans` (commits `6f37c4a` … `b2e06b2`): per-bin instantaneous frequency infrastructure. New helper `src/dsp/instantaneous_freq.rs` with `principal_argument` (re-export of `plpv::principal_arg`) and `compute_instantaneous_freq(prev, curr, out, sr, hop, fft)` using the standard phase-vocoder deviation formula `IF[k] = k·bin_freq_hz + principal_arg(curr-prev-2π·k·hop/fft) · sr/(hop·2π)`, DC bin pinned to 0 Hz. `ModuleSpec` gains `needs_instantaneous_freq: bool` (default false) — Phase 6+ opt-in. `Pipeline` gains per-channel `if_buffer` and `if_prev_phase: Vec<Vec<f32>>` (sized at `MAX_NUM_BINS`, zeroed by both `clear_state()` and `reset()`); per-block `any_needs_if` scan reuses the existing `slot_types_snap` (no extra lock); per-hop populate inside the StftHelper closure reuses the existing `scratch_curr_phase` PLPV buffer (no per-hop alloc). Roll-forward of `if_prev_phase` after each hop. Cost gated to ~1 wrap + 4 FLOPs/bin/hop/channel × `any_needs_if`; zero-cost when no slot opts in. Tests: `tests/instantaneous_freq.rs` (kernel pure-tone resolution at 1 kHz, DC pin, finite-under-random-phase, ModuleType exhaustive non-IF guard, kernel per-call channel independence) + `tests/instantaneous_freq_pipeline.rs` (stub-module integration via `IfProbe` reads `ctx.instantaneous_freq` through `FxMatrix::process_hop`, both Some and None paths). 5b2 prior infra (`if_offset` cache + `PhaseRotator`) is unrelated and predates this Phase. Unblocks Phase 6.5 Harmony, Phase 6.4 Cepstrum, Phase 6.6 FM/Arp NoteIn. |
 | 2026-05-04-past-module-ux-overhaul.md | IMPLEMENTED | Per-mode CurveLayout infrastructure (UI spec §8) + Past-specific surface: visible curves per mode, mode scalars (Floor/Window/Rate/Dither), module-wide Soft Clip toggle, help-box widget right of matrix. 17 tasks landed across commits 94208ed..a7c8780. |
 | 2026-04-27-phase-5b2-past.md | IMPLEMENTED | All 14 tasks merged: first read-only consumer of the History Buffer. `PastModule` with 5 sub-effect modes (Granular Window selective time-windowed freeze of stable bins, DecaySorter temporal reconstruction via summary-stat sorting with 3 SortKey variants Decay/Stability/Area, Spectral Convolution per-bin self-resonance via current⊗past, Reverse backward read with cumulative `reverse_read_offset: u32`, Stretch phase-coherent variable-rate playback 0.25×–4× via `stretch_read_phase: f64` + xorshift32 hash dither). 5 curves (AMOUNT, TIME, THRESHOLD, SPREAD, MIX). Per-channel state: `reverse_read_offset`, `stretch_read_phase`, `sort_order: Vec<u32>` + `sort_scratch: Vec<Complex<f32>>` (MAX_SORT_BINS=256), `stretch_rng: u32` seeded `0xA5A5_A5A5`. Mode change clears per-channel state via `clear_channel_state()` so cross-mode artefacts don't leak. Shared `PhaseRotator` (1024-entry sin/cos LUT, `src/dsp/phase.rs`) and `if_offset[k]` cache (filled per-hop in `Pipeline::process` after analysis FFT, exposed on `ModuleContext`) ship with this phase as Stretch is the first consumer; Future and Punch will reuse them. Per-slot persistence via `Arc<Mutex<[PastMode; 9]>>` + `Arc<Mutex<[SortKey; 9]>>` (matches `slot_life_mode` family); FxMatrix dispatch via `set_past_modes` + `set_past_sort_keys` (both `try_lock`-once). Dedicated `editor/past_popup.rs` (egui temp-data pattern, mirrors `life_popup.rs`) — UX deviation: stays open after mode-click so user can also pick the SortKey for DecaySorter in one trip; only Close button dismisses; popup re-reads `mode_now` after the mode loop to avoid one-frame flicker on DecaySorter transitions. Calibration uses shared `ProbeSnapshot` extended with 5 Past fields (`past_amount_pct` clamped to [0..1] before *100 mirroring module convention, `past_time_seconds` = TIME × `capacity_frames × hop_size`, `past_active_mode_idx`, `past_history_frames_used`, `past_sort_key_idx`) populated as a single struct-literal after the history early-return; `last_probe()` is a one-line override. Pipeline integration smoke test in `tests/past_pipeline.rs` (200 hops × 5 modes × 3 sort keys = 15 combos × 2 channels × 1025 bins, all bins seeded with low-level rotating noise so threshold=0.0 exercises every kernel body, asserts finite + norm < 100). Calibration test in `tests/calibration.rs::past_probe_reports_active_mode_after_dispatch` (Reverse mode end-to-end via real HistoryBuffer); test gated behind `[[test]] required-features = ["probe"]`, matching the `calibration_roundtrip` / `bin_physics_pipeline` pattern. |
+| 2026-04-27-next-gen-modules-master-plan.md | REFERENCE | Index over the Phase 1–7 sub-plans + parking lot. Not itself implementable. Phases 1–6 IMPLEMENTED; Phase 7 research-blocked. |
+| 2026-04-27-phase-7-heavy-research.md | PLANNED (RESEARCH-BLOCKED) | Umbrella only: 7.1 Geometry Wavefield, 7.2 Persistent Homology (both gated on research prompts #12/#13), 7.3 Harmony FM Replicator (design-incomplete), 7.4 `wgpu` GPU path (conditional). Do NOT write sub-plans before the research deliverables land. |
+| 2026-05-05-curve-display-axis-config.md | IMPLEMENTED | Config-driven Y-axis (`y_log`/`y_min`/`y_max` from `CurveDisplayConfig`) + log threshold formula at display idx 9. Checkboxes in the file were never ticked; landed 2026-05-05 (`2efcb52` … `b4a2e47`). |
+| 2026-05-05-graph-display-correctness.md | IMPLEMENTED | Axis-aware lerp, offset_fn anchors, per-mode `active_layout` for all multi-mode modules, `tests/curve_calibration_matrix.rs` WYSIWYG matrix. Landed 2026-05-05; last deferred calibration entry closed 2026-05-08 (`5d275eb`). Checkboxes never ticked. |
+| 2026-05-06-stabilization-sweep.md | IMPLEMENTED | Sub-project A: routing GUI→param fix, master soft clipper + toggle, PLPV smearing fix (final shape = per-hop phase wrap, see `specs/2026-05-06-phase-handling.md`, NOT the periodic reset in the plan). Tracker: `2026-05-06-stabilization-backlog.md`. |
+| 2026-05-07-stabilization-sweep-bc.md | IMPLEMENTED | Sub-projects B+C: module-switch state reset, inline PAST modes, `natural_at_max` default offsets, off-rect node indicator. |
+| 2026-05-09-prototyping-exposable-scalars.md | IMPLEMENTED | Tasks 0–6 landed (`e1357aa` … `5903fbf`): Contrast THRESHOLD bypass floor + Temporal/Tilt modes, Life/Kinetics/Circuit/Modulate scalars (dev-build-gated UI), PhaseSmear `PHASE_RANGE` curve. The plan's final full-regression/bundle step was not re-verified when this row was written. |
 
 ## Design specs (`docs/superpowers/specs/`)
 
@@ -71,20 +78,37 @@ but if the two disagree, this index wins.
 | 2026-04-12-spectral-forge-design.md | IMPLEMENTED | Foundational; superseded in places by the modular architecture spec. |
 | 2026-04-19-modular-architecture-design.md | IMPLEMENTED | Authoritative for slot/matrix/module architecture. |
 | 2026-04-21-automation-presets-design.md | IMPLEMENTED | |
-| 2026-04-21-bin-physics-infrastructure.md | SUPERSEDED | Replaced by plan `2026-04-27-phase-3-bin-physics.md`. The seven physics-driven module specs below remain DEFERRED pending their full implementations (Phase 5+); the BinPhysics dependency itself is now satisfied. |
-| 2026-04-21-circuit-module.md | DEFERRED | Depends on BinPhysics. |
+| 2026-04-21-bin-physics-infrastructure.md | SUPERSEDED | Replaced by plan `2026-04-27-phase-3-bin-physics.md`. The physics-driven module specs below have since shipped via the Phase 2–6 plans. |
+| 2026-04-21-circuit-module.md | IMPLEMENTED | Implemented by Phase 2g (`2026-04-27-phase-2g-circuit-light.md`, 3 light modes) + Phase 5c (`…-phase-5c-full-circuit.md`, 10 modes). Read the plans + code, not this spec, for current behaviour. |
 | 2026-04-21-dynamic-automation-naming.md | DEFERRED | Explicitly deferred at design time. |
-| 2026-04-21-harmony-module.md | DEFERRED | Depends on BinPhysics + instantaneous-frequency infra. |
-| 2026-04-21-kinetics-module.md | DEFERRED | Depends on BinPhysics. |
-| 2026-04-21-life-module.md | DEFERRED | Depends on BinPhysics. |
+| 2026-04-21-harmony-module.md | IMPLEMENTED | Implemented by Phase 6.5 (`2026-04-27-phase-6.5-harmony-module.md`, 8 sub-effects). FM Replicator is NOT part of v1 — see Phase 7.3. |
+| 2026-04-21-kinetics-module.md | IMPLEMENTED | Implemented by Phase 5b.3 (`2026-04-27-phase-5b3-kinetics.md`, 8 modes). |
+| 2026-04-21-life-module.md | IMPLEMENTED | Implemented by Phase 5a (`2026-04-27-phase-5a-life.md`); plan extended the design with 4 extra modes. |
 | 2026-04-21-matrix-amp-nodes.md | IMPLEMENTED | Implemented by Phase 2a plan `2026-04-27-phase-2a-matrix-amp-nodes.md`. |
-| 2026-04-21-modulate-module.md | DEFERRED | Depends on BinPhysics + instantaneous-frequency infra. |
+| 2026-04-21-modulate-module.md | IMPLEMENTED | Implemented by Phase 2f (light kernels), 5b.4 (Gravity Phaser + PLL Tear retrofit) and 6.6 (FM Network). |
 | 2026-04-21-past-module.md | IMPLEMENTED | Implemented by Phase 5b.2 plan `2026-04-27-phase-5b2-past.md`. The shipped module diverges from this spec in places (5 modes, single-button popup UX); read the plan + code, not this spec, for current behaviour. |
-| 2026-04-21-rhythm-module.md | DEFERRED | Depends on BinPhysics + host-BPM-sync infra. |
+| 2026-04-21-rhythm-module.md | IMPLEMENTED | Implemented by Phase 2d (`2026-04-27-phase-2d-rhythm.md`); host BPM sync landed there. |
 | 2026-04-21-sidechain-refactor-design.md | IMPLEMENTED | |
 | 2026-04-23-ui-parameter-spec-design.md | IMPLEMENTED | **Authoritative source of truth for UI parameter display.** Includes addenda §2.3 / §3.4 / §4.4 merged from calibration-audit T10. |
 | 2026-04-24-calibration-audit-design.md | IMPLEMENTED | Paired with plan `2026-04-24-calibration-audit.md`; all 11 tasks merged. |
 | 2026-05-04-past-module-ux-design.md | IMPLEMENTED | Spec for Past UX overhaul; first per-module spec consuming `CurveLayout`. |
+| 2026-05-05-graph-display-correctness.md | IMPLEMENTED | Audit + recalibration spec; paired with the plan of the same name. |
+| 2026-05-05-graph-display-audit-table.md | IMPLEMENTED | Frozen snapshot of calibration state; `tests/curve_calibration_matrix.rs` is the live guard. |
+| 2026-05-06-phase-handling.md | IMPLEMENTED (LIVING) | **Authoritative for all spectral-phase code** (PLPV, Freeze, Modulate, PhaseSmear): wrap invariant, complex-blend rule, unwrap kernel contract. Read before touching phase. |
+| 2026-05-06-stabilization-sweep.md | IMPLEMENTED | Sub-project A design. Its Phase 4 fix (periodic reset) was superseded by the wrap-invariant approach in the phase-handling spec. |
+| 2026-05-07-stabilization-sweep-bc-design.md | IMPLEMENTED | Sub-projects B+C design. |
+| 2026-05-09-prototyping-exposable-scalars-design.md | IMPLEMENTED | Per-module scalar structs with `safe_default()` bit-identical to prior behaviour (§8 invariant). |
+
+---
+
+## Other living docs under `docs/superpowers/`
+
+| Doc | Status | Notes |
+|-----|--------|-------|
+| 2026-05-06-stabilization-backlog.md | CLOSED | Persistent issue tracker; all 18 issues and sub-projects A–F done as of 2026-05-08. Kept for history + dev-install facts. |
+| 2026-05-06-phase-1-diagnostics.md | HISTORICAL | Diagnostic report that located the routing and PLPV-smear bugs. |
+| 2026-05-08-prototyping-exposable-params.md | REFERENCE | Per-module hidden-constants audit. Still lists **Harmonic as a passthrough placeholder** (no curves, no DSP) — open design question: implement or drop from `ASSIGNABLE`. |
+| ideas/ | IDEAS | Unplanned notes (e.g. `full-range-spectrum-toggle.md`). Not commitments. |
 
 ---
 
