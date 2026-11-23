@@ -7,9 +7,11 @@
 
 use num_complex::Complex;
 
+use super::sc_ring::ScPartialRing;
 use super::tracker::PartialTracker;
-use super::types::{Partial, TrackerConfig};
+use super::types::{Partial, ScTrackMode, TrackerConfig};
 use crate::dsp::modules::{module_spec, ModuleType};
+use crate::dsp::pipeline::MAX_NUM_BINS;
 
 /// True when the main-input tracker must run this block: any slot's spec asks for
 /// partials, or the (dev) overlay is visible.
@@ -20,9 +22,13 @@ pub fn partials_gate(slot_types: &[ModuleType; 9], overlay_active: bool) -> bool
 /// Two main-input trackers (L/R or M/S channels 0/1) and two sidechain trackers.
 pub struct PartialTrackerBank {
     main: [PartialTracker; 2],
-    // Sidechain trackers are driven by the pipeline from Task 4 on.
-    #[allow(dead_code)]
+    /// Sidechain trackers: Mono uses `sc[0]` on the mid; Stereo uses `sc[ch]` per channel.
     sc: [PartialTracker; 2],
+    /// This block's sidechain partial frames, read back by main hop index.
+    sc_ring: ScPartialRing,
+    /// Complex mid scratch for Mono sidechain tracking.
+    mid_scratch: Vec<Complex<f32>>,
+    sc_mode: ScTrackMode,
     sample_rate: f32,
     fft_size: usize,
     was_active_main: bool,
@@ -41,6 +47,9 @@ impl PartialTrackerBank {
         Self {
             main: [PartialTracker::new(), PartialTracker::new()],
             sc: [PartialTracker::new(), PartialTracker::new()],
+            sc_ring: ScPartialRing::new(),
+            mid_scratch: vec![Complex::new(0.0, 0.0); MAX_NUM_BINS],
+            sc_mode: ScTrackMode::Mono,
             sample_rate: 48_000.0,
             fft_size: 2048,
             was_active_main: false,
@@ -55,11 +64,13 @@ impl PartialTrackerBank {
         for t in self.main.iter_mut().chain(self.sc.iter_mut()) {
             t.reset(sample_rate, fft_size);
         }
+        self.sc_ring.clear();
     }
 
     /// Call once per block before any hop. A rising edge (false -> true) of either
-    /// activity flag resets the trackers it governs.
+    /// activity flag resets the trackers it governs. Also clears the sidechain ring.
     pub fn begin_block(&mut self, main_active: bool, sc_active: bool) {
+        self.sc_ring.clear();
         if main_active && !self.was_active_main {
             for t in self.main.iter_mut() {
                 t.reset(self.sample_rate, self.fft_size);
@@ -87,5 +98,50 @@ impl PartialTrackerBank {
     /// The partials of main-input tracker `ch` from its last hop.
     pub fn main_partials(&self, ch: usize) -> &[Partial] {
         self.main[ch.min(1)].partials()
+    }
+
+    /// Switching Mono <-> Stereo restarts the sidechain trackers (their tracks mean
+    /// different signals in the two modes). Never allocates.
+    fn sync_sc_mode(&mut self, mode: ScTrackMode) {
+        if mode != self.sc_mode {
+            self.sc_mode = mode;
+            for t in self.sc.iter_mut() {
+                t.reset(self.sample_rate, self.fft_size);
+            }
+        }
+    }
+
+    /// Stereo mode: tracks sidechain channel `ch` (clamped to 0..=1) and pushes its frame
+    /// into the ring. Call once per hop per channel, in channel order.
+    pub fn process_sc(&mut self, ch: usize, bins: &[Complex<f32>], cfg: &TrackerConfig) {
+        self.sync_sc_mode(cfg.sc_mode);
+        let ch = ch.min(1);
+        let out = self.sc[ch].process_hop(bins, cfg);
+        self.sc_ring.push(ch, out);
+    }
+
+    /// Mono mode: tracks the complex mid `(L+R)/sqrt(2)` with sidechain tracker 0 and
+    /// pushes the same frame as both channel 0 and channel 1. Call once per hop, after
+    /// both channels' FFTs are available.
+    pub fn process_sc_mono(&mut self, l: &[Complex<f32>], r: &[Complex<f32>], cfg: &TrackerConfig) {
+        self.sync_sc_mode(cfg.sc_mode);
+        let n = l.len().min(r.len()).min(self.mid_scratch.len());
+        for k in 0..n {
+            self.mid_scratch[k] = (l[k] + r[k]) * std::f32::consts::FRAC_1_SQRT_2;
+        }
+        let out = self.sc[0].process_hop(&self.mid_scratch[..n], cfg);
+        self.sc_ring.push(0, out);
+        self.sc_ring.push(1, out);
+    }
+
+    /// Sidechain partials of hop `hop_in_block` for pipeline channel `ch`. The hop index
+    /// clamps to the last stored frame; empty when no sidechain tracking ran this block.
+    pub fn sc_frame(&self, hop_in_block: usize, ch: usize) -> &[Partial] {
+        self.sc_ring.frame(hop_in_block, ch)
+    }
+
+    /// Number of sidechain hops stored this block.
+    pub fn sc_len(&self) -> usize {
+        self.sc_ring.len()
     }
 }

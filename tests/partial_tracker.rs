@@ -523,3 +523,195 @@ fn capacity_holds() {
     }
 }
 
+
+// ── Task 4: sidechain trackers ──────────────────────────────────────────────
+
+use spectral_forge::dsp::partial_tracker::{PartialTrackerBank, ScPartialRing, ScTrackMode};
+
+fn mk_partial(id: u32) -> Partial {
+    Partial {
+        id,
+        freq_hz: 100.0 * (id + 1) as f32,
+        amp: 0.5,
+        slope_hz_s: 0.0,
+        age: id,
+        state: PartialState::Active,
+        noisiness: 0.0,
+        low_k: 0,
+        high_k: 0,
+    }
+}
+
+#[test]
+fn sc_ring_frames_in_order() {
+    let mut ring = ScPartialRing::new();
+    assert_eq!(ring.len(), 0);
+    assert!(ring.frame(0, 0).is_empty());
+    assert!(ring.frame(7, 1).is_empty());
+    for i in 0..4u32 {
+        let frame: Vec<Partial> = (0..=i).map(|j| mk_partial(10 * i + j)).collect();
+        ring.push(0, &frame);
+        ring.push(1, &frame[..1]);
+    }
+    assert_eq!(ring.len(), 4);
+    for i in 0..4usize {
+        let f = ring.frame(i, 0);
+        assert_eq!(f.len(), i + 1);
+        assert_eq!(f[0].id, 10 * i as u32);
+        assert_eq!(ring.frame(i, 1).len(), 1);
+    }
+    // Clamps past the end to the last frame.
+    assert_eq!(ring.frame(99, 0).len(), 4);
+    assert_eq!(ring.frame(99, 0)[0].id, 30);
+    ring.clear();
+    assert_eq!(ring.len(), 0);
+    assert!(ring.frame(0, 0).is_empty());
+    // Capacity overflow drops frames instead of allocating (release builds only: the
+    // overflow trips a debug_assert).
+    #[cfg(not(debug_assertions))]
+    {
+        for _ in 0..200 {
+            ring.push(0, &[mk_partial(1)]);
+        }
+        assert_eq!(ring.len(), spectral_forge::dsp::partial_tracker::SC_RING_HOPS);
+    }
+}
+
+#[test]
+fn sc_tracking_matches_main_on_same_signal() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let sig: Vec<f32> = sine(440.0, sr as f64, 0.4, n * 14)
+        .iter()
+        .zip(sine(1320.0, sr as f64, 0.2, n * 14))
+        .map(|(a, b)| a + b)
+        .collect();
+    let frames = common::stft_frames(&sig, n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    let mut stereo = cfg;
+    stereo.sc_mode = ScTrackMode::Stereo;
+    for (i, fr) in frames.iter().enumerate() {
+        bank.begin_block(true, true);
+        let main = bank.process_main(0, fr, &cfg).to_vec();
+        bank.process_sc(0, fr, &stereo);
+        let sc = bank.sc_frame(0, 0);
+        assert_eq!(main.len(), sc.len(), "hop {i}");
+        for (a, b) in main.iter().zip(sc) {
+            assert_eq!(a.id, b.id, "hop {i}");
+            assert_eq!(a.freq_hz, b.freq_hz, "hop {i}");
+            assert_eq!(a.amp, b.amp, "hop {i}");
+        }
+    }
+    assert_eq!(bank.sc_frame(0, 0).len(), 2);
+}
+
+/// Both sidechain channels' FFT frames for L = 440 Hz, R = 660 Hz.
+fn lr_frames(sr: f32, n: usize, hops: usize) -> (Vec<Vec<num_complex::Complex<f32>>>, Vec<Vec<num_complex::Complex<f32>>>) {
+    let len = n + (hops - 1) * n / 4;
+    (
+        common::stft_frames(&sine(440.0, sr as f64, 0.4, len), n),
+        common::stft_frames(&sine(660.0, sr as f64, 0.4, len), n),
+    )
+}
+
+fn has_near(p: &[Partial], f: f32) -> bool {
+    p.iter().any(|p| (p.freq_hz - f).abs() < 8.0)
+}
+
+#[test]
+fn sc_mono_feeds_both_channels() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let (l, r) = lr_frames(sr, n, 12);
+    let mono = TrackerConfig::default();
+    let mut stereo = mono;
+    stereo.sc_mode = ScTrackMode::Stereo;
+
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    for (fl, fr) in l.iter().zip(&r) {
+        bank.begin_block(true, true);
+        bank.process_sc_mono(fl, fr, &mono);
+    }
+    let (a, b) = (bank.sc_frame(0, 0), bank.sc_frame(0, 1));
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!((x.id, x.freq_hz, x.amp), (y.id, y.freq_hz, y.amp));
+    }
+    assert!(has_near(a, 440.0) && has_near(a, 660.0), "mono mid holds both: {a:?}");
+
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    // Mono-mode default start means the first Stereo call resets once; fine.
+    for (fl, fr) in l.iter().zip(&r) {
+        bank.begin_block(true, true);
+        bank.process_sc(0, fl, &stereo);
+        bank.process_sc(1, fr, &stereo);
+    }
+    let (a, b) = (bank.sc_frame(0, 0), bank.sc_frame(0, 1));
+    assert!(has_near(a, 440.0) && !has_near(a, 660.0), "ch0 only 440: {a:?}");
+    assert!(has_near(b, 660.0) && !has_near(b, 440.0), "ch1 only 660: {b:?}");
+}
+
+#[test]
+fn sc_mode_switch_resets() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let (l, r) = lr_frames(sr, n, 12);
+    let mono = TrackerConfig::default();
+    let mut stereo = mono;
+    stereo.sc_mode = ScTrackMode::Stereo;
+
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    for i in 0..10 {
+        bank.begin_block(true, true);
+        bank.process_sc_mono(&l[i], &r[i], &mono);
+    }
+    let before = bank.sc_frame(0, 0).to_vec();
+    assert!(before.iter().any(|p| p.age >= 5), "tracks matured: {before:?}");
+
+    bank.begin_block(true, true);
+    bank.process_sc(0, &l[10], &stereo);
+    bank.process_sc(1, &r[10], &stereo);
+    for ch in 0..2 {
+        let f = bank.sc_frame(0, ch);
+        assert_eq!(f.len(), 1, "ch {ch}: {f:?}");
+        assert_eq!(f[0].id, 0, "ids restart");
+        assert_eq!(f[0].age, 0);
+        assert!(f.iter().all(|p| p.state != PartialState::Coasting));
+    }
+}
+
+#[test]
+fn sc_silent_or_absent_is_empty() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+
+    // Absent: no aux means the sidechain trackers never run; the ring stays empty.
+    bank.begin_block(true, false);
+    assert!(bank.sc_frame(0, 0).is_empty());
+    assert!(bank.sc_frame(3, 1).is_empty());
+    assert_eq!(bank.sc_len(), 0);
+
+    // Signal, then silence: empty within coast + fade + 1 hops.
+    let tone = common::stft_frames(&sine(440.0, sr as f64, 0.4, n * 12), n);
+    for fr in &tone {
+        bank.begin_block(true, true);
+        bank.process_sc_mono(fr, fr, &cfg);
+    }
+    assert!(!bank.sc_frame(0, 0).is_empty());
+    let silent = vec![num_complex::Complex::new(0.0f32, 0.0); n / 2 + 1];
+    let budget = (cfg.coast_hops + cfg.fade_hops + 1) as usize;
+    for _ in 0..budget {
+        bank.begin_block(true, true);
+        bank.process_sc_mono(&silent, &silent, &cfg);
+    }
+    assert!(bank.sc_frame(0, 0).is_empty(), "{:?}", bank.sc_frame(0, 0));
+    assert!(bank.sc_frame(0, 1).is_empty());
+
+    // The ring clears at each block start.
+    bank.begin_block(true, true);
+    assert_eq!(bank.sc_len(), 0);
+}

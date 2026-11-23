@@ -4,6 +4,7 @@
 pub mod bank;
 pub mod freq_est;
 pub mod kalman;
+pub mod sc_ring;
 pub mod tracker;
 pub mod types;
 
@@ -11,4 +12,5 @@ pub use bank::{partials_gate, PartialTrackerBank};
 pub use freq_est::{bin_if_hz, estimate_freq, parabolic_peak};
 pub use kalman::Kalman2;
 pub use tracker::PartialTracker;
-pub use types::{Partial, PartialState, TrackerConfig, MAX_TRACKS};
+pub use sc_ring::{ScPartialRing, SC_RING_HOPS};
+pub use types::{Partial, PartialState, ScTrackMode, TrackerConfig, MAX_TRACKS};

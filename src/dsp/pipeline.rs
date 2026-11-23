@@ -573,6 +573,16 @@ impl Pipeline {
             }
         }
 
+        // Partial tracker gate. The overlay flag arrives with the dev overlay; until
+        // then only slot specs can demand partials. Computed before the sidechain pass
+        // because the sidechain trackers run inside it. `begin_block` resets the trackers
+        // on a rising edge so stale tracks never survive a gap, and clears the sidechain
+        // partial ring. Sidechain tracking needs the gate AND an aux input.
+        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, false);
+        let sc_has_aux = aux.inputs.get(0).map(|a| a.samples() > 0).unwrap_or(false);
+        let sc_track = any_needs_partials && sc_has_aux;
+        self.partial_bank.begin_block(any_needs_partials, sc_track);
+
         // ── Process single stereo sidechain input ──
         let mut sc_active = false;
         {
@@ -594,6 +604,8 @@ impl Pipeline {
                 let sc_complex_bufs = &mut self.sc_complex_bufs;
                 let sc_env_states = &mut self.sc_env_states;
                 let sc_envelopes  = &mut self.sc_envelopes;
+                let sc_bank       = &mut self.partial_bank;
+                let sc_tracker_cfg = self.tracker_cfg;
 
                 self.sc_stft.process_overlap_add(&mut aux.inputs[0], OVERLAP, |channel, block| {
                     for (s, &w) in block.iter_mut().zip(window.iter()) {
@@ -601,6 +613,25 @@ impl Pipeline {
                     }
                     crate::dsp::guard::sanitize(block);
                     fft_plan.process(block, &mut sc_complex_bufs[channel]).unwrap();
+
+                    // Sidechain partial tracking. Stereo tracks each channel as it arrives;
+                    // Mono needs both, so it waits for the L/R-complete branch.
+                    if sc_track {
+                        match sc_tracker_cfg.sc_mode {
+                            crate::dsp::partial_tracker::ScTrackMode::Stereo => {
+                                sc_bank.process_sc(channel, &sc_complex_bufs[channel], &sc_tracker_cfg);
+                            }
+                            crate::dsp::partial_tracker::ScTrackMode::Mono => {
+                                if channel == 1 {
+                                    sc_bank.process_sc_mono(
+                                        &sc_complex_bufs[0],
+                                        &sc_complex_bufs[1],
+                                        &sc_tracker_cfg,
+                                    );
+                                }
+                            }
+                        }
+                    }
 
                     // Only run envelope update on the second channel, once we have both L and R in sc_complex_bufs.
                     if channel == 1 {
@@ -1098,12 +1129,6 @@ impl Pipeline {
             .any(|&ty| crate::dsp::modules::module_spec(ty).needs_harmonic_groups);
         if any_needs_groups { any_needs_if = true; }
 
-        // Partial tracker gate. The overlay flag arrives with the dev overlay; until
-        // then only slot specs can demand partials. `begin_block` resets the trackers
-        // on a rising edge so stale tracks never survive a gap.
-        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, false);
-        self.partial_bank.begin_block(any_needs_partials, false);
-
         // Reborrow fields as locals so the closure can capture them without
         // conflicting with the &mut self.stft borrow inside process_overlap_add.
         let fft_plan  = self.fft_plan.clone();
@@ -1136,6 +1161,8 @@ impl Pipeline {
         let sample_rate              = self.sample_rate;
         let pending_hop_frames       = &mut self.pending_hop_frames;
         let mut pending_hops: usize  = 0;
+        // Per-channel hop index within this block; main hop i reads sidechain frame i.
+        let mut sc_hop_idx: [usize; 2] = [0; 2];
         let stft_num_channels        = self.stft.num_channels();
         // NOTE: do NOT pre-zero spectrum_buf / suppression_buf at block start.
         // At small host buffer sizes, blocks frequently contain zero hops
@@ -1335,6 +1362,9 @@ impl Pipeline {
             if any_needs_partials {
                 partial_bank_ref.process_main(ch, &complex_buf[..num_bins], tracker_cfg_ref);
                 hop_ctx.partials = Some(partial_bank_ref.main_partials(ch));
+                // Sidechain partials for the same hop (empty when there is no aux input).
+                hop_ctx.sc_partials = Some(partial_bank_ref.sc_frame(sc_hop_idx[ch], ch));
+                sc_hop_idx[ch] += 1;
             }
 
             // Run all modules through the fx_matrix slot chain.
@@ -1385,6 +1415,17 @@ impl Pipeline {
                 *s *= w * norm * output_linear;
             }
         });
+
+        // Both STFTs use latency 0 and the same N, so they complete the same number of
+        // hops per block, and main hop i read sidechain frame i. If the aux input appeared
+        // after the main STFT was already mid-hop, the sidechain STFT started out of phase
+        // and a block can differ by one hop (the lookup clamps), so allow a slack of 1.
+        debug_assert!(
+            !sc_track || self.partial_bank.sc_len().abs_diff(sc_hop_idx[0]) <= 1,
+            "sidechain partial frames ({}) out of step with main hops ({})",
+            self.partial_bank.sc_len(),
+            sc_hop_idx[0],
+        );
 
         // Drain pending hop frames into history after the StftHelper closure.
         // Multi-hop blocks (block_size > hop_size) overwrite the pad each iteration,

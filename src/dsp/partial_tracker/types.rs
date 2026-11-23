@@ -40,6 +40,16 @@ pub struct Partial {
     pub high_k: u32,
 }
 
+/// How the sidechain input is turned into partials.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScTrackMode {
+    /// Track the complex mid `(L+R)/sqrt(2)` once; both pipeline channels read it.
+    #[default]
+    Mono,
+    /// Track sidechain L and R separately; pipeline channel `ch` reads sidechain channel `ch`.
+    Stereo,
+}
+
 /// Tracker tunables (dev controls, not automatable plugin params).
 #[derive(Clone, Copy, Debug)]
 pub struct TrackerConfig {
@@ -57,6 +67,8 @@ pub struct TrackerConfig {
     pub coast_hops: u32,
     /// Hops over which birth/death amplitude fades run.
     pub fade_hops: u32,
+    /// Sidechain tracking mode (ignored by the main-input trackers).
+    pub sc_mode: ScTrackMode,
 }
 
 impl Default for TrackerConfig {
@@ -69,6 +81,7 @@ impl Default for TrackerConfig {
             gate_rel: 0.03,
             coast_hops: 2,
             fade_hops: 2,
+            sc_mode: ScTrackMode::Mono,
         }
     }
 }
