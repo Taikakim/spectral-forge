@@ -52,6 +52,9 @@ required-features = ["probe"]
 
 [dev-dependencies]
 approx = "0.5"
+# Same source as nih_plug's `assert_process_allocs` dependency, so the test binary shares
+# the global `AllocDisabler` nih_plug installs in debug builds (tests/partial_tracker_alloc.rs).
+assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }
 tempfile = "3"
 
 [profile.release]

@@ -1,0 +1,97 @@
+//! `PartialTracker::process_hop` must not allocate (audio-thread rule).
+//!
+//! In debug builds nih_plug (`assert_process_allocs`) installs
+//! `assert_no_alloc::AllocDisabler` as the global allocator, so this binary
+//! cannot install its own: the hops run inside `assert_no_alloc`, and any
+//! allocation aborts the test binary. In release builds there is no such
+//! allocator, so this binary installs a counting one instead.
+
+mod common;
+
+use spectral_forge::dsp::partial_tracker::{PartialTracker, TrackerConfig};
+
+#[cfg(not(debug_assertions))]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Counting;
+    pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        pub static ON: Cell<bool> = const { Cell::new(false) };
+    }
+    fn tick() {
+        if ON.with(|c| c.get()) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            tick();
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            tick();
+            System.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, s: usize) -> *mut u8 {
+            tick();
+            System.realloc(p, l, s)
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    /// Runs `f` and returns the number of (de)allocations it made on this thread.
+    pub fn count<F: FnOnce()>(f: F) -> usize {
+        let before = ALLOCS.load(Ordering::Relaxed);
+        ON.with(|c| c.set(true));
+        f();
+        ON.with(|c| c.set(false));
+        ALLOCS.load(Ordering::Relaxed) - before
+    }
+}
+
+#[cfg(debug_assertions)]
+fn allocs_in<F: FnOnce()>(f: F) -> usize {
+    // Aborts the process on any (de)allocation inside `f`.
+    assert_no_alloc::assert_no_alloc(f);
+    0
+}
+
+#[cfg(not(debug_assertions))]
+fn allocs_in<F: FnOnce()>(f: F) -> usize {
+    counting::count(f)
+}
+
+#[test]
+fn process_hop_does_not_allocate() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let len = (n / 4) * 203 + n;
+    // Noise (−20 dBFS RMS) plus a 0 dBFS 1 kHz sine, as in noise_chatter_bounded.
+    let mut s = 12345u32;
+    let a = 0.1 * 3.0f32.sqrt();
+    let sig: Vec<f32> = (0..len)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            a * (2.0 * (s as f32 / u32::MAX as f32) - 1.0)
+                + (std::f32::consts::TAU * 1000.0 * i as f32 / sr).sin()
+        })
+        .collect();
+    let frames = common::stft_frames(&sig, n);
+    assert!(frames.len() >= 200);
+    let cfg = TrackerConfig::default();
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let mut total = 0usize;
+    let allocs = allocs_in(|| {
+        for fr in frames.iter().take(200) {
+            total += tr.process_hop(fr, &cfg).len();
+        }
+    });
+    assert!(total > 0);
+    assert_eq!(allocs, 0, "process_hop allocated {allocs} times");
+}

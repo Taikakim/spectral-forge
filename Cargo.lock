@@ -2006,6 +2006,7 @@ name = "spectral_forge"
 version = "0.15.0"
 dependencies = [
  "approx",
+ "assert_no_alloc",
  "directories",
  "multiversion",
  "nih_plug",

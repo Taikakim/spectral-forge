@@ -1,0 +1,346 @@
+//! Causal partial tracker with a greedy matcher, coasting and dB hysteresis.
+//!
+//! One `process_hop` call per STFT frame. Everything is preallocated in `new`;
+//! `reset` and `process_hop` never allocate (audio-thread safe).
+//!
+//! Per hop, in order:
+//! 1. amplitudes (`|X|·4/N`), peak detection at the death threshold;
+//! 2. Kalman prediction of every live track;
+//! 3. greedy matching: peaks in descending amplitude each claim the nearest
+//!    unclaimed track within the relative gate `|f_peak − f̂| / f̂ ≤ gate_rel`;
+//! 4. matched tracks update with the midpoint-time IF shifted to frame time;
+//! 5. unmatched tracks coast on the prediction, then die;
+//! 6. unmatched peaks above the birth threshold are born, loudest first;
+//! 7. birth/death fades; dead tracks are removed;
+//! 8. sort by frequency and assign Voronoi bin spans;
+//! 9. roll the previous-phase buffer.
+
+use num_complex::Complex;
+
+use super::freq_est::{estimate_freq, parabolic_peak};
+use super::kalman::Kalman2;
+use super::types::{Partial, PartialState, TrackerConfig, MAX_TRACKS};
+use crate::dsp::modules::PeakInfo;
+use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
+use crate::dsp::plpv::detect_peaks;
+
+/// Peak-buffer capacity. `detect_peaks` needs a strict maximum over ±2 bins,
+/// so at most one peak per 3 bins can exist; half the bins is a safe bound.
+const MAX_PEAKS: usize = MAX_NUM_BINS / 2;
+/// Amplitude multiplier per coasting hop.
+const COAST_DECAY: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug)]
+struct Track {
+    id: u32,
+    kf: Kalman2,
+    /// Current-frame frequency (Hz) after this hop.
+    freq: f32,
+    /// Frequency at the previous frame (for the midpoint prediction).
+    prev_freq: f32,
+    /// Predicted current-frame frequency (valid during a hop).
+    pred: f32,
+    /// Raw amplitude, before the fade gain.
+    amp: f32,
+    age: u32,
+    state: PartialState,
+    /// Hops spent in the current Born / Coasting / Dying state (1 on entry).
+    state_hops: u32,
+    /// Index of the peak claimed this hop, or `u32::MAX`.
+    peak: u32,
+}
+
+const NO_PEAK: u32 = u32::MAX;
+
+/// Measured properties of one detected peak.
+#[derive(Clone, Copy, Debug, Default)]
+struct PeakMeas {
+    k: usize,
+    /// Parabolic frequency in Hz.
+    freq: f32,
+    /// Parabolic amplitude (amp scale).
+    amp: f32,
+    claimed: bool,
+}
+
+pub struct PartialTracker {
+    sample_rate: f32,
+    fft_size: usize,
+    hop: usize,
+    /// No valid previous phase yet (first hop after reset).
+    have_prev: bool,
+    next_id: u32,
+    mags: Vec<f32>,
+    curr_phase: Vec<f32>,
+    prev_phase: Vec<f32>,
+    peaks: Vec<PeakInfo>,
+    meas: Vec<PeakMeas>,
+    /// Peak indices in descending amplitude order.
+    order: Vec<u32>,
+    tracks: Vec<Track>,
+    out: Vec<Partial>,
+}
+
+impl Default for PartialTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialTracker {
+    /// Allocates all buffers; call off the audio thread. Call `reset` before use.
+    pub fn new() -> Self {
+        let zero_peak = PeakInfo { k: 0, mag: 0.0, low_k: 0, high_k: 0 };
+        let mut t = Self {
+            sample_rate: 48_000.0,
+            fft_size: 2048,
+            hop: 2048 / OVERLAP,
+            have_prev: false,
+            next_id: 0,
+            mags: vec![0.0; MAX_NUM_BINS],
+            curr_phase: vec![0.0; MAX_NUM_BINS],
+            prev_phase: vec![0.0; MAX_NUM_BINS],
+            peaks: vec![zero_peak; MAX_PEAKS],
+            meas: vec![PeakMeas::default(); MAX_PEAKS],
+            order: vec![0; MAX_PEAKS],
+            tracks: Vec::with_capacity(MAX_TRACKS),
+            out: Vec::with_capacity(MAX_TRACKS),
+        };
+        t.reset(48_000.0, 2048);
+        t
+    }
+
+    /// Kills all tracks and restarts IDs at 0. Never allocates.
+    pub fn reset(&mut self, sample_rate: f32, fft_size: usize) {
+        debug_assert!(fft_size / 2 + 1 <= MAX_NUM_BINS);
+        self.sample_rate = sample_rate;
+        self.fft_size = fft_size;
+        self.hop = fft_size / OVERLAP;
+        self.have_prev = false;
+        self.next_id = 0;
+        self.prev_phase.fill(0.0);
+        self.tracks.clear();
+        self.out.clear();
+    }
+
+    /// The partials produced by the last `process_hop`, sorted by frequency.
+    pub fn partials(&self) -> &[Partial] {
+        &self.out
+    }
+
+    /// Process one STFT frame (`fft_size/2 + 1` bins, periodic Hann window).
+    /// Returns the live partials sorted by frequency. Never allocates.
+    pub fn process_hop(&mut self, bins: &[Complex<f32>], cfg: &TrackerConfig) -> &[Partial] {
+        let n = self.fft_size;
+        let nb = n / 2 + 1;
+        debug_assert!(bins.len() >= nb);
+        let sr = self.sample_rate;
+        let bin_hz = sr / n as f32;
+        let nyquist = 0.5 * sr;
+        let dt = self.hop as f32 / sr;
+
+        // ── 1. Amplitudes and peaks ────────────────────────────────────────
+        let scale = 4.0 / n as f32;
+        let mut max_amp = 0.0f32;
+        for k in 0..nb {
+            let m = bins[k].norm() * scale;
+            self.mags[k] = m;
+            self.curr_phase[k] = bins[k].arg();
+            max_amp = max_amp.max(m);
+        }
+        let max_db = if max_amp > 0.0 { 20.0 * max_amp.log10() } else { f32::NEG_INFINITY };
+        // Base threshold T; the floor applies to the death threshold T − margin.
+        let base_db = (max_db + cfg.rel_threshold_db).max(cfg.floor_dbfs + cfg.death_margin_db);
+        let death_db = base_db - cfg.death_margin_db;
+        let death_lin = db_to_lin(death_db);
+        let birth_lin = db_to_lin(base_db + cfg.birth_margin_db);
+
+        let n_peaks = detect_peaks(&self.mags[..nb], nb, death_db, MAX_PEAKS, &mut self.peaks);
+        for i in 0..n_peaks {
+            let k = self.peaks[i].k as usize;
+            let (frac, amp) = parabolic_peak(&self.mags[..nb], k);
+            self.meas[i] = PeakMeas { k, freq: frac * bin_hz, amp, claimed: false };
+            self.order[i] = i as u32;
+        }
+        let meas = &self.meas[..n_peaks];
+        self.order[..n_peaks]
+            .sort_unstable_by(|&a, &b| meas[b as usize].amp.total_cmp(&meas[a as usize].amp));
+
+        // ── 2. Predict ─────────────────────────────────────────────────────
+        for t in self.tracks.iter_mut() {
+            t.prev_freq = t.freq;
+            t.pred = t.kf.predict(dt);
+            t.peak = NO_PEAK;
+        }
+
+        // ── 3. Greedy matching, loudest peak first ─────────────────────────
+        for oi in 0..n_peaks {
+            let pi = self.order[oi] as usize;
+            let fp = self.meas[pi].freq;
+            let mut best: Option<(usize, f32)> = None;
+            for (ti, t) in self.tracks.iter().enumerate() {
+                if t.peak != NO_PEAK || t.state == PartialState::Dying || !(t.pred > 0.0) {
+                    continue;
+                }
+                let d = (fp - t.pred).abs();
+                if d <= cfg.gate_rel * t.pred && best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some((ti, d));
+                }
+            }
+            if let Some((ti, _)) = best {
+                self.tracks[ti].peak = pi as u32;
+                self.meas[pi].claimed = true;
+            }
+        }
+
+        // ── 4/5. Update matched, coast unmatched ───────────────────────────
+        for t in self.tracks.iter_mut() {
+            t.age = t.age.saturating_add(1);
+            if t.state == PartialState::Dying {
+                t.freq = t.pred.clamp(0.0, nyquist);
+                t.state_hops += 1;
+                continue;
+            }
+            if t.peak != NO_PEAK {
+                let pm = self.meas[t.peak as usize];
+                let f_meas = if self.have_prev {
+                    // Ruling D: IF is midpoint-time; predict the midpoint, then
+                    // shift the estimate to the current frame centre.
+                    let f_mid_pred = 0.5 * (t.prev_freq + t.pred);
+                    let f_mid = estimate_freq(
+                        Some(f_mid_pred), pm.k, &self.mags[..nb], &self.prev_phase[..nb],
+                        &self.curr_phase[..nb], n, self.hop, sr,
+                    );
+                    f_mid + t.kf.slope() * 0.5 * dt
+                } else {
+                    pm.freq
+                };
+                t.kf.update(f_meas.clamp(0.5 * bin_hz, nyquist), dt);
+                t.freq = t.kf.freq().clamp(0.0, nyquist);
+                t.amp = pm.amp;
+                if pm.amp < death_lin {
+                    enter(t, PartialState::Dying);
+                } else {
+                    match t.state {
+                        PartialState::Born => {
+                            t.state_hops += 1;
+                            if t.state_hops > cfg.fade_hops {
+                                enter(t, PartialState::Active);
+                            }
+                        }
+                        PartialState::Coasting => enter(t, PartialState::Active),
+                        _ => {}
+                    }
+                }
+            } else {
+                t.freq = t.pred.clamp(0.0, nyquist);
+                t.amp *= COAST_DECAY;
+                if t.state == PartialState::Coasting {
+                    t.state_hops += 1;
+                } else {
+                    enter(t, PartialState::Coasting);
+                }
+                // A prediction that left (0, Nyquist) cannot be matched again.
+                let lost = !(t.pred > 0.0 && t.pred < nyquist);
+                if t.state_hops > cfg.coast_hops || lost {
+                    enter(t, PartialState::Dying);
+                }
+            }
+        }
+
+        // ── 7a. Remove finished deaths ─────────────────────────────────────
+        let fade = cfg.fade_hops;
+        self.tracks.retain(|t| !(t.state == PartialState::Dying && t.state_hops > fade));
+
+        // ── 6. Births, loudest first ───────────────────────────────────────
+        for oi in 0..n_peaks {
+            if self.tracks.len() >= MAX_TRACKS {
+                break;
+            }
+            let pm = self.meas[self.order[oi] as usize];
+            if pm.claimed || pm.amp < birth_lin {
+                continue;
+            }
+            let f = if self.have_prev {
+                estimate_freq(
+                    None, pm.k, &self.mags[..nb], &self.prev_phase[..nb], &self.curr_phase[..nb],
+                    n, self.hop, sr,
+                )
+            } else {
+                pm.freq
+            }
+            .clamp(0.5 * bin_hz, nyquist);
+            let state = if fade == 0 { PartialState::Active } else { PartialState::Born };
+            self.tracks.push(Track {
+                id: self.next_id,
+                kf: Kalman2::new(f),
+                freq: f,
+                prev_freq: f,
+                pred: f,
+                amp: pm.amp,
+                age: 0,
+                state,
+                state_hops: 1,
+                peak: NO_PEAK,
+            });
+            self.next_id = self.next_id.wrapping_add(1);
+        }
+
+        // ── 7b/8. Output: fade gain, sort, Voronoi spans ───────────────────
+        self.tracks.sort_unstable_by(|a, b| a.freq.total_cmp(&b.freq));
+        self.out.clear();
+        for t in self.tracks.iter() {
+            let ramp = (fade + 1) as f32;
+            let gain = match t.state {
+                PartialState::Born => t.state_hops as f32 / ramp,
+                PartialState::Dying => (fade + 1 - t.state_hops.min(fade + 1)) as f32 / ramp,
+                _ => 1.0,
+            };
+            self.out.push(Partial {
+                id: t.id,
+                freq_hz: t.freq,
+                amp: t.amp * gain,
+                slope_hz_s: t.kf.slope(),
+                age: t.age,
+                state: t.state,
+                noisiness: 0.0,
+                low_k: 0,
+                high_k: 0,
+            });
+        }
+        // Cell boundaries at the midpoints between neighbour centres (bins).
+        // A partial whose cell holds no whole bin gets an empty span (low_k > high_k).
+        let last = (nb - 1) as u32;
+        let len = self.out.len();
+        for i in 0..len {
+            let c = self.out[i].freq_hz / bin_hz;
+            self.out[i].low_k = if i == 0 {
+                0
+            } else {
+                let mid = 0.5 * (self.out[i - 1].freq_hz / bin_hz + c);
+                ((mid.floor() as u32) + 1).min(last)
+            };
+            self.out[i].high_k = if i + 1 == len {
+                last
+            } else {
+                let mid = 0.5 * (c + self.out[i + 1].freq_hz / bin_hz);
+                (mid.floor() as u32).min(last)
+            };
+        }
+
+        // ── 9. Roll phase ──────────────────────────────────────────────────
+        std::mem::swap(&mut self.prev_phase, &mut self.curr_phase);
+        self.have_prev = true;
+
+        &self.out
+    }
+}
+
+fn enter(t: &mut Track, s: PartialState) {
+    t.state = s;
+    t.state_hops = 1;
+}
+
+fn db_to_lin(db: f32) -> f32 {
+    10.0f32.powf(db / 20.0)
+}
