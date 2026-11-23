@@ -8,7 +8,8 @@
 //! 2. Kalman prediction of every live track;
 //! 3. greedy matching: peaks in descending amplitude each claim the nearest
 //!    unclaimed track within the relative gate `|f_peak − f̂| / f̂ ≤ gate_rel`;
-//! 4. matched tracks update with the midpoint-time IF shifted to frame time;
+//! 4. matched tracks update with the midpoint-time IF shifted to frame time
+//!    (parabolic peak frequency when the predicted chirp exceeds 1.5 bins/hop);
 //! 5. unmatched tracks coast on the prediction, then die;
 //! 6. unmatched peaks above the birth threshold are born, loudest first;
 //! 7. birth/death fades; dead tracks are removed;
@@ -29,6 +30,9 @@ use crate::dsp::plpv::detect_peaks;
 const MAX_PEAKS: usize = MAX_NUM_BINS / 2;
 /// Amplitude multiplier per coasting hop.
 const COAST_DECAY: f32 = 0.5;
+/// Above this predicted chirp (bins/hop) the phase-difference IF is ambiguous at
+/// 4× overlap (spec §6.2); the parabolic peak frequency is used instead (Ruling H).
+const MAX_IF_CHIRP_BINS: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug)]
 struct Track {
@@ -203,7 +207,11 @@ impl PartialTracker {
             }
             if t.peak != NO_PEAK {
                 let pm = self.meas[t.peak as usize];
-                let f_meas = if self.have_prev {
+                // Ruling H: the phase-difference IF is unambiguous only below
+                // MAX_IF_CHIRP_BINS bins/hop (spec §6.2). Faster predicted chirps use
+                // the parabolic peak, which is already current-frame time.
+                let chirp_bins = (t.kf.slope() * dt / bin_hz).abs();
+                let f_meas = if self.have_prev && chirp_bins <= MAX_IF_CHIRP_BINS {
                     // Ruling D: IF is midpoint-time; predict the midpoint, then
                     // shift the estimate to the current frame centre.
                     let f_mid_pred = 0.5 * (t.prev_freq + t.pred);

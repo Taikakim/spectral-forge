@@ -176,23 +176,36 @@ fn assert_finite(p: &Partial) {
     assert!(p.amp >= 0.0, "{p:?}");
 }
 
-/// Brief requirement: 0 swaps on the stack at every N and sr. NOT MET (2026-11-23):
-/// swaps measured sr 48k: N512 2044, N2048 24, N8192 2; sr 96k: N512 5938, N2048 98,
-/// N8192 10. At N=512 the 220 Hz harmonics are 2.35 bins apart (1.17 at 96k), below the
-/// 3-bin spacing `detect_peaks` can separate. At larger N the chirp merges with each harmonic
-/// inside the Hann mainlobe for many hops (≈ 47 hops at 440 Hz, N=2048/48k) — far longer than
-/// `coast_hops` — or, when it is fast and smeared (N=8192), drags the harmonic's track away.
-/// Kept runnable with `--ignored`; see task-2-report.md.
+/// Stack h1–8 (equal amp) plus an exponential 300 → 2000 Hz glide over 3 s, all amp 0.1.
+/// Ruling I: the stack's f0 = max(220 Hz, 6·sr/N), so harmonics are ≥ 6 bins apart at every
+/// N, and a hop is scored only while the chirp is > 3 bins from that component (inside that
+/// the two share one beating mainlobe peak, which is physically unresolvable). The last ID
+/// seen before an overlap carries across it, so a track that dies in the overlap and is reborn
+/// after it still counts as a swap. "Swap" = the component's nearest track changes ID.
+///
+/// The brief's 0-swap requirement moves to stage 2 (Hungarian assignment). Stage 1 asserts
+/// swaps ≤ ceil(measured × 1.5) (0 where measured is 0) as a regression guard.
 #[test]
-#[ignore = "brief's 0-swap bound unreachable with the stage-1 greedy matcher; see doc comment"]
 fn crossing_chirp_no_swaps() {
     let cfg = TrackerConfig::default();
     let secs = 3.0f64;
-    let (f0, c0, c1, amp) = (220.0f64, 300.0f64, 2000.0f64, 0.1f64);
+    let (c0, c1, amp) = (300.0f64, 2000.0f64, 0.1f64);
+    // (sr, N, bound = ceil(measured × 1.5)). Measured 2026-11-23 (Ruling H tracker):
+    // 48k: N512 2, N2048 6, N8192 1; 96k: N512 1, N2048 5, N8192 2.
+    let cases: [(f64, usize, usize); 6] = [
+        (48_000.0, 512, 3),
+        (48_000.0, 2048, 9),
+        (48_000.0, 8192, 2),
+        (96_000.0, 512, 2),
+        (96_000.0, 2048, 8),
+        (96_000.0, 8192, 3),
+    ];
     let mut failures = Vec::new();
-    for &sr in &[48_000.0f64, 96_000.0] {
+    for &(sr, n, bound) in &cases {
+        let bin = sr / n as f64;
+        let f0 = (6.0 * bin).max(220.0);
         let len = (secs * sr) as usize;
-        // Exponential glide c0 → c1 over `secs`: f(t) = c0 · r^(t/secs), r = c1/c0.
+        // Exponential glide c0 → c1 over `secs`: f(t) = c0 · e^(lr·t), lr = ln(c1/c0)/secs.
         let lr = (c1 / c0).ln() / secs;
         let sig: Vec<f32> = (0..len)
             .map(|i| {
@@ -205,28 +218,30 @@ fn crossing_chirp_no_swaps() {
                 (s + amp * ph.sin()) as f32
             })
             .collect();
-        for &n in &[512usize, 2048, 8192] {
-            let (hops, _) = track(&sig, n, sr as f32, &cfg);
-            let mut swaps = 0;
-            for h in 1..=8 {
-                let f = f0 * h as f64;
-                let mut last: Option<u32> = None;
-                for parts in hops.iter().skip(3) {
-                    let id = nearest_id(parts, f);
-                    if let (Some(a), Some(b)) = (last, id) {
-                        if a != b {
-                            swaps += 1;
-                        }
-                    }
-                    if id.is_some() {
-                        last = id;
+        let (hops, _) = track(&sig, n, sr as f32, &cfg);
+        let mut swaps = 0usize;
+        for h in 1..=8 {
+            let f = f0 * h as f64;
+            let mut last: Option<u32> = None;
+            for (i, parts) in hops.iter().enumerate().skip(3) {
+                let chirp = c0 * (lr * frame_centre(i, n, sr)).exp();
+                if (chirp - f).abs() <= 3.0 * bin {
+                    continue;
+                }
+                let id = nearest_id(parts, f);
+                if let (Some(a), Some(b)) = (last, id) {
+                    if a != b {
+                        swaps += 1;
                     }
                 }
+                if id.is_some() {
+                    last = id;
+                }
             }
-            println!("crossing_chirp sr {sr} N {n}: {swaps} swaps");
-            if swaps != 0 {
-                failures.push(format!("sr {sr} N {n}: {swaps} swaps"));
-            }
+        }
+        println!("crossing_chirp sr {sr} N {n} f0 {f0:.1}: {swaps} swaps (bound {bound})");
+        if swaps > bound {
+            failures.push(format!("sr {sr} N {n}: {swaps} swaps > {bound}"));
         }
     }
     assert!(failures.is_empty(), "swaps on the stack: {failures:?}");
@@ -280,21 +295,26 @@ fn vibrato_worst_continuity(n: usize) -> f64 {
     worst
 }
 
-/// Brief requirement: ≥ 95 % at N ∈ {2048, 4096}; N=8192 printed only. NOT MET at N=4096
-/// (2026-11-23): h6–h10 measured 3.7 / 5.2 / 4.5 / 3.7 / 5.2 %; N=2048 is 100 % (guarded by
-/// `vibrato_continuity_n2048`). At N=4096 the window spans half a vibrato cycle and h6–h10
-/// sweep ~8 bins per frame; each bin's phase-difference IF then reads close to that bin's own
-/// frequency, so the midpoint IF (Ruling D) follows whichever bin the prediction picked and
-/// the prediction errors compound. Using the parabolic peak frequency as the measurement
-/// instead gave 100 % at N=4096 (experiment, not adopted: it departs from spec §6.2).
+/// Brief requirement: ≥ 95 % at N ∈ {2048, 4096}; N=8192 printed only. NOT MET at N=4096.
+/// N=2048 is 100 % and is guarded by `vibrato_continuity_n2048`. Measured N=4096, h6–h10:
+/// - midpoint IF only (Ruling D): 3.7 / 5.2 / 4.5 / 3.7 / 5.2 %
+/// - Ruling H (parabolic above 1.5 bins/hop predicted chirp, current code): 9.7 / 6.0 / 7.5 / 7.5 / 6.7 %
+///
+/// At N=4096 the window spans half a vibrato cycle and h6–h10 sweep ~8 bins per frame. Each
+/// bin's phase-difference IF then reads close to that bin's own frequency, so the midpoint IF
+/// follows whichever bin the prediction picked, and the prediction errors compound. The IF is
+/// unreliable even near the vibrato's turning points, where the hop-to-hop slope is small but
+/// the sweep within one window is still several bins. Lowering the Ruling-H switch threshold
+/// (experiment, reverted) gave 1.0 → 6.7–10.4 %, 0.5 → 14–20 %, 0.25 → 20–26 %, and 0 (always
+/// parabolic) → 100 %. Kept runnable with `--ignored`; see task-2-report.md.
 #[test]
-#[ignore = "brief's 95 % bound unmet at N=4096 with the midpoint-IF measurement; see doc comment"]
+#[ignore = "brief's 95 % bound unmet at N=4096 (Ruling H: 6.0 % worst); see doc comment"]
 fn vibrato_continuity() {
     for n in [2048usize, 4096] {
         let worst = vibrato_worst_continuity(n);
         assert!(worst >= 0.95, "N {n}: worst continuity {:.1} %", worst * 100.0);
     }
-    // Measured 2026-11-23, h6–h10: 10.9 / 23.4 / 14.1 / 15.6 / 9.4 % (not asserted, per the brief).
+    // Measured 2026-11-23 (Ruling H), h6–h10: 12.5 / 25.0 / 6.2 / 10.9 / 14.1 % (not asserted).
     let worst = vibrato_worst_continuity(8192);
     println!("vibrato N 8192: worst continuity {:.1} % (not asserted)", worst * 100.0);
 }
@@ -317,41 +337,29 @@ fn noise_chatter_bounded() {
         *s += (std::f32::consts::TAU * 1000.0 * i as f32 / sr).sin();
     }
     let (hops, _) = track(&sig, n, sr, &cfg);
-    // Per ID: (first hop seen, last hop seen, last hop matched to a peak).
-    let mut life: HashMap<u32, (usize, usize, usize)> = HashMap::new();
+    // Ruling J: a track is short when it was matched to a peak (Born/Active) on fewer than
+    // 5 hops; its coast and fade-out hops are not counted. Tracks still alive at the end
+    // are excluded. Per ID: (matched-hop count, last hop seen).
+    let mut life: HashMap<u32, (usize, usize)> = HashMap::new();
     for (i, parts) in hops.iter().enumerate() {
         assert!(parts.len() <= 256, "hop {i}: {} tracks", parts.len());
         for p in parts {
-            let matched = matches!(p.state, PartialState::Born | PartialState::Active);
-            let e = life.entry(p.id).or_insert((i, i, i));
+            let e = life.entry(p.id).or_insert((0, i));
             e.1 = i;
-            if matched {
-                e.2 = i;
+            if matches!(p.state, PartialState::Born | PartialState::Active) {
+                e.0 += 1;
             }
         }
     }
     let last = hops.len() - 1;
-    let ended = || life.values().filter(|e| e.1 < last);
-    // Life as displayed (birth to removal, including coast and fade-out).
-    let short = ended().filter(|e| e.1 - e.0 + 1 < 5).count();
-    // Life while matched (birth to last matched hop): the chatter one sees as "real" tracks.
-    let short_matched = ended().filter(|e| e.2 - e.0 + 1 < 5).count();
+    let short = life.values().filter(|e| e.1 < last && e.0 < 5).count();
     let rate = short as f32 / secs;
-    let rate_matched = short_matched as f32 / secs;
-    println!(
-        "noise chatter: {} ids; life<5: {short} ({rate:.1}/s); matched life<5: {short_matched} \
-         ({rate_matched:.1}/s)",
-        life.len()
-    );
-    // With coast 2 + fade 2 a track that is born and never matched again is still shown
-    // for 5 hops, so only tracks that die below the death threshold count as "life < 5".
-    // Measured 2026-11-23: 1 short track (0.5/s); bound = measured × 1.5.
-    assert!(rate <= 0.75, "short-track rate {rate}/s");
-    // Regression guard, not a brief requirement. Measured 2026-11-23: 664 tracks (332/s),
-    // above the brief's 200/s starting bound for the literal metric: the noise bins
-    // (≈ −45 dBFS each) sit above the birth threshold (−58 dB re the sine), so the noise
-    // itself is tracked. Bound = measured × 1.5.
-    assert!(rate_matched <= 498.0, "matched short-track rate {rate_matched}/s");
+    println!("noise chatter: {} ids; matched < 5 hops: {short} ({rate:.1}/s)", life.len());
+    // Measured 2026-11-23 (Ruling H tracker): 691 short tracks of 1874 IDs = 345.5/s.
+    // Bound = measured × 1.5 = 518.25/s (above the brief's 200/s starting bound).
+    // Each noise bin (≈ −45 dBFS) clears the birth threshold (−58 dB re the 0 dBFS sine), so
+    // the noise itself is tracked; stage 2's SMR pruning is expected to cut this.
+    assert!(rate <= 518.25, "short-track rate {rate}/s");
 }
 
 #[test]
