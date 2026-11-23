@@ -508,3 +508,136 @@ If `gain_to_display(idx, gain).clamp(min, max)` exists at the display function l
 ### 9.8 Test the DEFAULT, not just calibrated extremes
 
 The `tests/curve_calibration_matrix.rs` test verifies offset_fn endpoints (v=±1) match axis_aware_lerp. It does NOT verify the curve gain default (1.0) maps via gain_to_display to the cfg's y_natural. That's the gap the Gain Pull/Match bug fell into — endpoints matched, neutral didn't. A future test should pin `gain_to_display(display_idx, 1.0) ≈ cfg.y_natural` for every (module, curve) pair.
+
+---
+
+## 10. Partial overlay (stage 1 of the partial tracker)
+
+> **Status (2026-11-23): PROPOSED — awaiting Kim's approval.** No overlay code may be written
+> until this section is approved. Values marked *(proposal)* are starting points Kim can change;
+> everything else is the intended behaviour. Design background:
+> [`2026-11-22-partial-tracker-design.md`](2026-11-22-partial-tracker-design.md) §7.
+
+The overlay draws the partial tracker's live tracks on top of the curve display: an outline marker
+per live partial, plus a scrolling trail strip over the bottom of `curve_rect`. It is a dev
+visualisation, switched off by default. It never changes how curves, nodes, grid, or the spectrum
+line are drawn, and when it is off nothing on screen differs from today.
+
+### 10.1 Markers
+
+- One outline circle per live partial (any state), unfilled, radius `theme::PARTIAL_MARKER_RADIUS`
+  via `scaled()`, stroke `theme::PARTIAL_LINE_WIDTH` via `scaled_stroke()`.
+- **x:** the §3 log mapping with the partial's fractional `freq_hz` (not snapped to a bin), i.e.
+  the same formula as `bin_x` / `freq_to_x_max`, using `max(nyquist, 20 001)` as the axis maximum.
+- **y:** the display's dB scale through the same mapping as `db_y`, on the headroom-aware inner rect
+  (§3.5), from the partial's `amp_db` (dBFS). Like `db_y`, no clamp at the top: a marker above
+  `db_max` flows into the headroom strip.
+- **Not drawn** when `freq_hz` is outside 20 Hz to 20 kHz, or when `amp_db` is below the display's
+  dB floor (`db_min`). Markers are omitted there, not pinned to the border. This deliberately
+  differs from §3.4 (curves and nodes are pinned) and from §3 X-axis (axis maximum is Nyquist, so
+  at high sample rates the axis extends past 20 kHz but markers stop at 20 kHz).
+- **Markers show their own source, not the spectrum line.** The spectrum line stays the
+  peak-held maximum over channels. A marker is one source at one hop, so it usually sits at or
+  below that line, and with a sidechain source it is unrelated to it. This is not a bug.
+
+### 10.2 Trail strip
+
+- Occupies the bottom `theme::PARTIAL_TRAIL_FRAC` *(proposal 0.22)* of `curve_rect`'s height, full
+  width, on the same x axis as the markers. Nothing moves or resizes when the overlay is toggled.
+- **Time runs downward:** the newest hop is at the top edge of the strip, and a hop
+  `theme::PARTIAL_TRAIL_SPAN_S` *(proposal 2.5 s)* old is at the bottom edge. Age of a frame =
+  `(latest_hop - frame_hop) * (fft_size / 4) / sample_rate`.
+- One thin unfilled polyline per track (`PARTIAL_LINE_WIDTH` *(proposal 1.0 px)*, via
+  `scaled_stroke`), joining only consecutive frames in which the track id is present.
+- **State encoding:** Active is solid. Coasting is dashed (`PARTIAL_DASH_ON_PX` / `PARTIAL_DASH_OFF_PX`
+  *(proposal 4 / 3 px)*). Born segments fade in and Dying segments fade out: alpha ramps linearly
+  across the track's consecutive Born (resp. Dying) frames between 0 and full.
+- The strip draws no background, border, or axis. The curves behind it stay visible.
+- **Trail clears** (history dropped, nothing stale drawn) when the overlay is opened, when the
+  source changes (including the Mono/Stereo sidechain switch), and when the FFT size or sample
+  rate changes. After a clear the strip refills from the next hop.
+
+### 10.3 Colour
+
+- **Lightness and chroma from `amp_db`:** OKLCH, ported into the editor. The level
+  `t = clamp((amp_db - db_min) / (db_max - db_min), 0, 1)` maps to lightness
+  `PARTIAL_L_MIN..PARTIAL_L_MAX` *(proposal 0.45..0.72)* and chroma `PARTIAL_C_MIN..PARTIAL_C_MAX`
+  *(proposal 0.04..0.14)*. Loud is brighter and more saturated, quiet fades into the dark panel.
+  The ramp is tuned by eye during Task 7.
+- **Darkened and semi-transparent** so curves stay readable on top: every overlay stroke is
+  multiplied by `theme::PARTIAL_ALPHA` *(proposal 0.55)*. Born/Dying ramps (10.2) scale that value.
+- **Hue, two modes, toggled in the controls row (10.5):**
+  - *ID:* `hue = ((id * 0.618034) mod 1) * 360` degrees. Neighbouring ids differ strongly, so an ID swap is a
+    visible colour jump.
+  - *Pitch:* `hue = 360 * ((1200 * log2(f / C)) mod 1200) / 1200` degrees, `C = 440 * 2^(-9/12)` Hz
+    (A4 = 440 Hz). Continuous, so a detuned partial sits between the twelve semitone hues.
+- A marker and its trail line use the same colour.
+
+### 10.4 Hover
+
+- Marker hover applies only when the cursor is inside `curve_rect`, within `PARTIAL_HIT_RADIUS`
+  *(proposal 6 px, scaled)* of a marker, and **not** over a curve-node hit target (the node's
+  interact rect) and not while a node is being dragged. Node editing is identical with the overlay
+  on or off; the overlay never claims clicks or drags.
+- If several markers are in range, the nearest wins.
+- Text, one line: `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dB · id {id} · {state}"`,
+  e.g. `440.0 Hz · A4 +0 c · -12.0 dB · id 17 · active`. `note` is the nearest equal-tempered
+  semitone (sharps, `C#`), `oct` uses the scientific numbering where A4 = 440 Hz, `cents` is the
+  signed offset from that semitone (-50..+50, rounded), `state` is lowercase
+  (`born`, `active`, `coasting`, `dying`). Minus signs are ASCII `-`.
+- **One tooltip at a time.** While a marker is hovered its text replaces the usual
+  `"440 Hz  /  -18.3 dBFS"` tooltip; otherwise the §3 tooltip shows as today.
+- **Routing:** through `paint_hover_text`. Per §3 there is no second hover path, so that function is extended
+  with a pre-formatted-text variant that reuses its box, font (`FONT_SIZE_HOVER`), colours, and
+  edge-flip logic, and skips the frequency/physical-value formatting.
+
+### 10.5 Controls
+
+A compact row at the top-right inside `curve_rect`, right-aligned, drawn on top of the graph. The slot
+header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar button style.
+
+- **Toggle** "Partials", always visible. Off by default.
+- **When on**, to its left:
+  - **Hue** `[ID | Pitch]`.
+  - **Source:** channel buttons follow the stereo mode. In Linked and Independent mode:
+    `[Ch 1 | Ch 2]`. In Mid/Side mode: `[M | S]`. Then the sidechain button(s): in Mono sidechain
+    mode `[SC]`, in Stereo sidechain mode `[SC L | SC R]`. (Mono SC tracks the mid of L and R
+    once; Stereo SC tracks L and R separately.)
+  - **Tune** disclosure (closed by default), opening a small panel under the row:
+
+    | Control | Range | Default | Shown as |
+    |---|---|---|---|
+    | Threshold | -100 .. -20 dB below the frame's loudest peak | -60 | `{:.0} dB` |
+    | Gate | 0.5 % .. 10 % relative frequency jump | 3 % | `{:.1} %` |
+    | Coast | 0 .. 8 hops | 2 | `{} hops` |
+    | SC mode | `[Mono | Stereo]` | Mono | buttons |
+
+    These are dev controls, not automatable plugin params. They apply to every tracker (SC mode to
+    the sidechain only) and take effect live.
+- **Interaction:** the row and the open Tune panel are the only interactive parts of the overlay.
+  Inside their rects they take pointer priority over curve nodes.
+- **Persistence:** toggle, hue, source, and the Tune values are saved with the editor state
+  (`partials_overlay`), not as host parameters. The Tune panel's open/closed state is not saved.
+  If a saved source is not offered in the current mode (for example `SC R` after switching to
+  Mono), it falls back to the nearest button (`SC`).
+
+### 10.6 Theme constants
+
+All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x values.
+
+| Constant | Proposal | Meaning |
+|---|---|---|
+| `PARTIAL_TRAIL_FRAC` | 0.22 | trail strip height, fraction of `curve_rect` |
+| `PARTIAL_TRAIL_SPAN_S` | 2.5 | trail time span, seconds |
+| `PARTIAL_MARKER_RADIUS` | 3.0 px | outline marker radius |
+| `PARTIAL_LINE_WIDTH` | 1.0 px | marker outline and trail line stroke |
+| `PARTIAL_ALPHA` | 0.55 | overall opacity of overlay strokes |
+| `PARTIAL_DASH_ON_PX` / `PARTIAL_DASH_OFF_PX` | 4.0 / 3.0 px | Coasting dash pattern |
+| `PARTIAL_HIT_RADIUS` | 6.0 px | marker hover radius |
+| `PARTIAL_L_MIN` / `PARTIAL_L_MAX` | 0.45 / 0.72 | OKLCH lightness ramp |
+| `PARTIAL_C_MIN` / `PARTIAL_C_MAX` | 0.04 / 0.14 | OKLCH chroma ramp |
+
+### 10.7 Code reference
+
+Every function that paints or hit-tests the overlay carries the opening comment required by §5.
+Overlay mapping helpers must match `bin_x` for the same frequency (checked within 0.5 px by test).
