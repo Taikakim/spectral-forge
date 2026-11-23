@@ -11,6 +11,7 @@ pub mod midi;
 pub mod physics_helpers;
 pub mod circuit_kernels;
 pub mod modules;
+pub mod partial_tracker;
 pub mod phase;
 pub mod pipeline;
 pub mod engines;

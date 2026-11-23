@@ -171,3 +171,30 @@ pub fn variance(xs: &[f32]) -> f32 {
     let mean = xs.iter().sum::<f32>() / xs.len() as f32;
     xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / xs.len() as f32
 }
+
+/// Short-time Fourier transform: periodic Hann window, hop `fft_size / 4`
+/// (75 % overlap), realfft. Frame `i` covers samples `[i·hop, i·hop + fft_size)`;
+/// only complete frames are returned. Each frame has `fft_size / 2 + 1` bins,
+/// with phase referenced to the frame start (as the pipeline's STFT does).
+pub fn stft_frames(signal: &[f32], fft_size: usize) -> Vec<Vec<Complex<f32>>> {
+    let hop = fft_size / 4;
+    let window: Vec<f32> = (0..fft_size)
+        .map(|i| (0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / fft_size as f64).cos())) as f32)
+        .collect();
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_size);
+    let mut frames = Vec::new();
+    let mut start = 0;
+    while start + fft_size <= signal.len() {
+        let mut buf: Vec<f32> = signal[start..start + fft_size]
+            .iter()
+            .zip(&window)
+            .map(|(s, w)| s * w)
+            .collect();
+        let mut spectrum = fft.make_output_vec();
+        fft.process(&mut buf, &mut spectrum).unwrap();
+        frames.push(spectrum);
+        start += hop;
+    }
+    frames
+}

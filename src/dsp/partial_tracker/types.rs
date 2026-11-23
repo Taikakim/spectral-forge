@@ -1,0 +1,72 @@
+//! Public data types for the causal partial tracker.
+
+/// Maximum number of simultaneously live tracks per tracker.
+pub const MAX_TRACKS: usize = 256;
+
+/// Life-cycle state of a tracked partial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialState {
+    /// Newly born; amplitude is fading in.
+    Born,
+    /// Matched to a spectral peak this hop.
+    Active,
+    /// No matching peak; frequency is extrapolated by the Kalman filter.
+    Coasting,
+    /// Gave up; amplitude is fading out before the track is freed.
+    Dying,
+}
+
+/// One tracked sinusoidal partial for the current hop.
+#[derive(Clone, Copy, Debug)]
+pub struct Partial {
+    /// Stable for the track's life; monotonically assigned per tracker.
+    pub id: u32,
+    /// Sub-bin frequency estimate in Hz.
+    pub freq_hz: f32,
+    /// Linear amplitude (`|X| * 4 / N`, 1.0 = full-scale sine), after birth/death fade.
+    pub amp: f32,
+    /// Kalman frequency rate in Hz/s.
+    pub slope_hz_s: f32,
+    /// Hops since birth.
+    pub age: u32,
+    pub state: PartialState,
+    /// 0 until stage 3.
+    pub noisiness: f32,
+    /// Lowest bin of the partial's span (Voronoi skirt of its peak).
+    pub low_k: u32,
+    /// Highest bin of the partial's span.
+    pub high_k: u32,
+}
+
+/// Tracker tunables (dev controls, not automatable plugin params).
+#[derive(Clone, Copy, Debug)]
+pub struct TrackerConfig {
+    /// Peak threshold in dB below the frame's loudest peak.
+    pub rel_threshold_db: f32,
+    /// Absolute amplitude floor in dBFS.
+    pub floor_dbfs: f32,
+    /// A track is born when a peak exceeds threshold + this margin (dB).
+    pub birth_margin_db: f32,
+    /// A track starts dying when it falls below threshold - this margin (dB).
+    pub death_margin_db: f32,
+    /// Relative frequency gate: |Δf| / f̂ must not exceed this.
+    pub gate_rel: f32,
+    /// Hops a track coasts on its prediction before dying.
+    pub coast_hops: u32,
+    /// Hops over which birth/death amplitude fades run.
+    pub fade_hops: u32,
+}
+
+impl Default for TrackerConfig {
+    fn default() -> Self {
+        Self {
+            rel_threshold_db: -60.0,
+            floor_dbfs: -100.0,
+            birth_margin_db: 2.0,
+            death_margin_db: 4.0,
+            gate_rel: 0.03,
+            coast_hops: 2,
+            fade_hops: 2,
+        }
+    }
+}
