@@ -117,8 +117,16 @@ budget.
 - Phase-difference IF evaluated at the bin nearest the track's **Kalman-predicted** frequency
   (midpoint-bin IF), not only at the detected peak bin. Unambiguous to ±2 bins static and
   |chirp| < 1.5 bins/hop at 4× overlap.
-- Fallback to parabolic interpolation on log magnitude when phase-IF and the peak position
-  disagree by > 0.75 bins. New peaks (no prediction) use the peak bin's IF with the same check.
+- Fallback to parabolic interpolation on log magnitude when the IF is not self-consistent with
+  the bin it was measured at (|f_if − k_if·bin_hz| > 0.75 bins). New peaks (no prediction) use the
+  peak bin's IF with the same check. *(Amended 2026-11-23: the original "IF vs peak position"
+  rule compared two different instants — midpoint vs current frame — and fired on every chirp
+  above ~1 bin/hop, replacing a good IF with a worse parabolic value.)*
+- **Time convention (2026-11-23):** the phase-difference IF describes the *midpoint* between the
+  previous and current frame centres, so the IF bin is chosen nearest the predicted midpoint
+  frequency `(f_prev + f_pred)/2`, clamped to the peak bin ± 2. `Partial.freq_hz` is reported at
+  the current frame centre: `f_cur = f_mid + slope·dt/2`. Measured IF error floor on a
+  2 oct/s chirp at N=4096 is ~12 cents (reviewer simulation).
 - Needs its own previous-phase state per tracker (sidechain has none today).
 
 ### 6.3 Track record
