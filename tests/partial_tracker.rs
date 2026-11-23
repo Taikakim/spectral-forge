@@ -341,11 +341,11 @@ fn noise_chatter_bounded() {
     let short = life.values().filter(|e| e.1 < last && e.0 < 5).count();
     let rate = short as f32 / secs;
     println!("noise chatter: {} ids; matched < 5 hops: {short} ({rate:.1}/s)", life.len());
-    // Measured 2026-11-23 (Ruling L tracker): 704 short tracks of 1968 IDs = 352/s.
-    // Bound = measured × 1.5 = 528/s (above the brief's 200/s starting bound).
+    // Measured 2026-11-23 (Ruling L + continuous fade level): 739 short tracks of 2017 IDs
+    // = 369.5/s. Bound = measured × 1.5 = 554.25/s (above the brief's 200/s starting bound).
     // Each noise bin (≈ −45 dBFS) clears the birth threshold (−58 dB re the 0 dBFS sine), so
     // the noise itself is tracked; stage 2's SMR pruning is expected to cut this.
-    assert!(rate <= 528.0, "short-track rate {rate}/s");
+    assert!(rate <= 554.25, "short-track rate {rate}/s");
 }
 
 #[test]
@@ -385,35 +385,121 @@ fn edge_bins_are_safe() {
     }
 }
 
+/// Raw parabolic peak amplitude (amp scale) of the strongest bin within ±2 of `f_hz`.
+fn raw_peak_amp(frame: &[num_complex::Complex<f32>], n: usize, sr: f32, f_hz: f32) -> f32 {
+    let mags: Vec<f32> = frame.iter().map(|c| c.norm() * 4.0 / n as f32).collect();
+    let c = (f_hz / (sr / n as f32)).round() as usize;
+    let k = (c.saturating_sub(2)..=(c + 2).min(mags.len() - 1))
+        .max_by(|&a, &b| mags[a].total_cmp(&mags[b]))
+        .unwrap();
+    parabolic_peak(&mags, k).1
+}
+
 #[test]
 fn fade_ramps() {
     let cfg = TrackerConfig::default();
     let (sr, n) = (48_000.0f32, 2048usize);
-    // Silence, then a sine; the sine must be born and ramp up over fade_hops.
+    let fade = cfg.fade_hops as usize;
+    // Silence, then a sine: born, fades in over fade_hops, then Active.
     let mut sig = vec![0.0f32; n * 2];
     sig.extend(sine(1000.0, sr as f64, 0.5, n * 8));
+    let frames = common::stft_frames(&sig, n);
     let (hops, _) = track(&sig, n, sr, &cfg);
     let birth = hops.iter().position(|h| !h.is_empty()).expect("never born");
     let id = hops[birth][0].id;
-    let fade = cfg.fade_hops as usize;
-    // Find the track by ID over the following hops.
     let get = |i: usize| *hops[i].iter().find(|p| p.id == id).expect("track lost");
-    for i in birth..birth + fade {
-        assert_eq!(get(i).state, PartialState::Born, "hop {i}");
-    }
-    // Once the sine is fully in the window, Born amps must rise and the track turn Active.
-    let full = n * 2 / (n / 4); // first frame wholly inside the sine
-    let mut prev = 0.0f32;
-    for i in birth..birth + fade {
+    // The raw amplitude rises on its own here, so test the gain itself: output amp must be
+    // raw · k / (fade_hops + 1) on the k-th hop of life, then raw · 1 once Active.
+    for k in 1..=fade + 2 {
+        let i = birth + k - 1;
         let p = get(i);
-        assert!(p.amp > prev, "hop {i}: amp {} not rising", p.amp);
-        prev = p.amp;
+        let raw = raw_peak_amp(&frames[i], n, sr, p.freq_hz);
+        let want = raw * (k.min(fade + 1)) as f32 / (fade + 1) as f32;
+        assert!((p.amp - want).abs() <= 1.0e-4 * raw, "hop {i}: amp {} vs {want}", p.amp);
+        let state = if k <= fade { PartialState::Born } else { PartialState::Active };
+        assert_eq!(p.state, state, "hop {i}");
     }
-    let act = get(birth + fade);
-    assert_eq!(act.state, PartialState::Active);
-    let steady = get(full.max(birth + fade) + 1);
-    assert!((steady.amp - 0.5).abs() < 0.05, "steady amp {}", steady.amp);
-    assert!(get(birth).amp < steady.amp);
+}
+
+#[test]
+fn fade_out_ramps() {
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    // Sine, then silence: coasts on ×0.5 per hop, fades out over fade_hops, is removed.
+    let mut sig = sine(1000.0, sr as f64, 0.5, n * 8);
+    sig.resize(n * 20, 0.0);
+    let (hops, _) = track(&sig, n, sr, &cfg);
+    let id = hops[4][0].id;
+    let life: Vec<(usize, Partial)> = hops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.iter().find(|p| p.id == id).map(|p| (i, *p)))
+        .collect();
+    let last_active = life.iter().rposition(|(_, p)| p.state == PartialState::Active).unwrap();
+    let tail = &life[last_active..];
+    let states: Vec<PartialState> = tail[1..].iter().map(|(_, p)| p.state).collect();
+    let (c, f) = (cfg.coast_hops as usize, cfg.fade_hops as usize);
+    let mut want = vec![PartialState::Coasting; c];
+    want.extend(vec![PartialState::Dying; f]);
+    assert_eq!(states, want);
+    for w in tail.windows(2) {
+        assert!(w[1].1.amp < w[0].1.amp, "hop {}: {} after {}", w[1].0, w[1].1.amp, w[0].1.amp);
+    }
+    // Dying: raw amp × (fade_hops − d + 1)/(fade_hops + 1), d = 1, 2, …. The hop that turns
+    // Dying is still unmatched, so it takes one more ×0.5 coast decay, then raw is frozen.
+    let raw = tail[c].1.amp * 0.5; // last coasting hop (full gain), decayed once more
+    for d in 1..=f {
+        let want = raw * (f + 1 - d) as f32 / (f + 1) as f32;
+        let got = tail[c + d].1.amp;
+        assert!((got - want).abs() <= 1.0e-6 * raw, "dying hop {d}: {got} vs {want}");
+    }
+    let removed = tail.last().unwrap().0 + 1;
+    assert!(hops[removed].iter().all(|p| p.id != id), "not removed after the fade-out");
+}
+
+#[test]
+fn fade_never_jumps_up_when_interrupted() {
+    // On noise many Born tracks lose their peak (Born → Coasting) or fall below the death
+    // threshold (Born → Dying). From each track's last matched (Born/Active) hop to its
+    // removal, output amp must never rise.
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let mut sig = noise((sr * 2.0) as usize, 0.1 * 3.0f32.sqrt(), 12345);
+    for (i, s) in sig.iter_mut().enumerate() {
+        *s += (std::f32::consts::TAU * 1000.0 * i as f32 / sr).sin();
+    }
+    let (hops, _) = track(&sig, n, sr, &cfg);
+    let mut by_id: HashMap<u32, Vec<(usize, Partial)>> = HashMap::new();
+    for (i, h) in hops.iter().enumerate() {
+        for p in h {
+            by_id.entry(p.id).or_default().push((i, *p));
+        }
+    }
+    let (mut born_to_coast, mut checked) = (0usize, 0usize);
+    for life in by_id.values() {
+        if life.last().unwrap().0 == hops.len() - 1 {
+            continue; // still alive
+        }
+        for w in life.windows(2) {
+            if w[0].1.state == PartialState::Born && w[1].1.state == PartialState::Coasting {
+                born_to_coast += 1;
+            }
+        }
+        let start = life
+            .iter()
+            .rposition(|(_, p)| matches!(p.state, PartialState::Born | PartialState::Active))
+            .unwrap();
+        for w in life[start..].windows(2) {
+            assert!(
+                w[1].1.amp <= w[0].1.amp,
+                "id {} hop {}: {:?} {} after {:?} {}",
+                w[1].1.id, w[1].0, w[1].1.state, w[1].1.amp, w[0].1.state, w[0].1.amp
+            );
+        }
+        checked += 1;
+    }
+    println!("fade tail check: {checked} tracks, {born_to_coast} Born→Coasting");
+    assert!(born_to_coast > 0, "Born → Coasting path not exercised");
 }
 
 #[test]

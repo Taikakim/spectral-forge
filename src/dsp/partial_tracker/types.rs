@@ -32,9 +32,11 @@ pub struct Partial {
     pub state: PartialState,
     /// 0 until stage 3.
     pub noisiness: f32,
-    /// Lowest bin of the partial's span (Voronoi skirt of its peak).
+    /// Lowest bin of the partial's span: its Voronoi cell between the midpoints to its
+    /// frequency neighbours. Spans of one hop partition the bins. `low_k > high_k` means an
+    /// empty span (the cell holds no whole bin), so `low_k..=high_k` iterates nothing.
     pub low_k: u32,
-    /// Highest bin of the partial's span.
+    /// Highest bin of the partial's span (inclusive); see `low_k` for the empty case.
     pub high_k: u32,
 }
 

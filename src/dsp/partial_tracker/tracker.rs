@@ -12,7 +12,7 @@
 //!    (parabolic peak frequency when the in-window sweep exceeds 1 bin);
 //! 5. unmatched tracks coast on the prediction, then die;
 //! 6. unmatched peaks above the birth threshold are born, loudest first;
-//! 7. birth/death fades; dead tracks are removed;
+//! 7. birth/death fades (one continuous fade level per track); dead tracks are removed;
 //! 8. sort by frequency and assign Voronoi bin spans;
 //! 9. roll the previous-phase buffer.
 
@@ -55,8 +55,12 @@ struct Track {
     amp: f32,
     age: u32,
     state: PartialState,
-    /// Hops spent in the current Born / Coasting / Dying state (1 on entry).
+    /// Hops spent in the current state (1 on entry); counts the coast length.
     state_hops: u32,
+    /// Fade level in `0..=fade_hops + 1`; output gain = `fade_lvl / (fade_hops + 1)`.
+    /// Steps up while matched (Born → Active at full level), holds while Coasting and
+    /// steps down while Dying, so the gain never jumps when a fade is interrupted.
+    fade_lvl: u32,
     /// Index of the peak claimed this hop, or `u32::MAX`.
     peak: u32,
     /// |slope| (Hz/s) of the last `SLOPE_HOLD_HOPS` predictions (ring buffer).
@@ -208,11 +212,14 @@ impl PartialTracker {
         }
 
         // ── 4/5. Update matched, coast unmatched ───────────────────────────
+        let full = cfg.fade_hops + 1;
         for t in self.tracks.iter_mut() {
             t.age = t.age.saturating_add(1);
+            t.fade_lvl = t.fade_lvl.min(full); // fade_hops may change at runtime
             if t.state == PartialState::Dying {
                 t.freq = t.pred.clamp(0.0, nyquist);
                 t.state_hops += 1;
+                t.fade_lvl = t.fade_lvl.saturating_sub(1);
                 continue;
             }
             if t.peak != NO_PEAK {
@@ -235,19 +242,18 @@ impl PartialTracker {
                 };
                 t.kf.update(f_meas.clamp(0.5 * bin_hz, nyquist), dt);
                 t.freq = t.kf.freq().clamp(0.0, nyquist);
-                t.amp = pm.amp;
                 if pm.amp < death_lin {
+                    // Never louder than the previous hop while fading out.
+                    t.amp = pm.amp.min(t.amp);
                     enter(t, PartialState::Dying);
+                    t.fade_lvl = t.fade_lvl.saturating_sub(1);
                 } else {
-                    match t.state {
-                        PartialState::Born => {
-                            t.state_hops += 1;
-                            if t.state_hops > cfg.fade_hops {
-                                enter(t, PartialState::Active);
-                            }
-                        }
-                        PartialState::Coasting => enter(t, PartialState::Active),
-                        _ => {}
+                    t.amp = pm.amp;
+                    t.fade_lvl = (t.fade_lvl + 1).min(full);
+                    // An interrupted fade-in resumes where it stopped.
+                    let s = if t.fade_lvl < full { PartialState::Born } else { PartialState::Active };
+                    if s != t.state {
+                        enter(t, s);
                     }
                 }
             } else {
@@ -262,13 +268,13 @@ impl PartialTracker {
                 let lost = !(t.pred > 0.0 && t.pred < nyquist);
                 if t.state_hops > cfg.coast_hops || lost {
                     enter(t, PartialState::Dying);
+                    t.fade_lvl = t.fade_lvl.saturating_sub(1);
                 }
             }
         }
 
         // ── 7a. Remove finished deaths ─────────────────────────────────────
-        let fade = cfg.fade_hops;
-        self.tracks.retain(|t| !(t.state == PartialState::Dying && t.state_hops > fade));
+        self.tracks.retain(|t| !(t.state == PartialState::Dying && t.fade_lvl == 0));
 
         // ── 6. Births, loudest first ───────────────────────────────────────
         for oi in 0..n_peaks {
@@ -288,7 +294,7 @@ impl PartialTracker {
                 pm.freq
             }
             .clamp(0.5 * bin_hz, nyquist);
-            let state = if fade == 0 { PartialState::Active } else { PartialState::Born };
+            let state = if full == 1 { PartialState::Active } else { PartialState::Born };
             self.tracks.push(Track {
                 id: self.next_id,
                 kf: Kalman2::new(f),
@@ -299,6 +305,7 @@ impl PartialTracker {
                 age: 0,
                 state,
                 state_hops: 1,
+                fade_lvl: 1,
                 peak: NO_PEAK,
                 slope_hist: [0.0; SLOPE_HOLD_HOPS],
             });
@@ -309,12 +316,7 @@ impl PartialTracker {
         self.tracks.sort_unstable_by(|a, b| a.freq.total_cmp(&b.freq));
         self.out.clear();
         for t in self.tracks.iter() {
-            let ramp = (fade + 1) as f32;
-            let gain = match t.state {
-                PartialState::Born => t.state_hops as f32 / ramp,
-                PartialState::Dying => (fade + 1 - t.state_hops.min(fade + 1)) as f32 / ramp,
-                _ => 1.0,
-            };
+            let gain = t.fade_lvl as f32 / full as f32;
             self.out.push(Partial {
                 id: t.id,
                 freq_hz: t.freq,
