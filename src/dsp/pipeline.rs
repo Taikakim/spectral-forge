@@ -1420,6 +1420,7 @@ impl Pipeline {
         // hops per block, and main hop i read sidechain frame i. If the aux input appeared
         // after the main STFT was already mid-hop, the sidechain STFT started out of phase
         // and a block can differ by one hop (the lookup clamps), so allow a slack of 1.
+        // (sc_stft only advances while aux is present, so its hop phase can lag the main STFT.)
         debug_assert!(
             !sc_track || self.partial_bank.sc_len().abs_diff(sc_hop_idx[0]) <= 1,
             "sidechain partial frames ({}) out of step with main hops ({})",

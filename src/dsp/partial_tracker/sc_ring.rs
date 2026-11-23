@@ -23,6 +23,8 @@ const ZERO_PARTIAL: Partial = Partial {
 };
 
 /// Fixed-capacity store of per-hop partial frames for two channels.
+///
+/// Frames beyond capacity are dropped; main hops past the end see the last frame.
 pub struct ScPartialRing {
     /// `[hop][ch][track]` flattened.
     frames: Vec<Partial>,
@@ -60,13 +62,12 @@ impl ScPartialRing {
         self.pushed = [0; 2];
     }
 
-    /// Appends the next frame for channel `ch` (clamped to 0..=1). Silently drops the
-    /// frame if the ring is full; truncates to `MAX_TRACKS`. Never allocates.
+    /// Appends the next frame for channel `ch` (clamped to 0..=1). Drops the
+    /// frame if the ring is full (legal for very large host blocks); truncates to `MAX_TRACKS`. Never allocates.
     pub fn push(&mut self, ch: usize, p: &[Partial]) {
         let ch = ch.min(1);
         let i = self.pushed[ch];
         if i >= self.capacity {
-            debug_assert!(false, "sidechain partial ring overflow");
             return;
         }
         let n = p.len().min(MAX_TRACKS);

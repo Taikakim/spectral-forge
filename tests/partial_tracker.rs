@@ -566,15 +566,6 @@ fn sc_ring_frames_in_order() {
     ring.clear();
     assert_eq!(ring.len(), 0);
     assert!(ring.frame(0, 0).is_empty());
-    // Capacity overflow drops frames instead of allocating (release builds only: the
-    // overflow trips a debug_assert).
-    #[cfg(not(debug_assertions))]
-    {
-        for _ in 0..200 {
-            ring.push(0, &[mk_partial(1)]);
-        }
-        assert_eq!(ring.len(), spectral_forge::dsp::partial_tracker::SC_RING_HOPS);
-    }
 }
 
 #[test]
@@ -714,4 +705,19 @@ fn sc_silent_or_absent_is_empty() {
     // The ring clears at each block start.
     bank.begin_block(true, true);
     assert_eq!(bank.sc_len(), 0);
+}
+
+#[test]
+fn sc_ring_overflow_drops_and_clamps() {
+    use spectral_forge::dsp::partial_tracker::SC_RING_HOPS;
+    let mut ring = ScPartialRing::new();
+    for i in 0..70u32 {
+        ring.push(0, &[mk_partial(i)]);
+        ring.push(1, &[mk_partial(i)]);
+    }
+    assert_eq!(ring.len(), SC_RING_HOPS);
+    let last = ring.frame(SC_RING_HOPS - 1, 0)[0].id;
+    assert_eq!(last, SC_RING_HOPS as u32 - 1);
+    assert_eq!(ring.frame(69, 0)[0].id, last);
+    assert_eq!(ring.frame(69, 1)[0].id, last);
 }
