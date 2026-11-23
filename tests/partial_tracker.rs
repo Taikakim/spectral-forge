@@ -190,11 +190,11 @@ fn crossing_chirp_no_swaps() {
     let cfg = TrackerConfig::default();
     let secs = 3.0f64;
     let (c0, c1, amp) = (300.0f64, 2000.0f64, 0.1f64);
-    // (sr, N, bound = ceil(measured × 1.5)). Measured 2026-11-23 (Ruling H tracker):
-    // 48k: N512 2, N2048 6, N8192 1; 96k: N512 1, N2048 5, N8192 2.
+    // (sr, N, bound = ceil(measured × 1.5)). Measured 2026-11-23 (Ruling L tracker):
+    // 48k: N512 2, N2048 4, N8192 1; 96k: N512 1, N2048 5, N8192 2.
     let cases: [(f64, usize, usize); 6] = [
         (48_000.0, 512, 3),
-        (48_000.0, 2048, 9),
+        (48_000.0, 2048, 6),
         (48_000.0, 8192, 2),
         (96_000.0, 512, 2),
         (96_000.0, 2048, 8),
@@ -295,35 +295,21 @@ fn vibrato_worst_continuity(n: usize) -> f64 {
     worst
 }
 
-/// Brief requirement: ≥ 95 % at N ∈ {2048, 4096}; N=8192 printed only. NOT MET at N=4096.
-/// N=2048 is 100 % and is guarded by `vibrato_continuity_n2048`. Measured N=4096, h6–h10:
-/// - midpoint IF only (Ruling D): 3.7 / 5.2 / 4.5 / 3.7 / 5.2 %
-/// - Ruling H (parabolic above 1.5 bins/hop predicted chirp, current code): 9.7 / 6.0 / 7.5 / 7.5 / 6.7 %
-///
-/// At N=4096 the window spans half a vibrato cycle and h6–h10 sweep ~8 bins per frame. Each
-/// bin's phase-difference IF then reads close to that bin's own frequency, so the midpoint IF
-/// follows whichever bin the prediction picked, and the prediction errors compound. The IF is
-/// unreliable even near the vibrato's turning points, where the hop-to-hop slope is small but
-/// the sweep within one window is still several bins. Lowering the Ruling-H switch threshold
-/// (experiment, reverted) gave 1.0 → 6.7–10.4 %, 0.5 → 14–20 %, 0.25 → 20–26 %, and 0 (always
-/// parabolic) → 100 %. Kept runnable with `--ignored`; see task-2-report.md.
+/// Brief requirement: ≥ 95 % at N ∈ {2048, 4096}; N=8192 printed only.
+/// Measured 2026-11-23 (Ruling L, in-window sweep switch at 1.0 bin), h6–h10:
+/// N=2048 100 % on all; N=4096 97.0 / 97.0 / 97.8 / 100 / 97.8 %.
+/// History at N=4096: midpoint IF only (Ruling D) gave 3.7–5.2 %; the hop-slope switch
+/// (Ruling H) gave 6.0–9.7 %. The window spans half a vibrato cycle there, and a smeared
+/// partial's IF echoes whichever bin the prediction picked.
 #[test]
-#[ignore = "brief's 95 % bound unmet at N=4096 (Ruling H: 6.0 % worst); see doc comment"]
 fn vibrato_continuity() {
     for n in [2048usize, 4096] {
         let worst = vibrato_worst_continuity(n);
         assert!(worst >= 0.95, "N {n}: worst continuity {:.1} %", worst * 100.0);
     }
-    // Measured 2026-11-23 (Ruling H), h6–h10: 12.5 / 25.0 / 6.2 / 10.9 / 14.1 % (not asserted).
+    // Measured 2026-11-23 (Ruling L), h6–h10: 17.2 / 21.9 / 17.2 / 18.8 / 20.3 % (not asserted).
     let worst = vibrato_worst_continuity(8192);
     println!("vibrato N 8192: worst continuity {:.1} % (not asserted)", worst * 100.0);
-}
-
-#[test]
-fn vibrato_continuity_n2048() {
-    // Measured 2026-11-23: 100 % on h6–h10.
-    let worst = vibrato_worst_continuity(2048);
-    assert!(worst >= 0.95, "N 2048: worst continuity {:.1} %", worst * 100.0);
 }
 
 #[test]
@@ -355,11 +341,11 @@ fn noise_chatter_bounded() {
     let short = life.values().filter(|e| e.1 < last && e.0 < 5).count();
     let rate = short as f32 / secs;
     println!("noise chatter: {} ids; matched < 5 hops: {short} ({rate:.1}/s)", life.len());
-    // Measured 2026-11-23 (Ruling H tracker): 691 short tracks of 1874 IDs = 345.5/s.
-    // Bound = measured × 1.5 = 518.25/s (above the brief's 200/s starting bound).
+    // Measured 2026-11-23 (Ruling L tracker): 704 short tracks of 1968 IDs = 352/s.
+    // Bound = measured × 1.5 = 528/s (above the brief's 200/s starting bound).
     // Each noise bin (≈ −45 dBFS) clears the birth threshold (−58 dB re the 0 dBFS sine), so
     // the noise itself is tracked; stage 2's SMR pruning is expected to cut this.
-    assert!(rate <= 518.25, "short-track rate {rate}/s");
+    assert!(rate <= 528.0, "short-track rate {rate}/s");
 }
 
 #[test]

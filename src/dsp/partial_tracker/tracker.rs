@@ -9,7 +9,7 @@
 //! 3. greedy matching: peaks in descending amplitude each claim the nearest
 //!    unclaimed track within the relative gate `|f_peak − f̂| / f̂ ≤ gate_rel`;
 //! 4. matched tracks update with the midpoint-time IF shifted to frame time
-//!    (parabolic peak frequency when the predicted chirp exceeds 1.5 bins/hop);
+//!    (parabolic peak frequency when the in-window sweep exceeds 1 bin);
 //! 5. unmatched tracks coast on the prediction, then die;
 //! 6. unmatched peaks above the birth threshold are born, loudest first;
 //! 7. birth/death fades; dead tracks are removed;
@@ -30,9 +30,16 @@ use crate::dsp::plpv::detect_peaks;
 const MAX_PEAKS: usize = MAX_NUM_BINS / 2;
 /// Amplitude multiplier per coasting hop.
 const COAST_DECAY: f32 = 0.5;
-/// Above this predicted chirp (bins/hop) the phase-difference IF is ambiguous at
-/// 4× overlap (spec §6.2); the parabolic peak frequency is used instead (Ruling H).
-const MAX_IF_CHIRP_BINS: f32 = 1.5;
+/// Largest in-window sweep (bins swept across one analysis window) at which the
+/// phase-difference IF is trusted (Ruling L). Above it the partial is smeared across
+/// several bins, each bin's IF reads close to that bin's own frequency, and the IF just
+/// echoes the bin the prediction picked; the parabolic peak frequency (current-frame
+/// time) is used instead. Below it the midpoint IF (Ruling D) is more accurate, which
+/// matters most for stationary partials at small N.
+const MAX_IF_SWEEP_BINS: f32 = 1.0;
+/// Hops of |slope| max-hold: one analysis window at 4× overlap, so vibrato turning
+/// points (small hop slope, large in-window sweep) stay flagged.
+const SLOPE_HOLD_HOPS: usize = OVERLAP;
 
 #[derive(Clone, Copy, Debug)]
 struct Track {
@@ -52,6 +59,8 @@ struct Track {
     state_hops: u32,
     /// Index of the peak claimed this hop, or `u32::MAX`.
     peak: u32,
+    /// |slope| (Hz/s) of the last `SLOPE_HOLD_HOPS` predictions (ring buffer).
+    slope_hist: [f32; SLOPE_HOLD_HOPS],
 }
 
 const NO_PEAK: u32 = u32::MAX;
@@ -175,6 +184,7 @@ impl PartialTracker {
             t.prev_freq = t.freq;
             t.pred = t.kf.predict(dt);
             t.peak = NO_PEAK;
+            t.slope_hist[t.age as usize % SLOPE_HOLD_HOPS] = t.kf.slope().abs();
         }
 
         // ── 3. Greedy matching, loudest peak first ─────────────────────────
@@ -207,11 +217,11 @@ impl PartialTracker {
             }
             if t.peak != NO_PEAK {
                 let pm = self.meas[t.peak as usize];
-                // Ruling H: the phase-difference IF is unambiguous only below
-                // MAX_IF_CHIRP_BINS bins/hop (spec §6.2). Faster predicted chirps use
-                // the parabolic peak, which is already current-frame time.
-                let chirp_bins = (t.kf.slope() * dt / bin_hz).abs();
-                let f_meas = if self.have_prev && chirp_bins <= MAX_IF_CHIRP_BINS {
+                // Ruling L: bins swept across one window by the max-held slope,
+                // |slope|·(N/sr) Hz over the window / (sr/N) Hz per bin.
+                let max_slope = t.slope_hist.iter().copied().fold(0.0f32, f32::max);
+                let sweep_bins = max_slope * (n as f32 / sr) * (n as f32 / sr);
+                let f_meas = if self.have_prev && sweep_bins <= MAX_IF_SWEEP_BINS {
                     // Ruling D: IF is midpoint-time; predict the midpoint, then
                     // shift the estimate to the current frame centre.
                     let f_mid_pred = 0.5 * (t.prev_freq + t.pred);
@@ -290,6 +300,7 @@ impl PartialTracker {
                 state,
                 state_hops: 1,
                 peak: NO_PEAK,
+                slope_hist: [0.0; SLOPE_HOLD_HOPS],
             });
             self.next_id = self.next_id.wrapping_add(1);
         }
