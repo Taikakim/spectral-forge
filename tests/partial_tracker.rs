@@ -764,3 +764,145 @@ fn sc_frame_falls_back_to_tracker_when_ring_empty() {
     assert!(has_near(a, 440.0) && !has_near(a, 660.0), "{a:?}");
     assert!(has_near(b, 660.0) && !has_near(b, 440.0), "{b:?}");
 }
+
+// ---- Task 5: overlay transport, heartbeat, live config ----
+
+mod overlay {
+    use spectral_forge::bridge::SharedState;
+    use spectral_forge::dsp::partial_tracker::{
+        fill_overlay_frame, overlay_alive, OverlayFrame, OverlaySource, Partial, PartialState,
+        ScTrackMode, MAX_TRACKS, OVERLAY_RING_FRAMES,
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn partial(id: u32, amp: f32) -> Partial {
+        Partial {
+            id,
+            freq_hz: 440.0 * id as f32,
+            amp,
+            slope_hz_s: 0.0,
+            age: 3,
+            state: PartialState::Active,
+            noisiness: 0.0,
+            low_k: 0,
+            high_k: 0,
+        }
+    }
+
+    #[test]
+    fn fill_overlay_frame_converts_db() {
+        let mut f = OverlayFrame::EMPTY;
+        let p = [partial(1, 1.0), partial(2, 0.5)];
+        fill_overlay_frame(&mut f, 7, 44_100.0, 4096, &p);
+        assert_eq!(f.count, 2);
+        assert_eq!(f.hop, 7);
+        assert_eq!(f.fft_size, 4096);
+        assert_eq!(f.sample_rate, 44_100.0);
+        assert!(f.tracks[0].amp_db.abs() < 0.01);
+        assert!((f.tracks[1].amp_db + 6.02).abs() < 0.01, "{}", f.tracks[1].amp_db);
+        assert_eq!(f.tracks[1].id, 2);
+        assert_eq!(f.tracks[1].freq_hz, 880.0);
+        assert_eq!(f.tracks[1].state, PartialState::Active);
+        // Zero amplitude stays finite.
+        fill_overlay_frame(&mut f, 8, 44_100.0, 4096, &[partial(3, 0.0)]);
+        assert!(f.tracks[0].amp_db.is_finite());
+    }
+
+    #[test]
+    fn fill_overlay_frame_caps_at_max_tracks() {
+        let mut f = OverlayFrame::EMPTY;
+        let p: Vec<Partial> = (0..MAX_TRACKS + 10).map(|i| partial(i as u32, 0.1)).collect();
+        fill_overlay_frame(&mut f, 0, 48_000.0, 2048, &p);
+        assert_eq!(f.count as usize, MAX_TRACKS);
+    }
+
+    #[test]
+    fn overlay_heartbeat_times_out() {
+        let sr = 48_000.0;
+        // Fresh change is alive regardless of the counter.
+        assert!(overlay_alive(3, 4, 1_000_000, sr));
+        // Unchanged: alive just inside 250 ms, dead at 250 ms.
+        assert!(overlay_alive(4, 4, 11_999, sr));
+        assert!(!overlay_alive(4, 4, 12_000, sr));
+        assert!(!overlay_alive(0, 0, u64::MAX, sr));
+    }
+
+    #[test]
+    fn ring_full_does_not_block() {
+        let mut sh = SharedState::new(2048, 48_000.0);
+        let frame = OverlayFrame::EMPTY;
+        let mut accepted = 0;
+        for _ in 0..600 {
+            if sh.overlay_tx.push(frame).is_ok() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, OVERLAY_RING_FRAMES);
+        assert_eq!(OVERLAY_RING_FRAMES, 512);
+        let rx = sh.overlay_rx.lock();
+        assert_eq!(rx.slots(), 512);
+    }
+
+    #[test]
+    fn ring_preserves_order() {
+        let mut sh = SharedState::new(2048, 48_000.0);
+        for h in 0..5u64 {
+            let mut f = OverlayFrame::EMPTY;
+            f.hop = h;
+            sh.overlay_tx.push(f).ok().unwrap();
+        }
+        let mut rx = sh.overlay_rx.lock();
+        for h in 0..5u64 {
+            assert_eq!(rx.pop().unwrap().hop, h);
+        }
+        assert!(rx.pop().is_err());
+    }
+
+    #[test]
+    fn config_from_atomics_defaults_match_tracker_defaults() {
+        let sh = SharedState::new(2048, 48_000.0);
+        let c = sh.tracker_config();
+        let d = spectral_forge::dsp::partial_tracker::TrackerConfig::default();
+        assert_eq!(c.rel_threshold_db, d.rel_threshold_db);
+        assert_eq!(c.gate_rel, d.gate_rel);
+        assert_eq!(c.coast_hops, d.coast_hops);
+        assert_eq!(c.sc_mode, d.sc_mode);
+    }
+
+    #[test]
+    fn config_from_atomics_clamps() {
+        let sh = SharedState::new(2048, 48_000.0);
+        sh.tracker_rel_threshold_db.store(-500.0);
+        sh.tracker_gate_rel.store(5.0);
+        sh.tracker_coast_hops.store(99, Relaxed);
+        sh.tracker_sc_mode.store(1, Relaxed);
+        let c = sh.tracker_config();
+        assert_eq!(c.rel_threshold_db, -100.0);
+        assert_eq!(c.gate_rel, 0.1);
+        assert_eq!(c.coast_hops, 8);
+        assert_eq!(c.sc_mode, ScTrackMode::Stereo);
+
+        sh.tracker_rel_threshold_db.store(10.0);
+        sh.tracker_gate_rel.store(0.0);
+        sh.tracker_coast_hops.store(0, Relaxed);
+        sh.tracker_sc_mode.store(7, Relaxed);
+        let c = sh.tracker_config();
+        assert_eq!(c.rel_threshold_db, -20.0);
+        assert_eq!(c.gate_rel, 0.005);
+        assert_eq!(c.coast_hops, 0);
+        assert_eq!(c.sc_mode, ScTrackMode::Mono);
+        // Fields the dev controls do not own keep their defaults.
+        assert_eq!(c.fade_hops, 2);
+        assert_eq!(c.floor_dbfs, -100.0);
+    }
+
+    #[test]
+    fn overlay_source_roundtrip() {
+        for s in [OverlaySource::Main0, OverlaySource::Main1, OverlaySource::ScL, OverlaySource::ScR] {
+            assert_eq!(OverlaySource::from_u8(s as u8), s);
+        }
+        assert_eq!(OverlaySource::from_u8(200), OverlaySource::Main0);
+        assert_eq!(OverlaySource::ScR.channel(), 1);
+        assert!(OverlaySource::ScL.is_sidechain());
+    }
+}

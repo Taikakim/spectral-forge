@@ -23,6 +23,7 @@ serde_json = "1"
 directories = "5.0"
 opener = "0.7"
 smallvec = "1"
+rtrb = "0.3"
 
 [features]
 # Enables probe infrastructure for calibration integration tests.

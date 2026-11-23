@@ -149,8 +149,16 @@ pub struct Pipeline {
     /// that gate resets them. Allocated at construction; `reset` never allocates, so it is
     /// also safe from `clear_state`.
     partial_bank: crate::dsp::partial_tracker::PartialTrackerBank,
-    /// Tracker tunables. `TrackerConfig::default()` until the dev overlay controls land.
+    /// Tracker tunables, refreshed once per block from the GUI-written dev atomics.
     tracker_cfg: crate::dsp::partial_tracker::TrackerConfig,
+    /// Overlay heartbeat bookkeeping: last value seen and samples elapsed since it last
+    /// changed. Starts "long ago" so the overlay is inactive until the GUI beats.
+    overlay_last_seen: u64,
+    overlay_idle_samples: u64,
+    /// Per-channel monotonic hop counters stamped into overlay frames.
+    overlay_hop: [u64; 2],
+    /// Preallocated scratch for the frame pushed to the GUI ring (about 4 KiB).
+    overlay_frame: Box<crate::dsp::partial_tracker::OverlayFrame>,
     /// MIDI state mirrored from `lib.rs::process()`. Updated before each block,
     /// read inside the hop closure to populate ModuleContext.
     held_notes:         [bool; crate::dsp::midi::NUM_MIDI_NOTES],
@@ -284,6 +292,10 @@ impl Pipeline {
             harmonic_groups,
             partial_bank,
             tracker_cfg: crate::dsp::partial_tracker::TrackerConfig::default(),
+            overlay_last_seen: 0,
+            overlay_idle_samples: u64::MAX,
+            overlay_hop: [0; 2],
+            overlay_frame: Box::new(crate::dsp::partial_tracker::OverlayFrame::EMPTY),
             held_notes:         [false; crate::dsp::midi::NUM_MIDI_NOTES],
             held_pitch_classes: [false; crate::dsp::midi::NUM_PITCH_CLASSES],
             ring_transforms: [RingTransformState::default(); RING_KEY_COUNT],
@@ -573,12 +585,33 @@ impl Pipeline {
             }
         }
 
-        // Partial tracker gate. The overlay flag arrives with the dev overlay; until
-        // then only slot specs can demand partials. Computed before the sidechain pass
-        // because the sidechain trackers run inside it. `begin_block` resets the trackers
-        // on a rising edge so stale tracks never survive a gap, and clears the sidechain
-        // partial ring. Sidechain tracking needs the gate AND an aux input.
-        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, false);
+        // Dev overlay: the GUI bumps a heartbeat every frame it paints; the overlay counts
+        // as open while that value keeps changing (250 ms timeout, measured in samples).
+        // Live tracker tunables come from the GUI-written atomics, clamped, once per block.
+        let heartbeat = shared.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
+        let overlay_active = crate::dsp::partial_tracker::overlay_alive(
+            self.overlay_last_seen,
+            heartbeat,
+            self.overlay_idle_samples,
+            self.sample_rate,
+        );
+        if heartbeat != self.overlay_last_seen {
+            self.overlay_last_seen = heartbeat;
+            self.overlay_idle_samples = 0;
+        } else {
+            self.overlay_idle_samples = self.overlay_idle_samples.saturating_add(block_size as u64);
+        }
+        let overlay_src = crate::dsp::partial_tracker::OverlaySource::from_u8(
+            shared.overlay_source.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        self.tracker_cfg = shared.tracker_config();
+
+        // Partial tracker gate: slot specs or an open overlay demand partials. Computed
+        // before the sidechain pass because the sidechain trackers run inside it.
+        // `begin_block` resets the trackers on a rising edge so stale tracks never survive
+        // a gap, and clears the sidechain partial ring. Sidechain tracking needs the gate
+        // AND an aux input (so a sidechain overlay source works whenever aux is present).
+        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, overlay_active);
         let sc_has_aux = aux.inputs.get(0).map(|a| a.samples() > 0).unwrap_or(false);
         let sc_track = any_needs_partials && sc_has_aux;
         self.partial_bank.begin_block(any_needs_partials, sc_track);
@@ -1158,6 +1191,9 @@ impl Pipeline {
         let harmonic_groups_ref      = &mut self.harmonic_groups;
         let partial_bank_ref         = &mut self.partial_bank;
         let tracker_cfg_ref          = &self.tracker_cfg;
+        let overlay_tx_ref           = &mut shared.overlay_tx;
+        let overlay_frame_ref        = &mut *self.overlay_frame;
+        let overlay_hop_ref          = &mut self.overlay_hop;
         let sample_rate              = self.sample_rate;
         let pending_hop_frames       = &mut self.pending_hop_frames;
         let mut pending_hops: usize  = 0;
@@ -1364,6 +1400,24 @@ impl Pipeline {
                 hop_ctx.partials = Some(partial_bank_ref.main_partials(ch));
                 // Sidechain partials for the same hop (empty when there is no aux input).
                 hop_ctx.sc_partials = Some(partial_bank_ref.sc_frame(sc_hop_idx[ch], ch));
+                // Overlay: one frame per main hop for the selected source only. A full ring
+                // drops the frame; the audio thread never waits for the GUI.
+                if overlay_active && ch == overlay_src.channel() {
+                    let src: &[crate::dsp::partial_tracker::Partial] = if overlay_src.is_sidechain() {
+                        partial_bank_ref.sc_frame(sc_hop_idx[ch], ch)
+                    } else {
+                        partial_bank_ref.main_partials(ch)
+                    };
+                    crate::dsp::partial_tracker::fill_overlay_frame(
+                        overlay_frame_ref,
+                        overlay_hop_ref[ch],
+                        sample_rate,
+                        fft_size as u32,
+                        src,
+                    );
+                    let _ = overlay_tx_ref.push(*overlay_frame_ref);
+                    overlay_hop_ref[ch] += 1;
+                }
                 sc_hop_idx[ch] += 1;
             }
 

@@ -1,5 +1,6 @@
 use parking_lot::Mutex;
-use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize}};
+use crate::dsp::partial_tracker::{OverlayFrame, OVERLAY_RING_FRAMES};
 use triple_buffer::{TripleBuffer, Input as TbInput, Output as TbOutput};
 use crate::dsp::modulation_ring::RingStateBank;
 
@@ -43,6 +44,22 @@ pub struct SharedState {
     pub sc_envelope_rx:   Arc<Mutex<TbOutput<Vec<f32>>>>,
 
     pub sample_rate: Arc<AtomicF32>,
+
+    /// Partial-tracker overlay frames, audio -> GUI. SPSC and lossless until full (a full
+    /// ring drops new frames). The GUI drains `overlay_rx` each frame it paints the overlay.
+    pub overlay_tx: rtrb::Producer<OverlayFrame>,
+    pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayFrame>>>,
+    /// The GUI increments this every frame it paints the overlay; the audio thread treats
+    /// the overlay as open while it keeps changing (see `overlay_alive`).
+    pub overlay_heartbeat: Arc<AtomicU64>,
+    /// `OverlaySource` as u8: which tracker's frames the audio thread pushes.
+    pub overlay_source: Arc<AtomicU8>,
+    /// Live tracker dev config, written by the GUI, read once per block.
+    /// 0 = Mono, 1 = Stereo.
+    pub tracker_sc_mode: Arc<AtomicU8>,
+    pub tracker_rel_threshold_db: Arc<AtomicF32>,
+    pub tracker_gate_rel: Arc<AtomicF32>,
+    pub tracker_coast_hops: Arc<AtomicU32>,
 
     /// Per-node modulation ring state. GUI writes on click; audio thread may
     /// clone for RT-safe read (378-byte copy, no heap).
@@ -92,6 +109,9 @@ impl SharedState {
         let (suppression_tx, suppression_rx) = TripleBuffer::new(&zero_bins).split();
         let (sc_envelope_tx, sc_envelope_rx) = TripleBuffer::new(&zero_bins).split();
 
+        let (overlay_tx, overlay_rx) = rtrb::RingBuffer::new(OVERLAY_RING_FRAMES);
+        let cfg_default = crate::dsp::partial_tracker::TrackerConfig::default();
+
         Self {
             num_bins: MAX_NUM_BINS,
             fft_size: Arc::new(AtomicUsize::new(initial_fft_size)),
@@ -107,6 +127,25 @@ impl SharedState {
             sc_envelope_rx: Arc::new(Mutex::new(sc_envelope_rx)),
             sample_rate: Arc::new(AtomicF32::new(sample_rate)),
             ring_states: Arc::new(Mutex::new(RingStateBank::default())),
+            overlay_tx,
+            overlay_rx: Arc::new(Mutex::new(overlay_rx)),
+            overlay_heartbeat: Arc::new(AtomicU64::new(0)),
+            overlay_source: Arc::new(AtomicU8::new(0)),
+            tracker_sc_mode: Arc::new(AtomicU8::new(0)),
+            tracker_rel_threshold_db: Arc::new(AtomicF32::new(cfg_default.rel_threshold_db)),
+            tracker_gate_rel: Arc::new(AtomicF32::new(cfg_default.gate_rel)),
+            tracker_coast_hops: Arc::new(AtomicU32::new(cfg_default.coast_hops)),
         }
+    }
+
+    /// Snapshot of the live tracker dev config, clamped to its ranges. Wait-free.
+    pub fn tracker_config(&self) -> crate::dsp::partial_tracker::TrackerConfig {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::dsp::partial_tracker::tracker_config_from_live(
+            self.tracker_rel_threshold_db.load(),
+            self.tracker_gate_rel.load(),
+            self.tracker_coast_hops.load(Relaxed),
+            self.tracker_sc_mode.load(Relaxed),
+        )
     }
 }
