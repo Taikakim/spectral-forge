@@ -64,46 +64,55 @@ fn estimate_freq_stationary_cents() {
 
 #[test]
 fn estimate_freq_uses_prediction_on_fast_chirp() {
-    // 2 oct/s exponential chirp, N = 4096 at 48 kHz (hop 1024 = 21.3 ms), 100 Hz
-    // up to ~200 Hz: 0.25 to 0.5 bins/hop. Faster chirps (>~0.5 bins/hop) pick up
-    // a window-chirp bias of up to half a hop of drift (~25 cents), which is the
-    // Kalman filter's job to smooth, not the per-frame estimate's.
-    let (n, sr, f0) = (4096usize, 48_000.0f64, 100.0f64);
+    // 2 oct/s exponential chirp, N = 4096 at 48 kHz (hop 1024 = 21.3 ms).
+    // Starts at 300 Hz and 500 Hz: about 0.75 to 1.3 bins/hop, rising during the run.
+    let (n, sr) = (4096usize, 48_000.0f64);
     let hop = n / 4;
     let rate = 2.0f64; // octaves per second
     let total = n * 6;
-    // phase(t) = 2π f0 (2^(rate t) - 1) / (rate ln 2)
-    let sig: Vec<f32> = (0..total)
-        .map(|i| {
-            let t = i as f64 / sr;
-            let ph = std::f64::consts::TAU * f0 * ((rate * t * std::f64::consts::LN_2).exp() - 1.0)
-                / (rate * std::f64::consts::LN_2);
-            (0.5 * ph.sin()) as f32
-        })
-        .collect();
-    let freq_at = |t: f64| f0 * (rate * t).exp2();
-    let frames = common::stft_frames(&sig, n);
-    let mags: Vec<Vec<f32>> =
-        frames.iter().map(|fr| fr.iter().map(|c| c.norm()).collect()).collect();
-    let phases: Vec<Vec<f32>> =
-        frames.iter().map(|fr| fr.iter().map(|c| c.arg()).collect()).collect();
-    // Frame i is centred at (i·hop + n/2)/sr. The IF measures the frequency at
-    // the midpoint of the interval between frames i-1 and i.
-    let centre = |i: usize| (i * hop + n / 2) as f64 / sr;
-    let (mut sum_pred, mut sum_none) = (0.0f32, 0.0f32);
-    for i in 2..frames.len() {
-        let t_mid = 0.5 * (centre(i - 1) + centre(i));
-        let truth = freq_at(t_mid) as f32;
-        let prev_true = freq_at(centre(i - 1)) as f32;
-        let k = argmax(&mags[i]);
-        let with = estimate_freq(Some(prev_true), k, &mags[i], &phases[i - 1], &phases[i], n, hop, sr as f32);
-        let without = estimate_freq(None, k, &mags[i], &phases[i - 1], &phases[i], n, hop, sr as f32);
-        let (e_with, e_without) = (cents(with, truth), cents(without, truth));
-        assert!(e_with < 10.0, "hop {i}: with prediction {with} vs {truth}: {e_with} cents");
-        sum_pred += e_with;
-        sum_none += e_without;
+    for f0 in [300.0f64, 500.0] {
+        // phase(t) = 2π f0 (2^(rate t) - 1) / (rate ln 2)
+        let sig: Vec<f32> = (0..total)
+            .map(|i| {
+                let t = i as f64 / sr;
+                let ph = std::f64::consts::TAU
+                    * f0
+                    * ((rate * t * std::f64::consts::LN_2).exp() - 1.0)
+                    / (rate * std::f64::consts::LN_2);
+                (0.5 * ph.sin()) as f32
+            })
+            .collect();
+        let freq_at = |t: f64| f0 * (rate * t).exp2();
+        let frames = common::stft_frames(&sig, n);
+        let mags: Vec<Vec<f32>> =
+            frames.iter().map(|fr| fr.iter().map(|c| c.norm()).collect()).collect();
+        let phases: Vec<Vec<f32>> =
+            frames.iter().map(|fr| fr.iter().map(|c| c.arg()).collect()).collect();
+        // Frame i is centred at (i·hop + n/2)/sr. The IF describes the midpoint of
+        // the interval between frames i-1 and i; the prediction is the true
+        // midpoint frequency (what the tracker passes as its predicted midpoint).
+        let centre = |i: usize| (i * hop + n / 2) as f64 / sr;
+        let (mut sum_with, mut sum_none, mut max_with) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 2..frames.len() {
+            let truth = freq_at(0.5 * (centre(i - 1) + centre(i))) as f32;
+            let k = argmax(&mags[i]);
+            let with = estimate_freq(
+                Some(truth), k, &mags[i], &phases[i - 1], &phases[i], n, hop, sr as f32,
+            );
+            let without = estimate_freq(
+                None, k, &mags[i], &phases[i - 1], &phases[i], n, hop, sr as f32,
+            );
+            let e_with = cents(with, truth);
+            max_with = max_with.max(e_with);
+            sum_with += e_with;
+            sum_none += cents(without, truth);
+        }
+        assert!(max_with <= 15.0, "f0 {f0}: max error with prediction {max_with} cents");
+        assert!(
+            sum_with < 0.8 * sum_none,
+            "f0 {f0}: prediction should help: {sum_with} vs {sum_none} cents"
+        );
     }
-    assert!(sum_pred <= sum_none, "prediction should not hurt: {sum_pred} vs {sum_none} cents");
 }
 
 #[test]

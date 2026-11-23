@@ -4,7 +4,8 @@
 use crate::dsp::plpv::principal_arg;
 use std::f32::consts::TAU;
 
-/// Maximum IF/parabolic disagreement (in bins) before the IF is distrusted.
+/// Maximum distance (in bins) between an IF and the bin it was measured at
+/// before the IF is distrusted (it is then not self-consistent).
 const MAX_DISAGREE_BINS: f32 = 0.75;
 const LOG_EPS: f32 = 1.0e-20;
 
@@ -52,11 +53,17 @@ pub fn bin_if_hz(
 
 /// Best frequency estimate (Hz) for a spectral peak at `peak_k`.
 ///
-/// The IF is evaluated at the bin nearest `predicted_hz` (the Kalman
-/// prediction) when given, else at `peak_k`. If that IF and the log-parabolic
-/// position of the peak differ by more than 0.75 bins, the parabolic estimate
-/// is returned instead. `mags`, `prev_phase`, `curr_phase` are full spectra
-/// (index = bin).
+/// The phase-difference IF describes the *midpoint* between the previous and
+/// current frame centres, so the returned frequency is a midpoint-time value
+/// (the caller shifts it to the frame centre with its Kalman slope).
+///
+/// `predicted_hz` is the predicted *midpoint* frequency (the tracker passes
+/// `(f_prev_est + f_pred) / 2`); the IF is measured at the bin nearest to it,
+/// clamped to `peak_k ± 2` and to valid bins. With `None` the IF is measured at
+/// `peak_k`. If the IF is not self-consistent with the bin it was measured at
+/// (`|f_if − k_if·bin_hz| > 0.75` bins), the log-parabolic frequency of the
+/// peak is returned instead. `mags`, `prev_phase`, `curr_phase` are full
+/// spectra (index = bin) of equal, non-zero length.
 pub fn estimate_freq(
     predicted_hz: Option<f32>,
     peak_k: usize,
@@ -67,19 +74,23 @@ pub fn estimate_freq(
     hop: usize,
     sr: f32,
 ) -> f32 {
+    debug_assert!(!mags.is_empty());
+    debug_assert_eq!(mags.len(), prev_phase.len());
+    debug_assert_eq!(mags.len(), curr_phase.len());
     let bin_hz = sr / fft_size as f32;
-    let (frac, _) = parabolic_peak(mags, peak_k);
-    let f_par = frac * bin_hz;
 
     let last = mags.len() - 1;
     let k_if = match predicted_hz {
-        Some(p) => ((p / bin_hz).round().max(0.0) as usize).min(last),
+        Some(p) => {
+            let nearest = (p / bin_hz).round().max(0.0) as usize;
+            nearest.clamp(peak_k.saturating_sub(2), (peak_k + 2).min(last))
+        }
         None => peak_k,
     };
     let f_if = bin_if_hz(prev_phase[k_if], curr_phase[k_if], k_if, fft_size, hop, sr);
 
-    if (f_if - f_par).abs() > MAX_DISAGREE_BINS * bin_hz {
-        f_par
+    if (f_if - k_if as f32 * bin_hz).abs() > MAX_DISAGREE_BINS * bin_hz {
+        parabolic_peak(mags, peak_k).0 * bin_hz
     } else {
         f_if
     }

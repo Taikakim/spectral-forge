@@ -65,7 +65,7 @@ impl Kalman2 {
         let innov = meas_hz - self.f;
         self.f += k0 * innov;
         self.fdot += k1 * innov;
-        // Joseph-free form is fine here: P = (I - K H) P, kept symmetric.
+        // Standard (I - K H) P form, with H = [1, 0]; symmetric by construction.
         let n00 = (1.0 - k0) * p00;
         let n01 = (1.0 - k0) * p01;
         let n11 = p11 - k1 * p01;
