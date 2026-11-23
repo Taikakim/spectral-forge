@@ -29,6 +29,8 @@ pub struct PartialTrackerBank {
     /// Complex mid scratch for Mono sidechain tracking.
     mid_scratch: Vec<Complex<f32>>,
     sc_mode: ScTrackMode,
+    /// Whether sidechain tracking is active this block (set by `begin_block`).
+    sc_block_active: bool,
     sample_rate: f32,
     fft_size: usize,
     was_active_main: bool,
@@ -50,6 +52,7 @@ impl PartialTrackerBank {
             sc_ring: ScPartialRing::new(),
             mid_scratch: vec![Complex::new(0.0, 0.0); MAX_NUM_BINS],
             sc_mode: ScTrackMode::Mono,
+            sc_block_active: false,
             sample_rate: 48_000.0,
             fft_size: 2048,
             was_active_main: false,
@@ -71,6 +74,7 @@ impl PartialTrackerBank {
     /// activity flag resets the trackers it governs. Also clears the sidechain ring.
     pub fn begin_block(&mut self, main_active: bool, sc_active: bool) {
         self.sc_ring.clear();
+        self.sc_block_active = sc_active;
         if main_active && !self.was_active_main {
             for t in self.main.iter_mut() {
                 t.reset(self.sample_rate, self.fft_size);
@@ -135,9 +139,26 @@ impl PartialTrackerBank {
     }
 
     /// Sidechain partials of hop `hop_in_block` for pipeline channel `ch`. The hop index
-    /// clamps to the last stored frame; empty when no sidechain tracking ran this block.
+    /// clamps to the last stored frame. When tracking is active this block but the ring is
+    /// still empty (the sidechain STFT completed no hop yet, since its hop phase can differ
+    /// from the main STFT's), returns the sidechain tracker's last partials instead. Empty
+    /// when sidechain tracking is not active (no aux / gate off).
     pub fn sc_frame(&self, hop_in_block: usize, ch: usize) -> &[Partial] {
-        self.sc_ring.frame(hop_in_block, ch)
+        if !self.sc_ring.is_empty() {
+            return self.sc_ring.frame(hop_in_block, ch);
+        }
+        if !self.sc_block_active {
+            return &[];
+        }
+        match self.sc_mode {
+            ScTrackMode::Mono => self.sc[0].partials(),
+            ScTrackMode::Stereo => self.sc[ch.min(1)].partials(),
+        }
+    }
+
+    /// Maximum sidechain hops stored per block.
+    pub fn sc_capacity(&self) -> usize {
+        self.sc_ring.capacity()
     }
 
     /// Number of sidechain hops stored this block.

@@ -721,3 +721,46 @@ fn sc_ring_overflow_drops_and_clamps() {
     assert_eq!(ring.frame(69, 0)[0].id, last);
     assert_eq!(ring.frame(69, 1)[0].id, last);
 }
+
+#[test]
+fn sc_frame_falls_back_to_tracker_when_ring_empty() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let (l, r) = lr_frames(sr, n, 12);
+    let mono = TrackerConfig::default();
+    let mut stereo = mono;
+    stereo.sc_mode = ScTrackMode::Stereo;
+
+    // Mono: a block in which the sidechain STFT completed no hop still sees the live tracks.
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    for i in 0..10 {
+        bank.begin_block(true, true);
+        bank.process_sc_mono(&l[i], &r[i], &mono);
+    }
+    let last = bank.sc_frame(0, 0).to_vec();
+    assert!(has_near(&last, 440.0) && has_near(&last, 660.0));
+    bank.begin_block(true, true);
+    assert_eq!(bank.sc_len(), 0);
+    for ch in 0..2 {
+        let f = bank.sc_frame(0, ch);
+        assert_eq!(f.len(), last.len(), "ch {ch}");
+        assert!(f.iter().zip(&last).all(|(a, b)| a.id == b.id && a.freq_hz == b.freq_hz));
+    }
+    // Not active (aux gone): empty again.
+    bank.begin_block(true, false);
+    assert!(bank.sc_frame(0, 0).is_empty());
+
+    // Stereo: each channel falls back to its own tracker.
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    for i in 0..10 {
+        bank.begin_block(true, true);
+        bank.process_sc(0, &l[i], &stereo);
+        bank.process_sc(1, &r[i], &stereo);
+    }
+    bank.begin_block(true, true);
+    assert_eq!(bank.sc_len(), 0);
+    let (a, b) = (bank.sc_frame(0, 0), bank.sc_frame(0, 1));
+    assert!(has_near(a, 440.0) && !has_near(a, 660.0), "{a:?}");
+    assert!(has_near(b, 660.0) && !has_near(b, 440.0), "{b:?}");
+}

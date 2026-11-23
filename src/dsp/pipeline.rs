@@ -1421,8 +1421,11 @@ impl Pipeline {
         // after the main STFT was already mid-hop, the sidechain STFT started out of phase
         // and a block can differ by one hop (the lookup clamps), so allow a slack of 1.
         // (sc_stft only advances while aux is present, so its hop phase can lag the main STFT.)
+        // Skipped when the ring is full: blocks over its capacity drop the extra frames.
         debug_assert!(
-            !sc_track || self.partial_bank.sc_len().abs_diff(sc_hop_idx[0]) <= 1,
+            !sc_track
+                || self.partial_bank.sc_len() >= self.partial_bank.sc_capacity()
+                || self.partial_bank.sc_len().abs_diff(sc_hop_idx[0]) <= 1,
             "sidechain partial frames ({}) out of step with main hops ({})",
             self.partial_bank.sc_len(),
             sc_hop_idx[0],

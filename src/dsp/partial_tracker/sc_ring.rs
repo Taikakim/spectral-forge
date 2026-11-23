@@ -94,6 +94,11 @@ impl ScPartialRing {
         self.pushed[0].max(self.pushed[1])
     }
 
+    /// Maximum hops stored per channel.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
