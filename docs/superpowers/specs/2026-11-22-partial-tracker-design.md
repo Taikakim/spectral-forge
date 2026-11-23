@@ -245,8 +245,9 @@ STFT (periodic Hann, 4×), at N = 512, 2048, 8192:
   machine (calibrate in stage 1, record the number).
 Stage-1 (greedy) gates, ruled 2026-11-23: swaps counted only where the chirp is > 3 bins from a
 component, bounded by the measured value; **0 swaps is the stage-2 (Hungarian) target**. Chatter
-counts tracks with < 5 matched hops; stage 2's SMR pruning should cut it. Past ~1.5 bins/hop of
-predicted chirp the tracker uses the parabolic peak instead of IF.
+counts tracks with < 5 matched hops; stage 2's SMR pruning should cut it. When a track's in-window sweep
+(max |slope| over the last 4 hops · N²/sr²) exceeds 1 bin, the tracker uses the parabolic peak
+instead of IF (IF is biased by within-window sweep, e.g. vibrato at N ≥ 4096).
 Thresholds are starting points from report 09 §5; calibrate and write the final numbers in the
 test file.
 
