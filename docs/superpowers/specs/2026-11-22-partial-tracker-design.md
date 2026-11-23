@@ -243,6 +243,10 @@ STFT (periodic Hann, 4×), at N = 512, 2048, 8192:
 - No allocation (`assert_process_allocs` path) and gate-off = no tracker work.
 - Benchmark: p99 per channel-hop at 256 tracks, release build. Starting budget ≤ 40 µs on Kim's
   machine (calibrate in stage 1, record the number).
+Stage-1 (greedy) gates, ruled 2026-11-23: swaps counted only where the chirp is > 3 bins from a
+component, bounded by the measured value; **0 swaps is the stage-2 (Hungarian) target**. Chatter
+counts tracks with < 5 matched hops; stage 2's SMR pruning should cut it. Past ~1.5 bins/hop of
+predicted chirp the tracker uses the parabolic peak instead of IF.
 Thresholds are starting points from report 09 §5; calibrate and write the final numbers in the
 test file.
 
