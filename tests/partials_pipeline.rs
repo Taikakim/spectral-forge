@@ -1,0 +1,234 @@
+//! Task 3: lazy partial-tracker bank, gate, and `ctx.partials` plumbing.
+
+mod common;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use num_complex::Complex;
+use spectral_forge::dsp::{
+    fx_matrix::FxMatrix,
+    modules::{
+        module_spec, ModuleContext, ModuleType, RouteMatrix, SpectralModule, MAX_MATRIX_ROWS,
+        MAX_SLOTS,
+    },
+    partial_tracker::{
+        partials_gate, Partial, PartialState, PartialTrackerBank, TrackerConfig,
+    },
+    pipeline::MAX_NUM_BINS,
+};
+use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+const SENTINEL: u32 = 0xDEAD_BEEF;
+
+fn sine(f_hz: f64, sr: f64, amp: f64, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (amp * (std::f64::consts::TAU * f_hz * i as f64 / sr).sin()) as f32)
+        .collect()
+}
+
+fn types_with(slot0: ModuleType) -> [ModuleType; 9] {
+    let mut t = [ModuleType::Empty; 9];
+    t[0] = slot0;
+    t[8] = ModuleType::Master;
+    t
+}
+
+// ── gate ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn gate_off_when_no_slot_needs_and_overlay_hidden() {
+    for ty in [
+        ModuleType::Empty, ModuleType::Dynamics, ModuleType::Freeze, ModuleType::Harmonic,
+        ModuleType::Punch, ModuleType::Master,
+    ] {
+        assert!(!module_spec(ty).needs_partials, "{ty:?} must not declare needs_partials yet");
+        assert!(!partials_gate(&types_with(ty), false), "gate on for {ty:?}");
+    }
+}
+
+#[test]
+fn gate_on_with_overlay() {
+    assert!(partials_gate(&types_with(ModuleType::Empty), true));
+    assert!(partials_gate(&types_with(ModuleType::Dynamics), true));
+}
+
+// ── bank ────────────────────────────────────────────────────────────────────
+
+fn feed(bank: &mut PartialTrackerBank, frames: &[Vec<Complex<f32>>], cfg: &TrackerConfig) -> Vec<Partial> {
+    let mut last = Vec::new();
+    for f in frames {
+        last = bank.process_main(0, f, cfg).to_vec();
+    }
+    last
+}
+
+#[test]
+fn bank_rising_edge_resets() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let frames = common::stft_frames(&sine(1000.0, sr as f64, 0.5, n * 12), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+
+    bank.begin_block(true, false);
+    let before = feed(&mut bank, &frames[..8], &cfg);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, 0);
+    assert!(before[0].age >= 5);
+
+    // Ten inactive blocks: the tracker is not run.
+    for _ in 0..10 {
+        bank.begin_block(false, false);
+    }
+    // Reactivate: a rising edge resets, so the first hop is a fresh Born track with
+    // ID 0 again and nothing is Coasting.
+    bank.begin_block(true, false);
+    let first = bank.process_main(0, &frames[8], &cfg).to_vec();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].id, 0, "ids restart after the rising edge");
+    assert_eq!(first[0].state, PartialState::Born);
+    assert_eq!(first[0].age, 0, "fresh track, not the old one");
+    assert!(first.iter().all(|p| p.state != PartialState::Coasting));
+
+    // Staying active does not reset.
+    bank.begin_block(true, false);
+    let next = bank.process_main(0, &frames[9], &cfg).to_vec();
+    assert_eq!(next[0].id, 0);
+    assert_eq!(next[0].age, 1);
+}
+
+#[test]
+fn bank_reset_on_fft_change() {
+    let sr = 48_000.0f32;
+    let cfg = TrackerConfig::default();
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, 2048);
+    bank.begin_block(true, false);
+    let f2048 = common::stft_frames(&sine(1000.0, sr as f64, 0.5, 2048 * 10), 2048);
+    assert_eq!(feed(&mut bank, &f2048, &cfg).len(), 1);
+
+    bank.reset(sr, 4096);
+    assert!(bank.main_partials(0).is_empty());
+    assert!(bank.main_partials(1).is_empty());
+
+    let f4096 = common::stft_frames(&sine(1000.0, sr as f64, 0.5, 4096 * 10), 4096);
+    let out = feed(&mut bank, &f4096, &cfg);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].id, 0);
+    assert!((out[0].freq_hz - 1000.0).abs() < 5.0, "freq {}", out[0].freq_hz);
+    assert_eq!(bank.main_partials(0).len(), 1);
+}
+
+#[test]
+fn bank_channels_are_independent() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let fa = common::stft_frames(&sine(1000.0, sr as f64, 0.5, n * 8), n);
+    let fb = common::stft_frames(&sine(3000.0, sr as f64, 0.5, n * 8), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    bank.begin_block(true, false);
+    for (a, b) in fa.iter().zip(&fb) {
+        bank.process_main(0, a, &cfg);
+        bank.process_main(1, b, &cfg);
+    }
+    assert!((bank.main_partials(0)[0].freq_hz - 1000.0).abs() < 5.0);
+    assert!((bank.main_partials(1)[0].freq_hz - 3000.0).abs() < 5.0);
+}
+
+// ── ctx probe ───────────────────────────────────────────────────────────────
+
+/// Publishes the id of the first partial in `ctx.partials` (0xFFFF_FFFF when `Some` but
+/// empty, 0 when `None`). It always overwrites the sentinel, so a read of the sentinel
+/// means the probe never ran. State lives in an `Arc`, not a static, so tests run in parallel.
+struct PartialsProbe {
+    seen: Arc<AtomicU32>,
+}
+
+impl SpectralModule for PartialsProbe {
+    fn process(
+        &mut self,
+        _channel: usize,
+        _stereo_link: StereoLink,
+        _target: FxChannelTarget,
+        _bins: &mut [Complex<f32>],
+        _sidechain: Option<&[f32]>,
+        _curves: &[&[f32]],
+        suppression_out: &mut [f32],
+        _physics: Option<&mut spectral_forge::dsp::bin_physics::BinPhysics>,
+        ctx: &ModuleContext<'_>,
+    ) {
+        let v = match ctx.partials {
+            Some(p) => p.first().map(|p| p.id).unwrap_or(0xFFFF_FFFF),
+            None => 0, // distinct from SENTINEL: proves the probe ran
+        };
+        self.seen.store(v, Ordering::SeqCst);
+        suppression_out.fill(0.0);
+    }
+
+    fn reset(&mut self, _sample_rate: f32, _fft_size: usize) {}
+    fn module_type(&self) -> ModuleType { ModuleType::Gain }
+    fn num_curves(&self) -> usize { 0 }
+}
+
+fn run_probe(partials: Option<&[Partial]>) -> u32 {
+    let (fft_size, sample_rate) = (2048usize, 48_000.0f32);
+    let num_bins = fft_size / 2 + 1;
+    let seen = Arc::new(AtomicU32::new(SENTINEL));
+
+    let mut types = [ModuleType::Empty; 9];
+    types[8] = ModuleType::Master;
+    let mut fm = FxMatrix::new(sample_rate, fft_size, &types);
+    fm.slots[0] = Some(Box::new(PartialsProbe { seen: seen.clone() }));
+
+    let mut rm = RouteMatrix::default();
+    rm.send = [[0.0f32; MAX_SLOTS]; MAX_MATRIX_ROWS];
+    rm.send[0][8] = 1.0;
+
+    let mut ctx = ModuleContext::new(sample_rate, fft_size, num_bins, 10.0, 100.0, 0.0, 0.0, false, false);
+    ctx.partials = partials;
+
+    let curves: Vec<Vec<Vec<f32>>> = (0..9)
+        .map(|_| (0..7).map(|_| vec![1.0f32; MAX_NUM_BINS]).collect())
+        .collect();
+    let sc: [Option<&[f32]>; 9] = [None; 9];
+    let targets = [FxChannelTarget::All; 9];
+    let mut supp = vec![0.0f32; num_bins];
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
+
+    fm.process_hop(
+        0, StereoLink::Linked, &mut bins, &sc, &targets, &curves, &rm, &ctx, &mut supp, num_bins,
+        true,
+    );
+    seen.load(Ordering::SeqCst)
+}
+
+#[test]
+fn probe_reads_partial_id_when_present() {
+    let p = Partial {
+        id: 42,
+        freq_hz: 1000.0,
+        amp: 0.5,
+        slope_hz_s: 0.0,
+        age: 3,
+        state: PartialState::Active,
+        noisiness: 0.0,
+        low_k: 0,
+        high_k: 1024,
+    };
+    assert_eq!(run_probe(Some(&[p])), 42);
+}
+
+#[test]
+fn probe_observes_none_when_ctx_has_none() {
+    // The probe overwrites the sentinel with 0 when ctx.partials is None.
+    assert_eq!(run_probe(None), 0);
+}
+
+#[test]
+fn context_new_has_no_partials() {
+    let ctx = ModuleContext::new(48_000.0, 2048, 1025, 10.0, 100.0, 0.0, 0.0, false, false);
+    assert!(ctx.partials.is_none());
+    assert!(ctx.sc_partials.is_none());
+}

@@ -144,6 +144,13 @@ pub struct Pipeline {
     /// resized on `reset()`. Only `detect()`-d when at least one active slot
     /// declares `needs_harmonic_groups`. Phase 6.2 lazy infra.
     harmonic_groups: Vec<crate::dsp::harmonic_groups::HarmonicGroupBuf>,
+    /// Lazy causal partial trackers (per channel; sidechain trackers are added to the same
+    /// bank later). Only run when `partials_gate` is true for the block; a rising edge of
+    /// that gate resets them. Allocated at construction; `reset` never allocates, so it is
+    /// also safe from `clear_state`.
+    partial_bank: crate::dsp::partial_tracker::PartialTrackerBank,
+    /// Tracker tunables. `TrackerConfig::default()` until the dev overlay controls land.
+    tracker_cfg: crate::dsp::partial_tracker::TrackerConfig,
     /// MIDI state mirrored from `lib.rs::process()`. Updated before each block,
     /// read inside the hop closure to populate ModuleContext.
     held_notes:         [bool; crate::dsp::midi::NUM_MIDI_NOTES],
@@ -237,6 +244,9 @@ impl Pipeline {
                 .map(|_| crate::dsp::harmonic_groups::HarmonicGroupBuf::new())
                 .collect();
 
+        let mut partial_bank = crate::dsp::partial_tracker::PartialTrackerBank::new();
+        partial_bank.reset(sample_rate, fft_size);
+
         Self {
             stft: StftHelper::new(num_channels, fft_size, 0),
             fft_plan,
@@ -272,6 +282,8 @@ impl Pipeline {
             cepstrum_buf,
             chromagram_buf,
             harmonic_groups,
+            partial_bank,
+            tracker_cfg: crate::dsp::partial_tracker::TrackerConfig::default(),
             held_notes:         [false; crate::dsp::midi::NUM_MIDI_NOTES],
             held_pitch_classes: [false; crate::dsp::midi::NUM_PITCH_CLASSES],
             ring_transforms: [RingTransformState::default(); RING_KEY_COUNT],
@@ -326,6 +338,8 @@ impl Pipeline {
         for v in &mut self.if_offset_buf { *v = 0.0; }
         for v in &mut self.if_buffer     { v.fill(0.0); }
         for v in &mut self.if_prev_phase { v.fill(0.0); }
+        // PartialTrackerBank::reset never allocates (preallocated at construction).
+        self.partial_bank.reset(self.sample_rate, self.fft_size);
         crate::dsp::midi::clear_midi_state(&mut self.held_notes, &mut self.held_pitch_classes);
         self.history.reset();
         self.fx_matrix.clear_state();
@@ -387,6 +401,7 @@ impl Pipeline {
         }
         self.harmonic_groups.resize_with(num_channels,
             || crate::dsp::harmonic_groups::HarmonicGroupBuf::new());
+        self.partial_bank.reset(sample_rate, fft_size);
         crate::dsp::midi::clear_midi_state(&mut self.held_notes, &mut self.held_pitch_classes);
         // History Buffer: rebuild if the depth changed; otherwise reset in place.
         let new_capacity = {
@@ -1083,6 +1098,12 @@ impl Pipeline {
             .any(|&ty| crate::dsp::modules::module_spec(ty).needs_harmonic_groups);
         if any_needs_groups { any_needs_if = true; }
 
+        // Partial tracker gate. The overlay flag arrives with the dev overlay; until
+        // then only slot specs can demand partials. `begin_block` resets the trackers
+        // on a rising edge so stale tracks never survive a gap.
+        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, false);
+        self.partial_bank.begin_block(any_needs_partials, false);
+
         // Reborrow fields as locals so the closure can capture them without
         // conflicting with the &mut self.stft borrow inside process_overlap_add.
         let fft_plan  = self.fft_plan.clone();
@@ -1110,6 +1131,8 @@ impl Pipeline {
         let cepstrum_buf_ref         = &mut self.cepstrum_buf;
         let chromagram_buf_ref       = &mut self.chromagram_buf;
         let harmonic_groups_ref      = &mut self.harmonic_groups;
+        let partial_bank_ref         = &mut self.partial_bank;
+        let tracker_cfg_ref          = &self.tracker_cfg;
         let sample_rate              = self.sample_rate;
         let pending_hop_frames       = &mut self.pending_hop_frames;
         let mut pending_hops: usize  = 0;
@@ -1305,6 +1328,13 @@ impl Pipeline {
                     fft_size,
                 );
                 hop_ctx.harmonic_groups = Some(harmonic_groups_ref[ch].groups());
+            }
+
+            // Partial tracker: runs on the dry input spectrum (before any slot touches
+            // complex_buf) and exposes this channel's partials to every module.
+            if any_needs_partials {
+                partial_bank_ref.process_main(ch, &complex_buf[..num_bins], tracker_cfg_ref);
+                hop_ctx.partials = Some(partial_bank_ref.main_partials(ch));
             }
 
             // Run all modules through the fx_matrix slot chain.

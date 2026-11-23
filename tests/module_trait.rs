@@ -838,6 +838,8 @@ fn life_non_newtonian_limits_fast_transients() {
         bin_physics:          Some(&physics_read),
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     module.process(
@@ -919,6 +921,8 @@ fn life_stiction_holds_quiet_bins_then_releases() {
         bin_physics:          Some(&physics),
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     module.process(
@@ -986,6 +990,8 @@ fn life_yield_clamps_above_threshold_passthrough_below() {
         bin_physics:          None,
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     module.process(
@@ -1050,6 +1056,8 @@ fn life_capillary_wicks_sustained_energy_upward() {
         bin_physics:          None,
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     // Run 99 warm-up hops (reset only the source/target bins each time so the
@@ -1131,6 +1139,8 @@ fn life_sandpaper_emits_sparks_to_higher_bins() {
         bin_physics:          None,
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     module.process(
@@ -1201,6 +1211,8 @@ fn life_brownian_drifts_with_temperature() {
         bin_physics:          Some(&physics),
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     let mut bins = bins_template.clone();
@@ -1270,6 +1282,8 @@ fn life_set_mode_persists_across_calls() {
         bin_physics:          None,
         history:              None,
         if_offset:            None,
+        partials:            None,
+        sc_partials:         None,
     };
 
     module.process(
@@ -1366,6 +1380,8 @@ fn life_all_modes_finite_and_bounded() {
             bin_physics:          Some(&physics),
             history:              None,
             if_offset:            None,
+            partials:            None,
+            sc_partials:         None,
         };
 
         // bins accumulate across 200 hops within a channel — exercises stateful kernels.

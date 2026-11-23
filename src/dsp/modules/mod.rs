@@ -140,6 +140,12 @@ pub struct ModuleContext<'block> {
     /// attaches the borrow when at least one slot has `reads_history`).
     /// See `src/dsp/history_buffer.rs`.
     pub history: Option<&'block crate::dsp::history_buffer::HistoryBuffer>,
+    /// Tracked partials of the main input for this channel and hop, sorted by
+    /// frequency. `Some` only when a slot declares `needs_partials` (or the overlay
+    /// is visible); `None` otherwise.
+    pub partials: Option<&'block [crate::dsp::partial_tracker::Partial]>,
+    /// Tracked partials of the sidechain input. Populated from Task 4 on; `None` until.
+    pub sc_partials: Option<&'block [crate::dsp::partial_tracker::Partial]>,
 }
 
 impl<'block> ModuleContext<'block> {
@@ -165,6 +171,8 @@ impl<'block> ModuleContext<'block> {
             bin_physics: None,
             history: None,
             if_offset: None,
+            partials: None,
+            sc_partials: None,
         }
     }
 }
@@ -538,6 +546,11 @@ pub struct ModuleSpec {
     /// one active slot declares this. Phase 6.2 lazy gate.
     pub needs_harmonic_groups:    bool,
 
+    /// Set true when the module reads `ModuleContext::partials` (and/or `sc_partials`).
+    /// Pipeline only runs the partial tracker when at least one active slot declares
+    /// this (or the dev overlay is visible). Stage-1 partial-tracker lazy gate.
+    pub needs_partials:           bool,
+
     /// Set true when the module reads `ctx.midi_notes` or `ctx.held_pitch_classes`.
     /// MIDI is always-on (Phase 6.3.3 `MidiConfig::Basic`), so this flag is
     /// declarative/documentation only — no Pipeline gating needed. Phase 6.6.
@@ -567,6 +580,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -584,6 +598,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -601,6 +616,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -624,6 +640,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -641,6 +658,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -658,6 +676,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -676,6 +695,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -693,6 +713,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -710,6 +731,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::future::active_layout),
     };
@@ -729,6 +751,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::punch::active_layout),
     };
@@ -749,6 +772,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         // Arpeggiator NoteIn trigger reads ctx.midi_notes (Phase 6.6 Task 6).
         needs_midi: true,
         active_layout: Some(crate::dsp::modules::rhythm::active_layout),
@@ -767,6 +791,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::geometry::active_layout),
     };
@@ -787,6 +812,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::modulate::active_layout),
     };
@@ -809,6 +835,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::circuit::active_layout),
     };
@@ -829,6 +856,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::life::active_layout),
     };
@@ -846,6 +874,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::past::active_layout),
     };
@@ -866,6 +895,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::kinetics::active_layout),
     };
@@ -888,6 +918,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_chromagram: true,
         // Companding reads ctx.harmonic_groups (Phase 6.5 Task 11).
         needs_harmonic_groups: true,
+        needs_partials: false,
         needs_midi: false,
         active_layout: Some(crate::dsp::modules::harmony::active_layout),
     };
@@ -905,6 +936,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
@@ -922,6 +954,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         needs_cepstrum: false,
         needs_chromagram: false,
         needs_harmonic_groups: false,
+        needs_partials: false,
         needs_midi: false,
         active_layout: None,
     };
