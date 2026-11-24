@@ -2,6 +2,7 @@ pub mod curve_config;
 pub use curve_config::{CurveDisplayConfig, curve_display_config};
 pub mod curve;
 pub mod theme;
+pub mod partial_colors;
 pub mod spectrum_display;
 pub mod fx_matrix_grid;
 pub mod module_popup;

@@ -230,3 +230,31 @@ pub const HELP_BOX_BG:           Color32 = Color32::from_rgb(20, 20, 24);
 pub const HELP_BOX_BORDER:       Color32 = Color32::from_rgb(60, 60, 68);
 pub const HELP_BOX_BODY:         Color32 = Color32::from_rgb(190, 190, 196);
 pub const HELP_BOX_HEAD:         Color32 = Color32::from_rgb(230, 230, 236);
+
+// ─── Partial overlay (UI spec §10.6) ─────────────────────────────────────────
+// Sizes are 1x values; scale at the call site with `scaled()` / `scaled_stroke()`.
+
+/// Trail strip height as a fraction of `curve_rect`. UI spec §10.2 / §10.6.
+pub const PARTIAL_TRAIL_FRAC:    f32 = 0.22;
+/// Trail time span in seconds. UI spec §10.2 / §10.6.
+pub const PARTIAL_TRAIL_SPAN_S:  f32 = 2.5;
+/// Outline marker radius, px. UI spec §10.1 / §10.6.
+pub const PARTIAL_MARKER_RADIUS: f32 = 3.0;
+/// Marker outline and trail line stroke width, px. UI spec §10.6.
+pub const PARTIAL_LINE_WIDTH:    f32 = 1.0;
+/// Overall opacity of overlay strokes (0..1). UI spec §10.3 / §10.6.
+pub const PARTIAL_ALPHA:         f32 = 0.55;
+/// Coasting dash length, px. UI spec §10.2 / §10.6.
+pub const PARTIAL_DASH_ON_PX:    f32 = 4.0;
+/// Coasting gap length, px. UI spec §10.2 / §10.6.
+pub const PARTIAL_DASH_OFF_PX:   f32 = 3.0;
+/// Marker hover radius, px. UI spec §10.4 / §10.6.
+pub const PARTIAL_HIT_RADIUS:    f32 = 6.0;
+/// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
+pub const PARTIAL_L_MIN:         f32 = 0.45;
+/// OKLCH lightness at the loudest level. UI spec §10.3 / §10.6.
+pub const PARTIAL_L_MAX:         f32 = 0.72;
+/// OKLCH chroma at the quietest level. UI spec §10.3 / §10.6.
+pub const PARTIAL_C_MIN:         f32 = 0.04;
+/// OKLCH chroma at the loudest level. UI spec §10.3 / §10.6.
+pub const PARTIAL_C_MAX:         f32 = 0.14;
