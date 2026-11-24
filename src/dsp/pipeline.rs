@@ -1415,6 +1415,7 @@ impl Pipeline {
                         fft_size as u32,
                         src,
                     );
+                    overlay_frame_ref.source = overlay_src as u8;
                     let _ = overlay_tx_ref.push(*overlay_frame_ref);
                     overlay_hop_ref[ch] += 1;
                 }

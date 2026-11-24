@@ -95,3 +95,44 @@ fn process_hop_does_not_allocate() {
     assert!(total > 0);
     assert_eq!(allocs, 0, "process_hop allocated {allocs} times");
 }
+
+/// Ruling S: the per-hop overlay publish (`fill_overlay_frame` + `overlay_tx.push`) runs on
+/// the audio thread and must not allocate, including when the ring is full.
+#[test]
+fn overlay_fill_and_push_do_not_allocate() {
+    use spectral_forge::bridge::SharedState;
+    use spectral_forge::dsp::partial_tracker::{
+        fill_overlay_frame, OverlayFrame, OverlaySource, Partial, PartialState, MAX_TRACKS,
+        OVERLAY_RING_FRAMES,
+    };
+    let mut sh = SharedState::new(2048, 48_000.0);
+    let partials: Vec<Partial> = (0..MAX_TRACKS as u32)
+        .map(|id| Partial {
+            id,
+            freq_hz: 100.0 + id as f32,
+            amp: 0.01,
+            slope_hz_s: 0.0,
+            age: 1,
+            state: PartialState::Active,
+            noisiness: 0.0,
+            low_k: 0,
+            high_k: 0,
+        })
+        .collect();
+    let mut frame = Box::new(OverlayFrame::EMPTY);
+    let mut pushed = 0usize;
+    let allocs = allocs_in(|| {
+        // More pushes than the ring holds, so the full-ring (drop) path runs too.
+        for hop in 0..(OVERLAY_RING_FRAMES as u64 + 64) {
+            fill_overlay_frame(&mut frame, hop, 48_000.0, 2048, &partials);
+            frame.source = OverlaySource::Main1 as u8;
+            if sh.overlay_tx.push(*frame).is_ok() {
+                pushed += 1;
+            }
+        }
+    });
+    assert_eq!(pushed, OVERLAY_RING_FRAMES);
+    assert_eq!(allocs, 0, "overlay publish allocated {allocs} times");
+    let mut rx = sh.overlay_rx.lock();
+    assert_eq!(rx.pop().unwrap().source, OverlaySource::Main1 as u8);
+}
