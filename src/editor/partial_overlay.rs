@@ -206,6 +206,8 @@ impl TrailHistory {
     /// the previous frame, and when a run ends write its final length back over its frames.
     fn update_runs(&mut self, prev: Option<usize>, cur: usize) {
         let fade = TrackerConfig::default().fade_hops.max(1) as u16;
+        // A hop gap (frames dropped on a full ring) is not "consecutive": runs restart.
+        let prev = prev.filter(|&ps| self.frames[ps].hop + 1 == self.frames[cur].hop);
         let n = self.frames[cur].count as usize;
         for i in 0..n {
             let p = self.frames[cur].tracks[i];
@@ -416,10 +418,125 @@ pub fn paint_partial_overlay(
     }
 }
 
-/// Trail strip: newest hop at the top edge, `span_s` old at the bottom. One polyline per
-/// track joining consecutive frames that both hold its id. Active solid, Coasting dashed,
-/// Born / Dying alpha-ramped. Points off the x axis or below `db_min` break the line, as
-/// markers are omitted there. UI spec §10.2.
+/// One trail segment between two (possibly decimated) points of one track. `partial` is
+/// the newer endpoint: it sets the colour and the Coasting dash. `alpha` is the mean of the
+/// endpoints' Born/Dying ramp values.
+#[derive(Clone, Copy, Debug)]
+pub struct TrailSegment {
+    pub p0: Pos2,
+    pub p1: Pos2,
+    pub alpha: f32,
+    pub partial: CompactPartial,
+}
+
+/// A track's open polyline while walking the trail.
+#[derive(Clone, Copy)]
+struct TrailPath {
+    id: u32,
+    /// Last emitted point and its ramp alpha.
+    last: Pos2,
+    last_alpha: f32,
+    /// Newest point not yet emitted (closer than `min_dy` to `last`).
+    pend: Option<(Pos2, f32, CompactPartial)>,
+}
+
+/// Trail geometry (UI spec §10.2): the strip is the bottom `PARTIAL_TRAIL_FRAC` of `rect`,
+/// newest hop at its top edge, `span_s` old at the bottom. One polyline per track run.
+///
+/// A run continues only through frames with consecutive hop numbers (`hop == prev + 1`)
+/// that all hold the id with a drawable point; a missing id, a hop gap (frames dropped on a
+/// full ring), a point off the x axis or below `db_min` ends the run. Points are decimated:
+/// a segment is emitted only once the track has moved at least `min_dy` (one physical
+/// pixel) in y since its last emitted point, so the segment count per run is bounded by the
+/// strip height in pixels, independent of the hop rate. A run's newest point is always
+/// flushed when it ends. Never allocates beyond two `MAX_TRACKS` scratch vectors.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn trail_segments(
+    trail: &TrailHistory,
+    rect: Rect,
+    db_min: f32,
+    min_dy: f32,
+    mut emit: impl FnMut(TrailSegment),
+) {
+    let Some(latest) = trail.latest() else { return };
+    let span = trail.span_s.max(1e-3);
+    let strip_h = rect.height() * th::PARTIAL_TRAIL_FRAC;
+    let strip_top = rect.bottom() - strip_h;
+    let axis_max = axis_max_hz(latest.sample_rate);
+    let y_of = |f: &OverlayFrame| strip_top + age_s(f, latest.hop) / span * strip_h;
+
+    fn flush(p: TrailPath, emit: &mut impl FnMut(TrailSegment)) {
+        if let Some((pt, a, cp)) = p.pend {
+            emit(TrailSegment { p0: p.last, p1: pt, alpha: 0.5 * (p.last_alpha + a), partial: cp });
+        }
+    }
+    let mut cur: Vec<TrailPath> = Vec::with_capacity(MAX_TRACKS);
+    let mut next: Vec<TrailPath> = Vec::with_capacity(MAX_TRACKS);
+    let mut prev_hop: Option<u64> = None;
+
+    for i in 0..trail.len {
+        let s = trail.slot(i);
+        let f = &trail.frames[s];
+        if age_s(f, latest.hop) > span {
+            continue;
+        }
+        let y = y_of(f);
+        if prev_hop.map_or(true, |h| f.hop != h + 1) {
+            for p in cur.drain(..) {
+                flush(p, &mut emit);
+            }
+        }
+        next.clear();
+        let mut j = 0;
+        for (k, p) in f.tracks[..f.count as usize].iter().enumerate() {
+            while j < cur.len() && cur[j].id < p.id {
+                flush(cur[j], &mut emit);
+                j += 1;
+            }
+            let old = if j < cur.len() && cur[j].id == p.id {
+                j += 1;
+                Some(cur[j - 1])
+            } else {
+                None
+            };
+            let pt = if p.amp_db >= db_min { freq_to_x(p.freq_hz, rect, axis_max).map(|x| pos2(x, y)) } else { None };
+            let Some(pt) = pt else {
+                if let Some(o) = old {
+                    flush(o, &mut emit);
+                }
+                continue;
+            };
+            let a = point_alpha(p.state, trail.runs[s][k]);
+            match old {
+                Some(mut o) => {
+                    if (o.last.y - pt.y).abs() >= min_dy {
+                        emit(TrailSegment { p0: o.last, p1: pt, alpha: 0.5 * (o.last_alpha + a), partial: *p });
+                        o.last = pt;
+                        o.last_alpha = a;
+                        o.pend = None;
+                    } else {
+                        o.pend = Some((pt, a, *p));
+                    }
+                    next.push(o);
+                }
+                None => next.push(TrailPath { id: p.id, last: pt, last_alpha: a, pend: None }),
+            }
+        }
+        while j < cur.len() {
+            flush(cur[j], &mut emit);
+            j += 1;
+        }
+        std::mem::swap(&mut cur, &mut next);
+        prev_hop = Some(f.hop);
+    }
+    for p in cur.drain(..) {
+        flush(p, &mut emit);
+    }
+}
+
+/// Paints the trail strip from `trail_segments`, decimated to one physical pixel in y.
+/// Active solid, Coasting dashed, Born / Dying alpha-ramped. UI spec §10.2.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 fn paint_trail(
@@ -431,53 +548,22 @@ fn paint_trail(
     db_max: f32,
     scale: f32,
 ) {
-    let Some(latest) = trail.latest() else { return };
-    let span = trail.span_s.max(1e-3);
-    let strip_h = rect.height() * th::PARTIAL_TRAIL_FRAC;
-    let strip_top = rect.bottom() - strip_h;
-    let axis_max = axis_max_hz(latest.sample_rate);
+    let strip_top = rect.bottom() - rect.height() * th::PARTIAL_TRAIL_FRAC;
     let width = th::scaled_stroke(th::PARTIAL_LINE_WIDTH, scale);
     let dash_on = th::scaled(th::PARTIAL_DASH_ON_PX, scale);
     let dash_off = th::scaled(th::PARTIAL_DASH_OFF_PX, scale);
-    let y_of = |f: &OverlayFrame| strip_top + age_s(f, latest.hop) / span * strip_h;
-
-    let mut start = 0;
-    while start < trail.len && age_s(&trail.frames[trail.slot(start)], latest.hop) > span {
-        start += 1;
-    }
-    for i in (start + 1)..trail.len {
-        let (sa, sb) = (trail.slot(i - 1), trail.slot(i));
-        let (fa, fb) = (&trail.frames[sa], &trail.frames[sb]);
-        let (ya, yb) = (y_of(fa), y_of(fb));
-        let (na, nb) = (fa.count as usize, fb.count as usize);
-        let mut ja = 0;
-        for ib in 0..nb {
-            let pb = &fb.tracks[ib];
-            while ja < na && fa.tracks[ja].id < pb.id {
-                ja += 1;
-            }
-            if ja >= na {
-                break;
-            }
-            let pa = &fa.tracks[ja];
-            if pa.id != pb.id || !(pa.amp_db >= db_min) || !(pb.amp_db >= db_min) {
-                continue;
-            }
-            let (Some(xa), Some(xb)) = (freq_to_x(pa.freq_hz, rect, axis_max), freq_to_x(pb.freq_hz, rect, axis_max))
-            else {
-                continue;
-            };
-            let alpha = 0.5 * (point_alpha(pa.state, trail.runs[sa][ja]) + point_alpha(pb.state, trail.runs[sb][ib]));
-            let col = partial_color(pb.amp_db, db_min, db_max, hue.hue(pb.id, pb.freq_hz), alpha);
-            let stroke = Stroke::new(width, col);
-            let (p0, p1) = (pos2(xa, ya), pos2(xb, yb));
-            if pb.state == PartialState::Coasting {
-                paint_dashed_segment(painter, p0, p1, strip_top, dash_on, dash_off, stroke);
-            } else {
-                painter.line_segment([p0, p1], stroke);
-            }
+    // One physical pixel, in points.
+    let min_dy = 1.0 / scale.max(1e-3);
+    trail_segments(trail, rect, db_min, min_dy, |seg| {
+        let p = seg.partial;
+        let col = partial_color(p.amp_db, db_min, db_max, hue.hue(p.id, p.freq_hz), seg.alpha);
+        let stroke = Stroke::new(width, col);
+        if p.state == PartialState::Coasting {
+            paint_dashed_segment(painter, seg.p0, seg.p1, strip_top, dash_on, dash_off, stroke);
+        } else {
+            painter.line_segment([seg.p0, seg.p1], stroke);
         }
-    }
+    });
 }
 
 /// Dashes a trail segment with an `on`/`off` pattern anchored at `origin_y` and measured
@@ -595,7 +681,10 @@ impl OverlayGui {
         h.overlay_heartbeat.fetch_add(1, Relaxed);
         if let Some(mut rx) = h.overlay_rx.try_lock() {
             while let Ok(f) = rx.pop() {
-                if !reset && f.source == key.0 {
+                // Sidechain frames must also match the sidechain mode they were tracked in,
+                // so nothing from before a Mono/Stereo switch is drawn (UI spec §10.2).
+                let matches = f.source == key.0 && (!src.is_sidechain() || f.sc_mode == s.sc_mode);
+                if !reset && matches {
                     self.trail.push(&f);
                 }
             }
@@ -802,5 +891,18 @@ mod tests {
         t.push(&frame(3, &[(1, PartialState::Active)]));
         assert_eq!(t.len(), 1);
         assert_eq!(t.latest().unwrap().hop, 3);
+    }
+
+    #[test]
+    fn hop_gap_restarts_born_run() {
+        let mut t = TrailHistory::new();
+        t.push(&frame(0, &[(1, PartialState::Born)]));
+        t.push(&frame(1, &[(1, PartialState::Born)]));
+        t.push(&frame(3, &[(1, PartialState::Born)])); // hop 2 dropped
+        let s = t.slot(2);
+        assert_eq!(t.runs[s][0].idx, 0, "run continued across a hop gap");
+        // The run before the gap was finalised at length 2.
+        assert_eq!(t.runs[t.slot(1)][0].idx, 1);
+        assert_eq!(t.runs[t.slot(0)][0].len, 2);
     }
 }

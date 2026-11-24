@@ -126,6 +126,7 @@ fn overlay_fill_and_push_do_not_allocate() {
         for hop in 0..(OVERLAY_RING_FRAMES as u64 + 64) {
             fill_overlay_frame(&mut frame, hop, 48_000.0, 2048, &partials);
             frame.source = OverlaySource::Main1 as u8;
+            frame.sc_mode = 1;
             if sh.overlay_tx.push(*frame).is_ok() {
                 pushed += 1;
             }
@@ -134,5 +135,6 @@ fn overlay_fill_and_push_do_not_allocate() {
     assert_eq!(pushed, OVERLAY_RING_FRAMES);
     assert_eq!(allocs, 0, "overlay publish allocated {allocs} times");
     let mut rx = sh.overlay_rx.lock();
-    assert_eq!(rx.pop().unwrap().source, OverlaySource::Main1 as u8);
+    let f = rx.pop().unwrap();
+    assert_eq!((f.source, f.sc_mode), (OverlaySource::Main1 as u8, 1));
 }

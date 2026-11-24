@@ -1416,6 +1416,10 @@ impl Pipeline {
                         src,
                     );
                     overlay_frame_ref.source = overlay_src as u8;
+                    overlay_frame_ref.sc_mode = match tracker_cfg_ref.sc_mode {
+                        crate::dsp::partial_tracker::ScTrackMode::Mono => 0,
+                        crate::dsp::partial_tracker::ScTrackMode::Stereo => 1,
+                    };
                     let _ = overlay_tx_ref.push(*overlay_frame_ref);
                     overlay_hop_ref[ch] += 1;
                 }

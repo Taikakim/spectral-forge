@@ -33,6 +33,9 @@ pub struct OverlayFrame {
     /// `OverlaySource as u8` the pipeline pushed this frame for. The GUI drops frames whose
     /// source differs from the selected one (stale frames after a source switch).
     pub source: u8,
+    /// Sidechain tracking mode the block ran with (0 = Mono, 1 = Stereo), stamped by the
+    /// pipeline. The GUI drops sidechain frames tracked in a mode it no longer shows.
+    pub sc_mode: u8,
     pub tracks: [CompactPartial; MAX_TRACKS],
 }
 
@@ -43,6 +46,7 @@ impl OverlayFrame {
         fft_size: 2048,
         count: 0,
         source: 0,
+        sc_mode: 0,
         tracks: [CompactPartial::EMPTY; MAX_TRACKS],
     };
 }
@@ -54,7 +58,7 @@ impl Default for OverlayFrame {
 }
 
 /// Fills `out` from `p` (linear amplitude -> dBFS, floored at -200 dB). Copies at most
-/// `MAX_TRACKS` partials. Leaves `out.source` untouched (the caller stamps it). Never allocates.
+/// `MAX_TRACKS` partials. Leaves `out.source` and `out.sc_mode` untouched (the caller stamps it). Never allocates.
 pub fn fill_overlay_frame(out: &mut OverlayFrame, hop: u64, sr: f32, fft_size: u32, p: &[Partial]) {
     let n = p.len().min(MAX_TRACKS);
     out.hop = hop;

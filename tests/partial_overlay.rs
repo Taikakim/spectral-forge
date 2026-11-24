@@ -334,4 +334,163 @@ mod task8 {
         assert_eq!(effective_source(OverlaySource::Main1 as u8, 0), OverlaySource::Main1);
         assert_eq!(effective_source(200, 1), OverlaySource::Main0);
     }
+
+    // ---- Fix round 1: decimation, hop gaps, source + sc_mode filter ----
+
+    use spectral_forge::editor::partial_overlay::{trail_segments, TrailSegment};
+
+    fn segs(t: &TrailHistory, r: Rect, min_dy: f32) -> Vec<TrailSegment> {
+        let mut v = Vec::new();
+        trail_segments(t, r, -160.0, min_dy, |s| v.push(s));
+        v
+    }
+
+    fn strip(r: Rect) -> (f32, f32) {
+        let h = r.height() * spectral_forge::editor::theme::PARTIAL_TRAIL_FRAC;
+        (r.bottom() - h, h)
+    }
+
+    #[test]
+    fn trail_decimates_to_one_px_rows() {
+        // 512-point FFT at 48 kHz: ~938 hops in 2.5 s over an 88 px strip.
+        let r = rect();
+        let (_, h) = strip(r);
+        let mut t = TrailHistory::new();
+        for hop in 0..2000u64 {
+            t.push(&frame(hop, 48_000.0, 512, &[1, 2, 3]));
+        }
+        let v = segs(&t, r, 1.0);
+        for id in 1..=3u32 {
+            let n = v.iter().filter(|s| s.partial.id == id).count();
+            assert!(n >= 1 && n as f32 <= h.ceil() + 2.0, "id {id}: {n} segments for {h} px");
+            // Every emitted segment except the flushed tail spans at least one pixel.
+            let short = v.iter().filter(|s| s.partial.id == id && (s.p0.y - s.p1.y).abs() < 1.0).count();
+            assert!(short <= 1, "id {id}: {short} sub-pixel segments");
+        }
+        // The chain is continuous: it covers the strip from bottom to top.
+        let ys: Vec<f32> = v.iter().filter(|s| s.partial.id == 1).flat_map(|s| [s.p0.y, s.p1.y]).collect();
+        let (lo, hi) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), &y| (a.min(y), b.max(y)));
+        assert!((hi - lo) > h - 2.0, "covers {lo}..{hi} of {h} px");
+        // Without decimation there is one segment per hop pair.
+        let full = segs(&t, r, 0.0).iter().filter(|s| s.partial.id == 1).count();
+        assert!(full > 900, "{full}");
+    }
+
+    /// No segment of `id` crosses the y of frame `hop` (the line is broken there).
+    fn no_segment_crosses(v: &[TrailSegment], id: u32, y: f32) -> bool {
+        v.iter()
+            .filter(|s| s.partial.id == id)
+            .all(|s| !(s.p0.y.min(s.p1.y) < y - 1e-3 && s.p0.y.max(s.p1.y) > y + 1e-3))
+    }
+
+    /// Number of connected runs of `id` (segments are emitted chronologically per id).
+    fn chains(v: &[TrailSegment], id: u32) -> usize {
+        let mut n = 0;
+        let mut last: Option<Pos2> = None;
+        for s in v.iter().filter(|s| s.partial.id == id) {
+            if last != Some(s.p0) {
+                n += 1;
+            }
+            last = Some(s.p1);
+        }
+        n
+    }
+
+    fn y_of_hop(r: Rect, latest: u64, hop: u64, sr: f32, fft: u32) -> f32 {
+        let (top, h) = strip(r);
+        top + ((latest - hop) as f32 * (fft / 4) as f32 / sr) / 2.5 * h
+    }
+
+    #[test]
+    fn missing_id_in_skipped_frame_breaks_the_line() {
+        let r = rect();
+        let mut t = TrailHistory::new();
+        for hop in 0..1000u64 {
+            let ids: &[u32] = if hop == 700 { &[2] } else { &[1, 2] };
+            t.push(&frame(hop, 48_000.0, 512, ids));
+        }
+        let v = segs(&t, r, 1.0);
+        let y = y_of_hop(r, 999, 700, 48_000.0, 512);
+        assert!(no_segment_crosses(&v, 1, y), "id 1 bridged its gap at hop 700");
+        assert_eq!(chains(&v, 1), 2, "id 1 must be two runs");
+        assert_eq!(chains(&v, 2), 1, "id 2 is one continuous run");
+    }
+
+    #[test]
+    fn hop_gap_breaks_every_line() {
+        let r = rect();
+        let mut t = TrailHistory::new();
+        for hop in (0..200u64).chain(203..400) {
+            t.push(&frame(hop, 48_000.0, 2048, &[1]));
+        }
+        let v = segs(&t, r, 0.0);
+        let (y_a, y_b) = (y_of_hop(r, 399, 199, 48_000.0, 2048), y_of_hop(r, 399, 203, 48_000.0, 2048));
+        assert!(v.iter().all(|s| !(s.p0.y.max(s.p1.y) >= y_a - 1e-3 && s.p0.y.min(s.p1.y) <= y_b + 1e-3)),
+            "a segment joins hop 199 to hop 203");
+        assert_eq!(chains(&v, 1), 2);
+    }
+
+    #[test]
+    fn update_keeps_only_frames_for_the_shown_source_and_sc_mode() {
+        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+        use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};
+        let mut sh = SharedState::new(2048, 48_000.0);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::ScL as u8, sc_mode: 0, ..Default::default() };
+        // Stale frame queued before the overlay opened: drained and dropped on open.
+        sh.overlay_tx.push(frame(0, 48_000.0, 2048, &[9])).ok().unwrap();
+        gui.update(&h, &mut s);
+        assert!(gui.trail.is_empty());
+        let hb = h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(h.overlay_source.load(std::sync::atomic::Ordering::Relaxed), OverlaySource::ScL as u8);
+
+        let mk = |hop: u64, src: OverlaySource, sc: u8| {
+            let mut f = frame(hop, 48_000.0, 2048, &[1]);
+            f.source = src as u8;
+            f.sc_mode = sc;
+            f
+        };
+        for f in [
+            mk(1, OverlaySource::ScL, 0),   // keep
+            mk(2, OverlaySource::ScL, 1),   // stale Stereo frame: drop
+            mk(3, OverlaySource::Main0, 0), // other source: drop
+            mk(4, OverlaySource::ScR, 0),   // other source: drop
+            mk(5, OverlaySource::ScL, 0),   // keep
+        ] {
+            sh.overlay_tx.push(f).ok().unwrap();
+        }
+        gui.update(&h, &mut s);
+        let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(hops, vec![1, 5]);
+        assert!(h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed) > hb);
+
+        // Switching to Stereo SC clears the trail and drops everything queued.
+        s.sc_mode = 1;
+        sh.overlay_tx.push(mk(6, OverlaySource::ScL, 1)).ok().unwrap();
+        gui.update(&h, &mut s);
+        assert!(gui.trail.is_empty());
+        sh.overlay_tx.push(mk(7, OverlaySource::ScL, 0)).ok().unwrap(); // late Mono frame
+        sh.overlay_tx.push(mk(8, OverlaySource::ScL, 1)).ok().unwrap();
+        gui.update(&h, &mut s);
+        let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(hops, vec![8]);
+
+        // Main sources ignore the sidechain mode stamp.
+        s.source = OverlaySource::Main1 as u8;
+        gui.update(&h, &mut s);
+        sh.overlay_tx.push(mk(9, OverlaySource::Main1, 0)).ok().unwrap();
+        sh.overlay_tx.push(mk(10, OverlaySource::Main1, 1)).ok().unwrap();
+        gui.update(&h, &mut s);
+        let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(hops, vec![9, 10]);
+
+        // Disabled: no heartbeat, nothing drained.
+        s.enabled = false;
+        let hb = h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
+        sh.overlay_tx.push(mk(11, OverlaySource::Main1, 0)).ok().unwrap();
+        gui.update(&h, &mut s);
+        assert_eq!(h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed), hb);
+        assert_eq!(h.overlay_rx.lock().slots(), 1);
+    }
 }
