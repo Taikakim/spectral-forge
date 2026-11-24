@@ -1,5 +1,7 @@
 # Partial Tracker — Stage 1 Implementation Plan
 
+> **Status:** Stage 1 IMPLEMENTED (2026-11-24) — awaiting Kim's review of the overlay on real material; stages 2–3 not started (outlines only, no detailed plan yet). Task 9 benchmark: p99 budget of 40 µs not met at 256 tracks, see spec §8.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A causal partial tracker (simple greedy matcher) running lazily on the dry pipeline input and the sidechain, exposed as `ctx.partials` / `ctx.sc_partials`, with a live overlay (markers + trail, ID/Pitch hue) and live dev tuning.

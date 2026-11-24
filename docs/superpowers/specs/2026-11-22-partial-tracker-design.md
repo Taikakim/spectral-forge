@@ -1,6 +1,6 @@
 # Causal partial tracker + track overlay — design
 
-**Status:** APPROVED 2026-11-22 (stage 1 to plan) · **Date:** 2026-11-22
+**Status:** Stage 1 IMPLEMENTED (2026-11-24) — awaiting Kim's review of the overlay on real material; stages 2–3 not started. · **Approved:** 2026-11-22 · **Date:** 2026-11-22
 **Research:** `ideas/next-gen-modules/research/12-digest-2026-11.md` (read first), reports 08 and 09.
 **Patents:** mechanism 2 (causal partial tracking) screened clear in report 10 / digest. Sidechain
 tracks are computed from the sidechain alone (iZotope US 11,469,731 rule).
@@ -250,6 +250,34 @@ counts tracks with < 5 matched hops; stage 2's SMR pruning should cut it. When a
 instead of IF (IF is biased by within-window sweep, e.g. vibrato at N ≥ 4096).
 Thresholds are starting points from report 09 §5; calibrate and write the final numbers in the
 test file.
+
+### Stage-1 benchmark (measured 2026-11-24)
+`tests/partial_tracker_bench.rs` (`#[ignore]`; `cargo test --release --test partial_tracker_bench
+-- --ignored --nocapture`). Time of `PartialTracker::process_hop` per channel-hop, 10 000 hops per
+case after 500 warm-up hops, precomputed STFT frames (only the tracker call is timed), default
+`TrackerConfig`, 48 kHz. CPU: AMD Ryzen 9 9900X 12-Core. Signals are periodic over 262 144 samples
+so the frame list wraps seamlessly. Sines are equal-amplitude from 50 Hz up to 0.9·Nyquist at ≥ 4-bin
+spacing, capped at 256 (N = 512 has only 257 bins, so 58 fit; N = 2048 fits 230). p99 is shown for
+two runs (run 1 / run 2) to give the run-to-run spread.
+
+| Signal | N | Live tracks (max) | p50 µs | p99 µs (run 1 / run 2) |
+|--------|---|-------------------|--------|------------------------|
+| noise + 1 kHz tone | 512 | 82 | 14.2 | 16.6 / 16.4 |
+| 58 sines | 512 | 57 | 9.2 | 11.9 / 11.8 |
+| noise + 1 kHz tone | 2048 | 256 | 85.1 | 107.5 / 107.9 |
+| 230 sines | 2048 | 230 | 58.9 | 66.6 / 92.4 |
+| 255 sines (3.6-bin spacing) | 2048 | 255 | 76.8 | 90.2 / 88.3 |
+| noise + 1 kHz tone | 8192 | 256 | 196.7 | 265.8 / 238.6 |
+| 256 sines | 8192 | 256 | 93.4 | 110.5 / 122.6 |
+
+**Result: the ≤ 40 µs p99 budget is NOT met** at the 256-track cases (N = 2048: 66–92 µs; N = 8192:
+110–123 µs). It is met only at N = 512, where fewer tracks exist (≤ 82). Per channel-hop the cost
+also grows with N (noise + tone, ~70–256 tracks: 14 → 85 → 197 µs p50), so it is not driven by
+track count alone; per-bin work (magnitudes, peak scan) is the likely contributor. Not profiled and
+not optimised in stage 1. Per-hop budget context: at N = 2048 a hop is 10.7 ms of audio, so 90 µs per
+channel-hop is ~0.8 % of one core per channel (≈ 1.7 % in stereo) — well inside real-time, but over
+the starting budget. Decide whether to relax the budget or optimise (profile first) after the
+overlay review.
 
 ## 8b. Plan scope (my call)
 The plan covers stage 1 in detail and stages 2–3 as outlines. Work stops after stage 1 for Kim to

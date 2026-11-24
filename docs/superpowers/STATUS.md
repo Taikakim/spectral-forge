@@ -1,6 +1,6 @@
 # Superpowers plans & specs — implementation status
 
-**Last updated:** 2026-11-21 (catch-up refresh: stabilization sweeps A–F, graph-display correctness, prototyping-scalars, and the module-spec rows that still said DEFERRED after their plans shipped. Code state verified through commit `5903fbf`, 2026-05-09.)
+**Last updated:** 2026-11-24 (partial tracker stage 1 rows added; previous refresh 2026-11-21: catch-up refresh: stabilization sweeps A–F, graph-display correctness, prototyping-scalars, and the module-spec rows that still said DEFERRED after their plans shipped. Code state verified through commit `5903fbf`, 2026-05-09.)
 
 This index is the authoritative status of every plan and design spec under
 `docs/superpowers/`. **Agents: consult this file before following any plan or
@@ -70,6 +70,7 @@ but if the two disagree, this index wins.
 | 2026-05-06-stabilization-sweep.md | IMPLEMENTED | Sub-project A: routing GUI→param fix, master soft clipper + toggle, PLPV smearing fix (final shape = per-hop phase wrap, see `specs/2026-05-06-phase-handling.md`, NOT the periodic reset in the plan). Tracker: `2026-05-06-stabilization-backlog.md`. |
 | 2026-05-07-stabilization-sweep-bc.md | IMPLEMENTED | Sub-projects B+C: module-switch state reset, inline PAST modes, `natural_at_max` default offsets, off-rect node indicator. |
 | 2026-05-09-prototyping-exposable-scalars.md | IMPLEMENTED | Tasks 0–6 landed (`e1357aa` … `5903fbf`): Contrast THRESHOLD bypass floor + Temporal/Tilt modes, Life/Kinetics/Circuit/Modulate scalars (dev-build-gated UI), PhaseSmear `PHASE_RANGE` curve. The plan's final full-regression/bundle step was not re-verified when this row was written. |
+| 2026-11-22-partial-tracker-stage1.md | IMPLEMENTED (stage 1) | Causal partial tracker (`dsp::partial_tracker`: greedy matcher, Kalman, IF-based sub-bin frequency), pipeline integration (`ctx.partials` / `ctx.sc_partials`, lazy gate), sidechain tracking, live overlay with dev tuning. Done 2026-11-24, awaiting Kim's review of the overlay on real material. Stages 2–3 (Hungarian matcher, SMR pruning, noisiness) not started: outlines only, detailed plans come after the review. Benchmark misses the 40 µs p99 budget at 256 tracks (spec §8). |
 
 ## Design specs (`docs/superpowers/specs/`)
 
@@ -89,7 +90,7 @@ but if the two disagree, this index wins.
 | 2026-04-21-past-module.md | IMPLEMENTED | Implemented by Phase 5b.2 plan `2026-04-27-phase-5b2-past.md`. The shipped module diverges from this spec in places (5 modes, single-button popup UX); read the plan + code, not this spec, for current behaviour. |
 | 2026-04-21-rhythm-module.md | IMPLEMENTED | Implemented by Phase 2d (`2026-04-27-phase-2d-rhythm.md`); host BPM sync landed there. |
 | 2026-04-21-sidechain-refactor-design.md | IMPLEMENTED | |
-| 2026-04-23-ui-parameter-spec-design.md | IMPLEMENTED | **Authoritative source of truth for UI parameter display.** Includes addenda §2.3 / §3.4 / §4.4 merged from calibration-audit T10. |
+| 2026-04-23-ui-parameter-spec-design.md | IMPLEMENTED | **Authoritative source of truth for UI parameter display.** Includes addenda §2.3 / §3.4 / §4.4 merged from calibration-audit T10. §10 (partial overlay) approved 2026-11-24. |
 | 2026-04-24-calibration-audit-design.md | IMPLEMENTED | Paired with plan `2026-04-24-calibration-audit.md`; all 11 tasks merged. |
 | 2026-05-04-past-module-ux-design.md | IMPLEMENTED | Spec for Past UX overhaul; first per-module spec consuming `CurveLayout`. |
 | 2026-05-05-graph-display-correctness.md | IMPLEMENTED | Audit + recalibration spec; paired with the plan of the same name. |
@@ -98,6 +99,7 @@ but if the two disagree, this index wins.
 | 2026-05-06-stabilization-sweep.md | IMPLEMENTED | Sub-project A design. Its Phase 4 fix (periodic reset) was superseded by the wrap-invariant approach in the phase-handling spec. |
 | 2026-05-07-stabilization-sweep-bc-design.md | IMPLEMENTED | Sub-projects B+C design. |
 | 2026-05-09-prototyping-exposable-scalars-design.md | IMPLEMENTED | Per-module scalar structs with `safe_default()` bit-identical to prior behaviour (§8 invariant). |
+| 2026-11-22-partial-tracker-design.md | IMPLEMENTED (stage 1) | Causal partial tracker + track overlay. Stage 1 implemented 2026-11-24 (paired with the stage-1 plan), awaiting Kim's overlay review; stages 2–3 not started. §8 holds the measured benchmark. |
 
 ---
 

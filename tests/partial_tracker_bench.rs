@@ -1,0 +1,168 @@
+//! Stage-1 partial tracker benchmark: time of `PartialTracker::process_hop` per channel-hop.
+//!
+//! Run (release only, `#[ignore]`d so plain `cargo test` skips it):
+//!   cargo test --release --test partial_tracker_bench -- --ignored --nocapture
+//!
+//! Only the tracker call is timed; the complex STFT frames are precomputed. Every signal is
+//! periodic with period `PERIOD` samples (a multiple of every hop), so wrapping the frame list
+//! around is seamless: frame `i + PERIOD/hop` is identical to frame `i`. 10 000 hops are timed
+//! per case after a warm-up; the frame list is looped as often as needed.
+
+mod common;
+
+use std::f64::consts::TAU;
+use std::time::Instant;
+
+use spectral_forge::dsp::partial_tracker::{PartialTracker, TrackerConfig};
+
+const SR: f32 = 48_000.0;
+const PERIOD: usize = 1 << 18; // 262 144 samples (5.46 s); multiple of every hop
+const WARMUP_HOPS: usize = 500;
+const MEASURED_HOPS: usize = 10_000;
+const BUDGET_US: f64 = 40.0;
+
+/// Same xorshift32 generator as `noise` in tests/partial_tracker.rs.
+fn noise(n: usize, a: f32, seed: u32) -> Vec<f32> {
+    let mut s = seed.max(1);
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            a * (2.0 * (s as f32 / u32::MAX as f32) - 1.0)
+        })
+        .collect()
+}
+
+/// Snap a frequency to a whole number of cycles per `PERIOD` so the signal is `PERIOD`-periodic.
+fn snap(f_hz: f64) -> f64 {
+    (f_hz * PERIOD as f64 / SR as f64).round() * SR as f64 / PERIOD as f64
+}
+
+/// `PERIOD + n` samples of the periodic signal, ready for `stft_frames`.
+fn extend_periodic(period: &[f32], n: usize) -> Vec<f32> {
+    (0..PERIOD + n).map(|i| period[i % PERIOD]).collect()
+}
+
+/// White noise at -20 dBFS RMS plus a 1 kHz sine at 0 dBFS (as `noise_chatter_bounded`).
+fn noise_tone(n: usize) -> Vec<f32> {
+    let mut sig = noise(PERIOD, 0.1 * 3.0f32.sqrt(), 12345);
+    let f = snap(1000.0);
+    for (i, s) in sig.iter_mut().enumerate() {
+        *s += (TAU * f * i as f64 / SR as f64).sin() as f32;
+    }
+    extend_periodic(&sig, n)
+}
+
+/// Equal-amplitude sines from ~50 Hz upward at `spacing_bins` bin spacing, up to 0.9 * Nyquist,
+/// capped at 256. Returns the signal and the sine count.
+fn sines(n: usize, spacing_bins: f64, max_count: usize) -> (Vec<f32>, usize) {
+    let bin_hz = SR as f64 / n as f64;
+    let step = spacing_bins * bin_hz;
+    let top = 0.9 * 0.5 * SR as f64;
+    let mut freqs = Vec::new();
+    let mut f = 50.0;
+    while f <= top && freqs.len() < max_count {
+        freqs.push(snap(f));
+        f += step;
+    }
+    let count = freqs.len();
+    let amp = 0.9 / count as f64; // equal amplitude, sum never clips
+    let mut sig = vec![0.0f32; PERIOD];
+    for (k, &fr) in freqs.iter().enumerate() {
+        // Deterministic spread of start phases keeps the crest factor sane.
+        let ph = TAU * ((k as f64 * 0.618_033_988_75) % 1.0);
+        for (i, s) in sig.iter_mut().enumerate() {
+            *s += (amp * (TAU * fr * i as f64 / SR as f64 + ph).sin()) as f32;
+        }
+    }
+    (extend_periodic(&sig, n), count)
+}
+
+struct BenchResult {
+    p50_us: f64,
+    p99_us: f64,
+    max_us: f64,
+    tracks_max: usize,
+    tracks_mean: f64,
+}
+
+fn bench(frames: &[Vec<num_complex::Complex<f32>>], n: usize) -> BenchResult {
+    let cfg = TrackerConfig::default();
+    let mut tr = PartialTracker::new();
+    tr.reset(SR, n);
+    let nf = frames.len();
+    for i in 0..WARMUP_HOPS {
+        std::hint::black_box(tr.process_hop(&frames[i % nf], &cfg).len());
+    }
+    let mut times: Vec<f64> = Vec::with_capacity(MEASURED_HOPS);
+    let (mut tracks_max, mut tracks_sum) = (0usize, 0usize);
+    for i in 0..MEASURED_HOPS {
+        let fr = &frames[(WARMUP_HOPS + i) % nf];
+        let t0 = Instant::now();
+        let len = tr.process_hop(fr, &cfg).len();
+        let dt = t0.elapsed();
+        std::hint::black_box(len);
+        times.push(dt.as_secs_f64() * 1e6);
+        tracks_max = tracks_max.max(len);
+        tracks_sum += len;
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: f64| times[((times.len() as f64 * p).ceil() as usize).clamp(1, times.len()) - 1];
+    BenchResult {
+        p50_us: pct(0.50),
+        p99_us: pct(0.99),
+        max_us: *times.last().unwrap(),
+        tracks_max,
+        tracks_mean: tracks_sum as f64 / MEASURED_HOPS as f64,
+    }
+}
+
+#[test]
+#[ignore]
+fn p99_hop_time() {
+    println!(
+        "partial tracker bench: sr {SR} Hz, {MEASURED_HOPS} hops/case after {WARMUP_HOPS} warm-up, \
+         signals periodic over {PERIOD} samples (frame list looped)"
+    );
+    println!(
+        "{:<22} {:>5} {:>7} {:>8} {:>8} {:>9} {:>11} {:>12}",
+        "signal", "N", "frames", "p50 us", "p99 us", "max us", "tracks max", "tracks mean"
+    );
+    // (label, N, gate applies?)  The gate applies to the sines case with the most tracks per N.
+    let mut gate_failures = Vec::new();
+    for &n in &[512usize, 2048, 8192] {
+        let mut cases: Vec<(String, Vec<f32>, bool)> = Vec::new();
+        cases.push(("noise+tone".into(), noise_tone(n), false));
+        let (sig, count) = sines(n, 4.0, 256);
+        cases.push((format!("sines-{count} (4-bin)"), sig, n != 512));
+        if n == 2048 {
+            // 4-bin spacing only fits 230 sines at N = 2048; add a denser case that reaches 256.
+            let top = 0.9 * 0.5 * SR as f64;
+            let bin_hz = SR as f64 / n as f64;
+            let spacing = (top - 50.0) / 255.0 / bin_hz;
+            let (sig, count) = sines(n, spacing, 256);
+            cases.push((format!("sines-{count} ({spacing:.2}-bin)"), sig, true));
+        }
+        for (label, sig, gated) in cases {
+            let frames = common::stft_frames(&sig, n);
+            let r = bench(&frames, n);
+            println!(
+                "{:<22} {:>5} {:>7} {:>8.2} {:>8.2} {:>9.2} {:>11} {:>12.1}{}",
+                label,
+                n,
+                frames.len(),
+                r.p50_us,
+                r.p99_us,
+                r.max_us,
+                r.tracks_max,
+                r.tracks_mean,
+                if gated { "   [gate <= 40 us]" } else { "" }
+            );
+            if gated && r.p99_us > BUDGET_US {
+                gate_failures.push(format!("{label} N={n}: p99 {:.2} us", r.p99_us));
+            }
+        }
+    }
+    assert!(gate_failures.is_empty(), "p99 over {BUDGET_US} us budget: {gate_failures:?}");
+}
