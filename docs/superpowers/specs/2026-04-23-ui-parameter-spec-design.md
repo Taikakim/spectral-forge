@@ -513,9 +513,8 @@ The `tests/curve_calibration_matrix.rs` test verifies offset_fn endpoints (v=±1
 
 ## 10. Partial overlay (stage 1 of the partial tracker)
 
-> **Status (2026-11-23): PROPOSED — awaiting Kim's approval.** No overlay code may be written
-> until this section is approved. Values marked *(proposal)* are starting points Kim can change;
-> everything else is the intended behaviour. Design background:
+> **Status: APPROVED 2026-11-24 (Kim).** Values marked *(proposal)* are approved starting points,
+> tunable by eye after Kim tries the overlay; everything else is the intended behaviour. Design background:
 > [`2026-11-22-partial-tracker-design.md`](2026-11-22-partial-tracker-design.md) §7.
 
 The overlay draws the partial tracker's live tracks on top of the curve display: an outline marker
@@ -532,10 +531,10 @@ line are drawn, and when it is off nothing on screen differs from today.
 - **y:** the display's dB scale through the same mapping as `db_y`, on the headroom-aware inner rect
   (§3.5), from the partial's `amp_db` (dBFS). Like `db_y`, no clamp at the top: a marker above
   `db_max` flows into the headroom strip.
-- **Not drawn** when `freq_hz` is outside 20 Hz to 20 kHz, or when `amp_db` is below the display's
-  dB floor (`db_min`). Markers are omitted there, not pinned to the border. This deliberately
-  differs from §3.4 (curves and nodes are pinned) and from §3 X-axis (axis maximum is Nyquist, so
-  at high sample rates the axis extends past 20 kHz but markers stop at 20 kHz).
+- **Not drawn** when `freq_hz` is below 20 Hz or above the axis maximum (`max(nyquist, 20 001)`),
+  or when `amp_db` is below the display's dB floor (`db_min`). Markers are omitted there, not
+  pinned to the border. This deliberately differs from §3.4 (curves and nodes are pinned). At high
+  sample rates markers follow the axis past 20 kHz up to Nyquist, as the §3 X-axis does.
 - **Markers show their own source, not the spectrum line.** The spectrum line stays the
   peak-held maximum over channels. A marker is one source at one hop, so it usually sits at or
   below that line, and with a sidechain source it is unrelated to it. This is not a bug.
@@ -580,8 +579,8 @@ line are drawn, and when it is off nothing on screen differs from today.
   interact rect) and not while a node is being dragged. Node editing is identical with the overlay
   on or off; the overlay never claims clicks or drags.
 - If several markers are in range, the nearest wins.
-- Text, one line: `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dB · id {id} · {state}"`,
-  e.g. `440.0 Hz · A4 +0 c · -12.0 dB · id 17 · active`. `note` is the nearest equal-tempered
+- Text, one line: `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dBFS · id {id} · {state}"`,
+  e.g. `440.0 Hz · A4 +0 c · -12.0 dBFS · id 17 · active`. `note` is the nearest equal-tempered
   semitone (sharps, `C#`), `oct` uses the scientific numbering where A4 = 440 Hz, `cents` is the
   signed offset from that semitone (-50..+50, rounded), `state` is lowercase
   (`born`, `active`, `coasting`, `dying`). Minus signs are ASCII `-`.

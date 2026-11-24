@@ -218,11 +218,11 @@
 - Modify: `docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md` (new section "Partial overlay")
 
 Content to write:
-- **Markers:** outline circles, radius from `theme.rs`. x uses the same log mapping as `bin_x` with fractional frequency. y uses the display's dB scale. Not drawn outside 20 Hz–20 kHz or below the display's dB floor.
+- **Markers:** outline circles, radius from `theme.rs`. x uses the same log mapping as `bin_x` with fractional frequency. y uses the display's dB scale. Not drawn below 20 Hz, above the axis maximum (Nyquist, ≥ 20 001 Hz), or below the display's dB floor.
 - **Trail strip:** over the bottom of `curve_rect`, height `theme::PARTIAL_TRAIL_FRAC` (proposal 0.22 of the rect), span 2.5 s, newest at the top. Thin unfilled polylines (1.0 px), dashed for Coasting, alpha ramp for Born/Dying.
 - **Colour:** OKLCH; lightness/chroma from amp_db, darkened and semi-transparent (proposal alpha 0.55). The hue modes are as in Global Constraints.
 - **Markers show their own source,** not the peak-held spectrum line; they can sit below it.
-- **Hover:** marker hover only when no node/curve hit target is under the cursor. Text `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dB · id {id} · {state}"`. Goes through `paint_hover_text`, extended with a pre-formatted text variant.
+- **Hover:** marker hover only when no node/curve hit target is under the cursor. Text `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dBFS · id {id} · {state}"`. Goes through `paint_hover_text`, extended with a pre-formatted text variant.
 - **Controls:** a compact row at the top-right inside `curve_rect`:
   - overlay toggle;
   - when on: hue [ID | Pitch], source [Ch 1 | Ch 2 | SC (Mono) or SC L | SC R (Stereo)], and a "Tune" disclosure with threshold, gate and coast sliders plus SC mode [Mono | Stereo].
@@ -272,7 +272,7 @@ Content to write:
   pub struct PartialsOverlaySettings { pub enabled: bool, pub hue_mode: u8, pub source: u8, pub rel_threshold_db: f32, pub gate_rel: f32, pub coast_hops: u32, pub sc_mode: u8 }
   pub struct TrailHistory { /* GUI-side ring of OverlayFrame, preallocated for span at the smallest hop */ }
   impl TrailHistory { pub fn push(&mut self, f: &OverlayFrame); pub fn clear(&mut self); pub fn frames_within(&self, span_s: f32) -> impl Iterator<Item=&OverlayFrame>; }
-  pub fn freq_to_x(freq_hz: f32, rect: Rect) -> Option<f32>; // None outside 20 Hz–20 kHz
+  pub fn freq_to_x(freq_hz: f32, rect: Rect, axis_max_hz: f32) -> Option<f32>; // None below 20 Hz or above axis_max_hz = max(nyquist, 20 001)
   pub fn format_partial_hover(p: &CompactPartial) -> String;
   pub fn hit_test_marker(cursor: Pos2, markers: &[(Pos2, CompactPartial)], radius: f32) -> Option<CompactPartial>;
   pub fn paint_partial_overlay(painter: &Painter, rect: Rect, trail: &TrailHistory, latest: Option<&OverlayFrame>, settings: &PartialsOverlaySettings, db_min: f32, db_max: f32);
@@ -281,8 +281,8 @@ Content to write:
 - [ ] **Step 1: Write failing tests:**
   - `trail_clears_on_fft_or_sr_change`: push frames at 2048, then one at 4096 → only the new frame remains.
   - `trail_span_prunes`: frames older than 2.5 s are excluded.
-  - `freq_to_x_bounds`: 10 Hz → None, 25 kHz → None, 1 kHz → `x` matching `bin_x` for the same frequency within 0.5 px.
-  - `hover_text_format`: `{id 17, 440.0, −12.0, Active}` → `"440.0 Hz · A4 +0 c · −12.0 dB · id 17 · active"`.
+  - `freq_to_x_bounds` (axis_max 24 kHz): 10 Hz → None, 25 kHz → None, 22 kHz → Some (past 20 kHz at 48 kHz), 1 kHz → `x` matching `bin_x` for the same frequency within 0.5 px.
+  - `hover_text_format`: `{id 17, 440.0, -12.0, Active}` → `"440.0 Hz · A4 +0 c · -12.0 dBFS · id 17 · active"` (ASCII minus, per UI spec §10.4).
   - `hit_test_picks_nearest`.
   - In `persist_roundtrip.rs`: `PartialsOverlaySettings` survives save/load, and its default is off.
 - [ ] **Step 2:** `cargo test --test partial_overlay --test persist_roundtrip` → FAIL.
