@@ -160,3 +160,178 @@ fn hue_mode_dispatch() {
     assert_eq!(HueMode::TrackId.hue(1, 440.0), track_id_hue(1));
     assert_eq!(HueMode::PitchClass.hue(1, 440.0), pitch_class_hue(440.0));
 }
+
+// ---- Task 8: trail history, x mapping, hover, hit test ----
+// Spec: docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md §10.1, §10.2, §10.4.
+
+mod task8 {
+    use nih_plug_egui::egui::{pos2, Pos2, Rect};
+    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
+    use spectral_forge::editor::partial_overlay::{
+        effective_source, format_partial_hover, freq_to_x, hit_test_marker, TrailHistory,
+    };
+    use spectral_forge::dsp::partial_tracker::OverlaySource;
+    use spectral_forge::editor::spectrum_display::bin_x;
+
+    fn frame(hop: u64, sr: f32, fft: u32, ids: &[u32]) -> OverlayFrame {
+        let mut f = OverlayFrame::EMPTY;
+        f.hop = hop;
+        f.sample_rate = sr;
+        f.fft_size = fft;
+        f.count = ids.len() as u16;
+        for (i, &id) in ids.iter().enumerate() {
+            f.tracks[i] = CompactPartial {
+                id,
+                freq_hz: 100.0 * (id + 1) as f32,
+                amp_db: -20.0,
+                state: PartialState::Active,
+            };
+        }
+        f
+    }
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 420.0))
+    }
+
+    #[test]
+    fn trail_clears_on_fft_or_sr_change() {
+        let mut t = TrailHistory::new();
+        for h in 0..10 {
+            t.push(&frame(h, 48_000.0, 2048, &[1, 2]));
+        }
+        assert_eq!(t.frames_within(2.5).count(), 10);
+        t.push(&frame(10, 48_000.0, 4096, &[3]));
+        let v: Vec<u64> = t.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(v, vec![10]);
+        assert_eq!(t.latest().unwrap().fft_size, 4096);
+        // Sample-rate change clears too.
+        t.push(&frame(11, 48_000.0, 4096, &[3]));
+        t.push(&frame(12, 44_100.0, 4096, &[3]));
+        let v: Vec<u64> = t.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(v, vec![12]);
+        // Explicit clear.
+        t.clear();
+        assert_eq!(t.frames_within(2.5).count(), 0);
+        assert!(t.latest().is_none());
+    }
+
+    #[test]
+    fn trail_span_prunes() {
+        let (sr, fft) = (48_000.0f32, 2048u32);
+        let hop_s = (fft / 4) as f32 / sr;
+        let mut t = TrailHistory::new();
+        for h in 0..1000u64 {
+            t.push(&frame(h, sr, fft, &[1]));
+        }
+        let latest = 999u64;
+        let within: Vec<u64> = t.frames_within(2.5).map(|f| f.hop).collect();
+        assert!(!within.is_empty());
+        for &h in &within {
+            assert!((latest - h) as f32 * hop_s <= 2.5 + 1e-4, "hop {h} too old");
+        }
+        // Every hop inside the span is kept (2.5 s = 234.375 hops at 48 kHz / 2048).
+        assert_eq!(within.len(), 235);
+        assert_eq!(*within.last().unwrap(), latest);
+        // Chronological order, oldest first.
+        assert!(within.windows(2).all(|w| w[0] + 1 == w[1]));
+        // A shorter span keeps fewer.
+        assert_eq!(t.frames_within(1.0).count(), (1.0 / hop_s).floor() as usize + 1);
+    }
+
+    #[test]
+    fn trail_steady_state_does_not_grow() {
+        let mut t = TrailHistory::new();
+        for h in 0..300u64 {
+            t.push(&frame(h, 48_000.0, 2048, &[1]));
+        }
+        let cap = t.capacity();
+        for h in 300..3000u64 {
+            t.push(&frame(h, 48_000.0, 2048, &[1]));
+        }
+        assert_eq!(t.capacity(), cap);
+    }
+
+    #[test]
+    fn trail_sorts_tracks_by_id() {
+        let mut t = TrailHistory::new();
+        t.push(&frame(0, 48_000.0, 2048, &[9, 3, 5]));
+        let f = t.latest().unwrap();
+        let ids: Vec<u32> = f.tracks[..f.count as usize].iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![3, 5, 9]);
+    }
+
+    #[test]
+    fn freq_to_x_bounds() {
+        let r = rect();
+        let axis = 24_000.0f32;
+        assert_eq!(freq_to_x(10.0, r, axis), None);
+        assert_eq!(freq_to_x(25_000.0, r, axis), None);
+        assert_eq!(freq_to_x(f32::NAN, r, axis), None);
+        let x22 = freq_to_x(22_000.0, r, axis).expect("22 kHz is on the 48 kHz axis");
+        let x20 = freq_to_x(20_000.0, r, axis).unwrap();
+        assert!(x22 > x20 && x22 <= r.right());
+        assert!((freq_to_x(20.0, r, axis).unwrap() - r.left()).abs() < 1e-3);
+        // 1 kHz matches bin_x for the same frequency (bin 100 at 48 kHz / 4800).
+        let x = freq_to_x(1000.0, r, axis).unwrap();
+        let xb = bin_x(100, 48_000.0, 4800, r);
+        assert!((x - xb).abs() < 0.5, "x={x} bin_x={xb}");
+        // And for an ordinary FFT size, at every bin in range.
+        for k in 1..1025usize {
+            let f = k as f32 * 48_000.0 / 2048.0;
+            if let Some(x) = freq_to_x(f, r, axis) {
+                assert!((x - bin_x(k, 48_000.0, 2048, r)).abs() < 0.5, "bin {k}");
+            }
+        }
+        // Below-20 kHz-Nyquist rates use the 20 001 Hz axis, like bin_x.
+        let x = freq_to_x(1000.0, r, 20_001.0).unwrap();
+        let xb = bin_x(100, 32_000.0, 3200, r);
+        assert!((x - xb).abs() < 0.5);
+    }
+
+    #[test]
+    fn hover_text_format() {
+        let p = CompactPartial { id: 17, freq_hz: 440.0, amp_db: -12.0, state: PartialState::Active };
+        assert_eq!(format_partial_hover(&p), "440.0 Hz · A4 +0 c · -12.0 dBFS · id 17 · active");
+        // Sharps, octave numbering, signed cents, lowercase states.
+        let cs = 440.0 * 2f32.powf(-8.0 / 12.0) * 2f32.powf(10.0 / 1200.0); // C#4 +10 c
+        let p = CompactPartial { id: 3, freq_hz: cs, amp_db: -3.25, state: PartialState::Coasting };
+        let s = format_partial_hover(&p);
+        assert!(s.contains("C#4 +10 c"), "{s}");
+        assert!(s.ends_with("id 3 · coasting"), "{s}");
+        let lo = 261.626 * 2f32.powf(-30.0 / 1200.0); // C4 -30 c
+        let p = CompactPartial { id: 1, freq_hz: lo, amp_db: -40.0, state: PartialState::Born };
+        let s = format_partial_hover(&p);
+        assert!(s.contains("C4 -30 c") && s.ends_with("born"), "{s}");
+        let p = CompactPartial { id: 1, freq_hz: 55.0, amp_db: -40.0, state: PartialState::Dying };
+        let s = format_partial_hover(&p);
+        assert!(s.contains("A1 +0 c") && s.ends_with("dying"), "{s}");
+        // No Unicode minus anywhere.
+        assert!(!s.contains('\u{2212}'));
+    }
+
+    #[test]
+    fn hit_test_picks_nearest() {
+        let mk = |id: u32| CompactPartial { id, freq_hz: 100.0, amp_db: -10.0, state: PartialState::Active };
+        let markers: Vec<(Pos2, CompactPartial)> = vec![
+            (pos2(100.0, 100.0), mk(1)),
+            (pos2(104.0, 100.0), mk(2)),
+            (pos2(200.0, 200.0), mk(3)),
+        ];
+        assert_eq!(hit_test_marker(pos2(103.0, 100.0), &markers, 6.0).map(|p| p.id), Some(2));
+        assert_eq!(hit_test_marker(pos2(101.0, 100.0), &markers, 6.0).map(|p| p.id), Some(1));
+        assert_eq!(hit_test_marker(pos2(150.0, 150.0), &markers, 6.0).map(|p| p.id), None);
+        assert_eq!(hit_test_marker(pos2(205.9, 200.0), &markers, 6.0).map(|p| p.id), Some(3));
+        assert!(hit_test_marker(pos2(0.0, 0.0), &[], 6.0).is_none());
+    }
+
+    #[test]
+    fn saved_source_falls_back_to_nearest_button() {
+        // Stereo SC offers SC L / SC R; Mono offers only SC (= ScL).
+        assert_eq!(effective_source(OverlaySource::ScR as u8, 0), OverlaySource::ScL);
+        assert_eq!(effective_source(OverlaySource::ScR as u8, 1), OverlaySource::ScR);
+        assert_eq!(effective_source(OverlaySource::ScL as u8, 0), OverlaySource::ScL);
+        assert_eq!(effective_source(OverlaySource::Main1 as u8, 0), OverlaySource::Main1);
+        assert_eq!(effective_source(200, 1), OverlaySource::Main0);
+    }
+}

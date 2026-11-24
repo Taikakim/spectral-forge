@@ -258,3 +258,9 @@ pub const PARTIAL_L_MAX:         f32 = 0.72;
 pub const PARTIAL_C_MIN:         f32 = 0.04;
 /// OKLCH chroma at the loudest level. UI spec §10.3 / §10.6.
 pub const PARTIAL_C_MAX:         f32 = 0.14;
+/// Inset of the overlay controls row from `curve_rect`'s top-right corner, px. UI spec §10.5.
+pub const PARTIAL_CTRL_MARGIN_PX: f32 = 4.0;
+/// Gap between the controls row and the open Tune panel, px. UI spec §10.5.
+pub const PARTIAL_CTRL_GAP_PX:    f32 = 2.0;
+/// Slider track width in the Tune panel, px. UI spec §10.5.
+pub const PARTIAL_TUNE_SLIDER_W:  f32 = 110.0;

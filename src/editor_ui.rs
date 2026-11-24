@@ -21,17 +21,21 @@ pub fn create_editor(
     sidechain_active: Option<Arc<std::sync::atomic::AtomicBool>>,
     reset_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
     ring_states: Option<Arc<Mutex<RingStateBank>>>,
+    overlay: crate::bridge::OverlayGuiHandles,
     plugin_alive: std::sync::Weak<()>,
 ) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
-        (),
-        |ctx, _| {
+        crate::editor::partial_overlay::OverlayGui::new(),
+        |ctx, overlay_gui| {
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = th::BG;
             ctx.set_visuals(visuals);
+            // Editor (re)opened: the partial overlay restarts its trail and rewrites the
+            // tracker atomics (UI spec §10.2 / §10.5).
+            overlay_gui.on_editor_open();
         },
-        move |ctx, setter, _state| {
+        move |ctx, setter, overlay_gui| {
             if plugin_alive.upgrade().is_none() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -501,6 +505,28 @@ pub fn create_editor(
                         );
                     }
 
+                    // 2b. Partial overlay — after the spectrum, before curves and nodes.
+                    // Drains the overlay ring, bumps the heartbeat while enabled, paints the
+                    // trail strip + markers, then the controls row (foreground areas).
+                    // UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md §10
+                    let mut ov_settings = *params.partials_overlay.lock();
+                    let ov_saved = ov_settings;
+                    overlay_gui.update(&overlay, &mut ov_settings);
+                    if ov_settings.enabled {
+                        crate::editor::partial_overlay::paint_partial_overlay(
+                            ui.painter(), curve_rect, &overlay_gui.trail, overlay_gui.trail.latest(),
+                            &ov_settings, db_min, db_max,
+                        );
+                    }
+                    overlay_gui.controls_ui(
+                        ui.ctx(), curve_rect, &mut ov_settings, params.stereo_link.value(), scale,
+                    );
+                    if ov_settings != ov_saved {
+                        *params.partials_overlay.lock() = ov_settings;
+                    }
+                    // Set when a tooltip (curve or marker) was painted this frame; at most one.
+                    let mut hover_painted = false;
+
                     // 3 + 4. Response curves + interactive widget (unified — all module types)
                     // UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
                     {
@@ -730,8 +756,27 @@ pub fn create_editor(
 
                             // Cursor tooltip — unified path driven by CurveDisplayConfig.
                             // See docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md §3.
+                            // A partial marker under the cursor replaces the curve tooltip,
+                            // unless the cursor is on a node hit target or a node is being
+                            // dragged (UI spec §10.4).
                             if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
-                                if curve_rect.contains(hover) {
+                                let marker = if ov_settings.enabled
+                                    && curve_rect.contains(hover)
+                                    && !cwr.node_hovered
+                                    && !cwr.node_dragging
+                                {
+                                    overlay_gui.hovered_marker(curve_rect, hover, db_min, db_max, scale)
+                                } else {
+                                    None
+                                };
+                                if let Some(p) = marker {
+                                    crv::paint_hover_text_str(
+                                        ui.painter(), hover, curve_rect,
+                                        &crate::editor::partial_overlay::format_partial_hover(&p),
+                                    );
+                                    hover_painted = true;
+                                } else if curve_rect.contains(hover) {
+                                    hover_painted = true;
                                     let hover_cfg = crate::editor::curve_config::curve_display_config(
                                         editing_type, editing_curve, slot_gain_mode_snap,
                                     );
@@ -778,6 +823,20 @@ pub fn create_editor(
                                             egui::Id::new("mod_ring_anchor"),
                                             Option::<(egui::Pos2, usize, usize, usize)>::None,
                                         ));
+                                    }
+                                }
+                            }
+                        }
+
+                        // No active curve (so no nodes and no curve tooltip): marker hover alone.
+                        if !hover_painted && ov_settings.enabled {
+                            if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
+                                if curve_rect.contains(hover) {
+                                    if let Some(p) = overlay_gui.hovered_marker(curve_rect, hover, db_min, db_max, scale) {
+                                        crv::paint_hover_text_str(
+                                            ui.painter(), hover, curve_rect,
+                                            &crate::editor::partial_overlay::format_partial_hover(&p),
+                                        );
                                     }
                                 }
                             }

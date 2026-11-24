@@ -474,7 +474,6 @@ pub fn paint_hover_text(
     release_ms: f32,
     sample_rate: f32,
 ) {
-    use nih_plug_egui::egui::{FontId, vec2};
     let nyquist = (sample_rate / 2.0).max(20_001.0);
     let freq_hz = screen_to_freq(cursor_pos.x, rect, nyquist);
     let anchors = runtime_anchors(cfg, display_idx, total_history_seconds, db_min, db_max, attack_ms, release_ms);
@@ -488,8 +487,24 @@ pub fn paint_hover_text(
     } else {
         format!("{}  /  {:.1} {}", format_freq_hz(freq_hz), phys, cfg.y_label)
     };
+    paint_hover_text_str(painter, cursor_pos, rect, &text);
+}
+
+/// Pre-formatted-text variant of [`paint_hover_text`]: same box, font
+/// (`FONT_SIZE_HOVER`), colours and edge-flip logic, without the
+/// frequency / physical-value formatting. Used by the partial overlay's marker
+/// hover so there is still only one hover painter (UI spec §3, §10.4).
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn paint_hover_text_str(
+    painter: &Painter,
+    cursor_pos: Pos2,
+    rect: Rect,
+    text: &str,
+) {
+    use nih_plug_egui::egui::{FontId, vec2};
     let scale  = painter.ctx().pixels_per_point();
-    let galley = painter.layout_no_wrap(text, FontId::proportional(th::scaled(th::FONT_SIZE_HOVER, scale)), th::GRID_TEXT);
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(th::scaled(th::FONT_SIZE_HOVER, scale)), th::GRID_TEXT);
     // Default position: above-right of cursor. Flip left if it would clip the right edge,
     // flip down if it would clip the top edge.
     let mut tip_pos = cursor_pos + vec2(12.0, -28.0);
@@ -973,6 +988,11 @@ pub struct CurveWidgetResult {
     pub drag_stopped: bool,
     /// If an alt-click landed on a node this frame: `Some((screen_pos, node_index))`.
     pub alt_clicked_node: Option<(Pos2, usize)>,
+    /// True if the pointer is over any node's interact rect this frame. The partial
+    /// overlay's marker hover yields to node hit targets (UI spec §10.4).
+    pub node_hovered: bool,
+    /// True while any node is being dragged.
+    pub node_dragging: bool,
 }
 
 /// Curve display context — the slice of state needed for the dot to land on
@@ -1013,6 +1033,8 @@ pub fn curve_widget(
     let mut drag_started = false;
     let mut drag_stopped = false;
     let mut alt_clicked_node: Option<(Pos2, usize)> = None;
+    let mut node_hovered = false;
+    let mut node_dragging = false;
     let node_color_lit  = th::curve_color_lit(curve_idx);
     let node_color_hover = {
         let c = node_color_lit;
@@ -1091,6 +1113,7 @@ pub fn curve_widget(
         // the empty graph area.
         drag_started |= resp.drag_started();
         drag_stopped |= resp.drag_stopped();
+        node_dragging |= resp.dragged() || resp.is_pointer_button_down_on();
 
         // Dual-button drag for Q — when both primary and secondary mouse buttons are held,
         // dragging up/down adjusts Q smoothly.  Scale: 500px → full Q range (0→1),
@@ -1103,6 +1126,8 @@ pub fn curve_widget(
                 node_rect.contains(hov),
             )
         });
+
+        node_hovered |= hover_here || resp.hovered();
 
         if both_down && hover_here {
             // Both buttons → Q drag, suppress position drag.
@@ -1211,5 +1236,7 @@ pub fn curve_widget(
         }
     }
 
-    CurveWidgetResult { changed, drag_started, drag_stopped, alt_clicked_node }
+    CurveWidgetResult {
+        changed, drag_started, drag_stopped, alt_clicked_node, node_hovered, node_dragging,
+    }
 }

@@ -57,11 +57,66 @@ fn persist_roundtrip_all_keys_present() {
         "slot_arp_grid", "slot_arp_trigger_source", "slot_curve_nodes",
         "editing_curve", "route_matrix", "fx_module_names",
         "fx_module_targets", "fx_route_matrix", "graph_db_max",
-        "peak_falloff_ms", "ui_scale", "migrated_v1",
+        "peak_falloff_ms", "ui_scale", "migrated_v1", "partials_overlay",
     ];
     for key in &expected_keys {
         assert!(serialized.contains_key(*key), "missing persist key: {}", key);
     }
     assert_eq!(serialized.len(), expected_keys.len(),
         "unexpected extra keys: {:?}", serialized.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn partials_overlay_default_is_off() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    let d = PartialsOverlaySettings::default();
+    assert!(!d.enabled);
+    assert_eq!(d.rel_threshold_db, -60.0);
+    assert_eq!(d.gate_rel, 0.03);
+    assert_eq!(d.coast_hops, 2);
+    assert_eq!(d.hue_mode, 0);
+    assert_eq!(d.source, 0);
+    assert_eq!(d.sc_mode, 0);
+    let p = SpectralForgeParams::default();
+    assert!(!p.partials_overlay.lock().enabled);
+}
+
+#[test]
+fn partials_overlay_survives_save_load() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    let p1 = SpectralForgeParams::default();
+    let s = PartialsOverlaySettings {
+        enabled: true,
+        hue_mode: 1,
+        source: 3,
+        rel_threshold_db: -45.0,
+        gate_rel: 0.05,
+        coast_hops: 5,
+        sc_mode: 1,
+    };
+    *p1.partials_overlay.lock() = s;
+    let serialized = p1.serialize_fields();
+    assert!(serialized.contains_key("partials_overlay"));
+    let p2 = SpectralForgeParams::default();
+    p2.deserialize_fields(&serialized);
+    assert_eq!(*p2.partials_overlay.lock(), s);
+}
+
+#[test]
+fn partials_overlay_missing_key_or_fields_load_defaults() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    // Old saved state without the key: the overlay stays at its default (off).
+    let p1 = SpectralForgeParams::default();
+    let mut serialized = p1.serialize_fields();
+    serialized.remove("partials_overlay");
+    let p3 = SpectralForgeParams::default();
+    p3.deserialize_fields(&serialized);
+    assert_eq!(*p3.partials_overlay.lock(), PartialsOverlaySettings::default());
+    // A blob with only some fields fills the rest from the defaults.
+    serialized.insert("partials_overlay".into(), r#"{"enabled":true}"#.into());
+    p3.deserialize_fields(&serialized);
+    let got = *p3.partials_overlay.lock();
+    assert!(got.enabled);
+    assert_eq!(got.rel_threshold_db, -60.0);
+    assert_eq!(got.coast_hops, 2);
 }

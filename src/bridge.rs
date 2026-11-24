@@ -66,6 +66,34 @@ pub struct SharedState {
     pub ring_states: Arc<Mutex<RingStateBank>>,
 }
 
+/// The editor's clones of the partial-overlay transport and the live tracker atomics
+/// (UI spec §10). Built once from `SharedState` and handed to the editor, like the other
+/// `gui_*` handles in `lib.rs`.
+#[derive(Clone)]
+pub struct OverlayGuiHandles {
+    pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayFrame>>>,
+    pub overlay_heartbeat: Arc<AtomicU64>,
+    pub overlay_source: Arc<AtomicU8>,
+    pub tracker_sc_mode: Arc<AtomicU8>,
+    pub tracker_rel_threshold_db: Arc<AtomicF32>,
+    pub tracker_gate_rel: Arc<AtomicF32>,
+    pub tracker_coast_hops: Arc<AtomicU32>,
+}
+
+impl OverlayGuiHandles {
+    pub fn from_shared(shared: &SharedState) -> Self {
+        Self {
+            overlay_rx: shared.overlay_rx.clone(),
+            overlay_heartbeat: shared.overlay_heartbeat.clone(),
+            overlay_source: shared.overlay_source.clone(),
+            tracker_sc_mode: shared.tracker_sc_mode.clone(),
+            tracker_rel_threshold_db: shared.tracker_rel_threshold_db.clone(),
+            tracker_gate_rel: shared.tracker_gate_rel.clone(),
+            tracker_coast_hops: shared.tracker_coast_hops.clone(),
+        }
+    }
+}
+
 /// Wait-free f32 atomic using bit-casting.
 #[derive(Default)]
 pub struct AtomicF32(std::sync::atomic::AtomicU32);

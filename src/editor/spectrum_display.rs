@@ -4,8 +4,11 @@ use crate::editor::curve::db_inner_rect;
 
 /// Map an FFT bin index to a log-scaled x position using the same formula as
 /// `freq_to_x_max` so the spectrum aligns with the grid and response curves.
+/// `pub` so the partial overlay's mapping can be checked against it (UI spec §10.7).
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 #[inline]
-fn bin_x(k: usize, sample_rate: f32, fft_size: usize, rect: Rect) -> f32 {
+pub fn bin_x(k: usize, sample_rate: f32, fft_size: usize, rect: Rect) -> f32 {
     let nyquist = sample_rate / 2.0;
     let max_hz  = nyquist.max(20_001.0);
     let f_hz    = (k as f32 * sample_rate / fft_size as f32).max(20.0).min(max_hz);
@@ -19,9 +22,11 @@ fn bin_x(k: usize, sample_rate: f32, fft_size: usize, rect: Rect) -> f32 {
 /// above `db_max` produce y above `rect.top()` so loud peaks can flow into
 /// the headroom strip drawn above the inner rect (see `db_inner_rect`).
 /// egui clips painted geometry that extends past the outer paint rect, so
-/// this is safe in practice.
+/// this is safe in practice. Shared with the partial overlay's marker y (UI spec §10.1).
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 #[inline]
-fn db_y(db: f32, db_min: f32, db_max: f32, rect: Rect) -> f32 {
+pub fn db_y(db: f32, db_min: f32, db_max: f32, rect: Rect) -> f32 {
     let denom = (db_max - db_min).max(1e-6);
     let t = ((db - db_min) / denom).max(0.0);
     rect.bottom() - t * rect.height()

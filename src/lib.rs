@@ -27,6 +27,8 @@ pub struct SpectralForge {
     gui_sidechain_active: Option<Arc<std::sync::atomic::AtomicBool>>,
     gui_reset_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
     gui_ring_states: Option<Arc<parking_lot::Mutex<crate::dsp::modulation_ring::RingStateBank>>>,
+    /// Partial-overlay ring consumer, heartbeat, source and live tracker atomics (UI spec §10).
+    gui_overlay:     bridge::OverlayGuiHandles,
     /// Liveness token: the editor holds a Weak clone of this. When the plugin
     /// is destroyed (this Arc drops), the editor detects it and closes itself.
     plugin_alive: Arc<()>,
@@ -50,6 +52,7 @@ impl Default for SpectralForge {
         let gui_sidechain_active = Some(shared.sidechain_active.clone());
         let gui_reset_requested  = Some(shared.reset_requested.clone());
         let gui_ring_states      = Some(shared.ring_states.clone());
+        let gui_overlay          = bridge::OverlayGuiHandles::from_shared(&shared);
 
         Self {
             params:   Arc::new(SpectralForgeParams::default()),
@@ -64,6 +67,7 @@ impl Default for SpectralForge {
             gui_sidechain_active,
             gui_reset_requested,
             gui_ring_states,
+            gui_overlay,
             plugin_alive: Arc::new(()),
             num_channels: 2,
             sample_rate:  dummy_sr,
@@ -113,6 +117,7 @@ impl Plugin for SpectralForge {
             self.gui_sidechain_active.clone(),
             self.gui_reset_requested.clone(),
             self.gui_ring_states.clone(),
+            self.gui_overlay.clone(),
             Arc::downgrade(&self.plugin_alive),
         )
     }

@@ -283,6 +283,9 @@ pub struct SpectralForgeParams {
     pub graph_db_max: Arc<Mutex<f32>>,      // dBFS ceiling of spectrum display, default 0
     pub peak_falloff_ms: Arc<Mutex<f32>>,   // spectrum peak hold decay time 0–5000 ms
     pub ui_scale: Arc<Mutex<f32>>,          // GUI scale factor: 1.0 / 1.25 / 1.5 / 1.75 / 2.0
+    /// Partial overlay toggle, hue, source and dev tune values (UI spec §10.5). Editor
+    /// state, not host parameters. Missing in old saves -> defaults (overlay off).
+    pub partials_overlay: Arc<Mutex<crate::editor::partial_overlay::PartialsOverlaySettings>>,
 
     /// Migration flag: set to `true` after the one-shot copy from legacy persist fields
     /// (slot_curve_nodes, route_matrix) into the generated FloatParam fields.
@@ -495,6 +498,7 @@ impl Default for SpectralForgeParams {
             graph_db_max:    Arc::new(Mutex::new(0.0)),
             peak_falloff_ms: Arc::new(Mutex::new(300.0)),
             ui_scale:        Arc::new(Mutex::new(1.0)),
+            partials_overlay: Arc::new(Mutex::new(Default::default())),
             migrated_v1:     Arc::new(std::sync::atomic::AtomicBool::new(false)),
 
             input_gain: FloatParam::new(
@@ -1190,6 +1194,7 @@ unsafe impl Params for SpectralForgeParams {
         persist_out!("peak_falloff_ms",    peak_falloff_ms);
         persist_out!("ui_scale",           ui_scale);
         persist_out!("migrated_v1",        migrated_v1);
+        persist_out!("partials_overlay",   partials_overlay);
 
         serialized
     }
@@ -1257,6 +1262,7 @@ unsafe impl Params for SpectralForgeParams {
                 "peak_falloff_ms"     => persist_in!("peak_falloff_ms",    peak_falloff_ms,    data),
                 "ui_scale"            => persist_in!("ui_scale",           ui_scale,           data),
                 "migrated_v1"         => persist_in!("migrated_v1",        migrated_v1,        data),
+                "partials_overlay"    => persist_in!("partials_overlay",   partials_overlay,   data),
                 _ => nih_plug::nih_trace!(
                     "Unknown serialized field name: {} (this may not be accurate when using nested param structs)",
                     field_name

@@ -1,0 +1,806 @@
+//! Partial overlay: the causal partial tracker's live tracks drawn over the curve display
+//! (outline markers, a scrolling trail strip, a controls row and marker hover).
+//!
+//! Spec: docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md §10 (authoritative),
+//! with the x/y mappings of §3 / §3.5 and the scaling rules of §4. Everything here runs on
+//! the GUI thread; the audio side only pushes `OverlayFrame`s into the ring.
+
+use nih_plug_egui::egui::{self, pos2, Painter, Pos2, Rect, Stroke};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering::Relaxed;
+
+use super::curve::db_inner_rect;
+use super::partial_colors::{partial_color, HueMode};
+use super::spectrum_display::db_y;
+use super::theme as th;
+use crate::bridge::OverlayGuiHandles;
+use crate::dsp::partial_tracker::{
+    CompactPartial, OverlayFrame, OverlaySource, PartialState, TrackerConfig, MAX_TRACKS,
+};
+use crate::params::StereoLink;
+
+// ─── Persisted settings ──────────────────────────────────────────────────────
+
+/// Overlay toggle, hue, source and dev tune values, saved with the editor state under
+/// `"partials_overlay"` (UI spec §10.5). Not host parameters. Missing fields (and a
+/// missing key in old saves) fall back to the defaults: overlay off, threshold -60 dB,
+/// gate 3 %, coast 2 hops, Mono sidechain.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartialsOverlaySettings {
+    pub enabled: bool,
+    /// 0 = ID hue, 1 = Pitch hue.
+    pub hue_mode: u8,
+    /// `OverlaySource as u8`.
+    pub source: u8,
+    /// Peak threshold, dB below the frame's loudest peak (-100 .. -20).
+    pub rel_threshold_db: f32,
+    /// Relative frequency gate (0.005 .. 0.1).
+    pub gate_rel: f32,
+    /// Coast length in hops (0 .. 8).
+    pub coast_hops: u32,
+    /// Sidechain tracking: 0 = Mono, 1 = Stereo.
+    pub sc_mode: u8,
+}
+
+impl Default for PartialsOverlaySettings {
+    fn default() -> Self {
+        let d = TrackerConfig::default();
+        Self {
+            enabled: false,
+            hue_mode: 0,
+            source: OverlaySource::Main0 as u8,
+            rel_threshold_db: d.rel_threshold_db,
+            gate_rel: d.gate_rel,
+            coast_hops: d.coast_hops,
+            sc_mode: 0,
+        }
+    }
+}
+
+impl PartialsOverlaySettings {
+    pub fn hue(&self) -> HueMode {
+        if self.hue_mode == 1 { HueMode::PitchClass } else { HueMode::TrackId }
+    }
+}
+
+/// The source actually used for a saved `source` in the current sidechain mode. A source
+/// the controls row does not offer falls back to the nearest button: `SC R` in Mono
+/// sidechain mode becomes `SC` (= `ScL`, which is what Mono publishes on channel 0).
+/// Unknown values become `Main0`. UI spec §10.5.
+pub fn effective_source(saved: u8, sc_mode: u8) -> OverlaySource {
+    let s = OverlaySource::from_u8(saved);
+    if s == OverlaySource::ScR && sc_mode != 1 { OverlaySource::ScL } else { s }
+}
+
+// ─── Trail history ───────────────────────────────────────────────────────────
+
+/// Upper bound on stored hops (2.5 s at 192 kHz with a 512-point FFT is ~3750).
+const MAX_TRAIL_FRAMES: usize = 4096;
+
+/// Position of a track inside a run of consecutive Born (or Dying) frames.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    idx: u16,
+    /// Run length; provisional (at least the tracker's default fade) while the run is open.
+    len: u16,
+}
+
+const NO_RUNS: [Run; MAX_TRACKS] = [Run { idx: 0, len: 0 }; MAX_TRACKS];
+
+/// GUI-side ring of recent `OverlayFrame`s for the trail strip (UI spec §10.2).
+///
+/// Storage is sized for the trail span at the current sample rate and FFT size and only
+/// grows when a format with more hops per span arrives (which clears the trail anyway).
+/// In steady state `push` never allocates. Each stored frame has its tracks sorted by id
+/// so consecutive frames join in one linear pass.
+pub struct TrailHistory {
+    frames: Vec<OverlayFrame>,
+    runs: Vec<[Run; MAX_TRACKS]>,
+    /// Active ring size (`<= frames.len()`).
+    cap: usize,
+    /// Ring index of the oldest frame.
+    head: usize,
+    len: usize,
+    span_s: f32,
+}
+
+impl Default for TrailHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrailHistory {
+    /// Span `theme::PARTIAL_TRAIL_SPAN_S`. Storage is allocated by the first `push`.
+    pub fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            runs: Vec::new(),
+            cap: 0,
+            head: 0,
+            len: 0,
+            span_s: th::PARTIAL_TRAIL_SPAN_S,
+        }
+    }
+
+    /// Number of frames the storage holds (for tests: constant in steady state).
+    pub fn capacity(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Drops all history; the strip refills from the next pushed hop.
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// The newest frame.
+    pub fn latest(&self) -> Option<&OverlayFrame> {
+        if self.len == 0 { None } else { Some(&self.frames[self.slot(self.len - 1)]) }
+    }
+
+    /// Frames no older than `span_s` relative to the newest, oldest first.
+    pub fn frames_within(&self, span_s: f32) -> impl Iterator<Item = &OverlayFrame> + '_ {
+        let latest = self.latest().map(|f| f.hop).unwrap_or(0);
+        (0..self.len)
+            .map(move |i| &self.frames[self.slot(i)])
+            .filter(move |f| age_s(f, latest) <= span_s)
+    }
+
+    /// Appends one hop. Clears first when the FFT size or sample rate changed, or when the
+    /// hop counter did not advance (frames from a different counter). Never allocates
+    /// unless the trail is empty and the new format needs more storage.
+    pub fn push(&mut self, f: &OverlayFrame) {
+        if let Some(last) = self.latest() {
+            if last.fft_size != f.fft_size || last.sample_rate != f.sample_rate || f.hop <= last.hop {
+                self.clear();
+            }
+        }
+        if self.len == 0 {
+            let need = frames_for_span(self.span_s, f.sample_rate, f.fft_size);
+            if self.frames.len() < need {
+                self.frames.resize(need, OverlayFrame::EMPTY);
+                self.runs.resize(need, NO_RUNS);
+            }
+            self.cap = need;
+            self.head = 0;
+        }
+        let prev = if self.len > 0 { Some(self.slot(self.len - 1)) } else { None };
+        let cur = if self.len < self.cap {
+            let s = self.slot(self.len);
+            self.len += 1;
+            s
+        } else {
+            let s = self.head;
+            self.head = (self.head + 1) % self.cap;
+            s
+        };
+        let n = (f.count as usize).min(MAX_TRACKS);
+        let dst = &mut self.frames[cur];
+        *dst = *f;
+        dst.count = n as u16;
+        dst.tracks[..n].sort_unstable_by_key(|p| p.id);
+        self.update_runs(prev, cur);
+    }
+
+    #[inline]
+    fn slot(&self, i: usize) -> usize {
+        (self.head + i) % self.cap.max(1)
+    }
+
+    fn find(&self, slot: usize, id: u32) -> Option<usize> {
+        let f = &self.frames[slot];
+        f.tracks[..f.count as usize].binary_search_by_key(&id, |p| p.id).ok()
+    }
+
+    /// Born/Dying run bookkeeping for the alpha ramps (UI spec §10.2): continue runs from
+    /// the previous frame, and when a run ends write its final length back over its frames.
+    fn update_runs(&mut self, prev: Option<usize>, cur: usize) {
+        let fade = TrackerConfig::default().fade_hops.max(1) as u16;
+        let n = self.frames[cur].count as usize;
+        for i in 0..n {
+            let p = self.frames[cur].tracks[i];
+            let mut run = Run::default();
+            if is_ramp(p.state) {
+                if let Some(ps) = prev {
+                    if let Some(j) = self.find(ps, p.id) {
+                        if self.frames[ps].tracks[j].state == p.state {
+                            run.idx = self.runs[ps][j].idx.saturating_add(1);
+                        }
+                    }
+                }
+                run.len = run.idx.saturating_add(1).max(fade);
+            }
+            self.runs[cur][i] = run;
+        }
+        let Some(ps) = prev else { return };
+        let pn = self.frames[ps].count as usize;
+        for j in 0..pn {
+            let pp = self.frames[ps].tracks[j];
+            if !is_ramp(pp.state) {
+                continue;
+            }
+            let continues = self
+                .find(cur, pp.id)
+                .map(|i| self.frames[cur].tracks[i].state == pp.state)
+                .unwrap_or(false);
+            if continues {
+                continue;
+            }
+            let run_idx = self.runs[ps][j].idx as usize;
+            let final_len = (run_idx + 1) as u16;
+            // `prev` sits at ring position len - 2 (the new frame is at len - 1).
+            for k in 0..=run_idx {
+                let Some(pos) = (self.len as isize - 2 - k as isize).try_into().ok() else { break };
+                let s = self.slot(pos);
+                match self.find(s, pp.id) {
+                    Some(t) if self.frames[s].tracks[t].state == pp.state => self.runs[s][t].len = final_len,
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_ramp(s: PartialState) -> bool {
+    matches!(s, PartialState::Born | PartialState::Dying)
+}
+
+/// Ring size for `span_s` at this format, with two hops of slack.
+fn frames_for_span(span_s: f32, sr: f32, fft_size: u32) -> usize {
+    let hop = (fft_size / 4).max(1) as f32;
+    let n = (span_s * sr / hop).ceil();
+    if n.is_finite() && n > 0.0 { (n as usize + 2).clamp(4, MAX_TRAIL_FRAMES) } else { 4 }
+}
+
+/// Age of `f` in seconds relative to hop `latest_hop`: `(latest - hop) * (fft / 4) / sr`.
+#[inline]
+fn age_s(f: &OverlayFrame, latest_hop: u64) -> f32 {
+    latest_hop.saturating_sub(f.hop) as f32 * (f.fft_size / 4).max(1) as f32 / f.sample_rate.max(1.0)
+}
+
+/// Born ramps up and Dying ramps down linearly across the run, strictly inside (0, 1);
+/// Active and Coasting are full. UI spec §10.2.
+#[inline]
+fn point_alpha(state: PartialState, run: Run) -> f32 {
+    let len = run.len.max(run.idx + 1) as f32;
+    match state {
+        PartialState::Born => (run.idx as f32 + 1.0) / (len + 1.0),
+        PartialState::Dying => (len - run.idx as f32) / (len + 1.0),
+        _ => 1.0,
+    }
+}
+
+// ─── Mapping ─────────────────────────────────────────────────────────────────
+
+/// Axis maximum for a sample rate: `max(nyquist, 20 001)`, as `bin_x` / `freq_to_x_max`.
+#[inline]
+pub fn axis_max_hz(sample_rate: f32) -> f32 {
+    (sample_rate / 2.0).max(20_001.0)
+}
+
+/// The §3 log x mapping for a fractional frequency. `None` below 20 Hz, above the axis
+/// maximum (`max(nyquist, 20 001)`), or for NaN: markers are omitted there, not pinned.
+/// Matches `spectrum_display::bin_x` for the same frequency. UI spec §10.1.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn freq_to_x(freq_hz: f32, rect: Rect, axis_max_hz: f32) -> Option<f32> {
+    let max_hz = axis_max_hz.max(20_001.0);
+    if !(freq_hz >= 20.0 && freq_hz <= max_hz) {
+        return None;
+    }
+    let t = (freq_hz / 20.0).log10() / (max_hz / 20.0).log10();
+    Some(rect.left() + t * rect.width())
+}
+
+/// Marker position: x from `freq_to_x` on the full rect, y from `db_y` on the
+/// headroom-aware inner rect (no top clamp). `None` when off-axis or below `db_min`.
+/// UI spec §10.1.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn marker_pos(p: &CompactPartial, rect: Rect, inner: Rect, axis_max: f32, db_min: f32, db_max: f32) -> Option<Pos2> {
+    if !(p.amp_db >= db_min) {
+        return None;
+    }
+    let x = freq_to_x(p.freq_hz, rect, axis_max)?;
+    Some(pos2(x, db_y(p.amp_db, db_min, db_max, inner)))
+}
+
+/// Fills `out` (cleared first, capacity reused) with the visible markers of `frame`.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_markers(
+    rect: Rect,
+    frame: &OverlayFrame,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+    out: &mut Vec<(Pos2, CompactPartial)>,
+) {
+    out.clear();
+    let inner = db_inner_rect(rect, scale);
+    let axis_max = axis_max_hz(frame.sample_rate);
+    for p in &frame.tracks[..(frame.count as usize).min(MAX_TRACKS)] {
+        if let Some(pos) = marker_pos(p, rect, inner, axis_max, db_min, db_max) {
+            out.push((pos, *p));
+        }
+    }
+}
+
+// ─── Hover ───────────────────────────────────────────────────────────────────
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/// One-line marker hover text (UI spec §10.4):
+/// `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dBFS · id {id} · {state}"`, nearest
+/// equal-tempered semitone with sharps, A4 = 440 Hz, ASCII minus signs.
+pub fn format_partial_hover(p: &CompactPartial) -> String {
+    let pitch = if p.freq_hz.is_finite() && p.freq_hz > 0.0 {
+        let midi = 69.0 + 12.0 * (p.freq_hz as f64 / 440.0).log2();
+        let n = midi.round();
+        let cents = ((midi - n) * 100.0).round() as i32;
+        let ni = n as i64;
+        format!("{}{} {:+} c", NOTE_NAMES[ni.rem_euclid(12) as usize], ni.div_euclid(12) - 1, cents)
+    } else {
+        "- c".to_string()
+    };
+    let state = match p.state {
+        PartialState::Born => "born",
+        PartialState::Active => "active",
+        PartialState::Coasting => "coasting",
+        PartialState::Dying => "dying",
+    };
+    format!("{:.1} Hz · {} · {:.1} dBFS · id {} · {}", p.freq_hz, pitch, p.amp_db, p.id, state)
+}
+
+/// Nearest marker within `radius` of `cursor`, if any. UI spec §10.4.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn hit_test_marker(cursor: Pos2, markers: &[(Pos2, CompactPartial)], radius: f32) -> Option<CompactPartial> {
+    let r2 = radius * radius;
+    let mut best: Option<(f32, CompactPartial)> = None;
+    for (pos, p) in markers {
+        let d2 = (*pos - cursor).length_sq();
+        if d2 <= r2 && best.map_or(true, |(bd, _)| d2 < bd) {
+            best = Some((d2, *p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+// ─── Painting ────────────────────────────────────────────────────────────────
+
+/// Paints the trail strip (bottom `PARTIAL_TRAIL_FRAC` of `rect`) and one outline marker
+/// per live partial of `latest`. Draws no background, border or axis. UI spec §10.1–§10.3.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn paint_partial_overlay(
+    painter: &Painter,
+    rect: Rect,
+    trail: &TrailHistory,
+    latest: Option<&OverlayFrame>,
+    settings: &PartialsOverlaySettings,
+    db_min: f32,
+    db_max: f32,
+) {
+    let scale = painter.ctx().pixels_per_point();
+    let hue = settings.hue();
+    paint_trail(painter, rect, trail, hue, db_min, db_max, scale);
+    let Some(f) = latest else { return };
+    let inner = db_inner_rect(rect, scale);
+    let axis_max = axis_max_hz(f.sample_rate);
+    let radius = th::scaled(th::PARTIAL_MARKER_RADIUS, scale);
+    let width = th::scaled_stroke(th::PARTIAL_LINE_WIDTH, scale);
+    // Markers share their trail's colour, including the Born/Dying ramp of the newest hop.
+    let newest = trail
+        .latest()
+        .filter(|l| l.hop == f.hop && l.fft_size == f.fft_size)
+        .map(|_| trail.slot(trail.len - 1));
+    for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
+        let Some(pos) = marker_pos(p, rect, inner, axis_max, db_min, db_max) else { continue };
+        let alpha = newest
+            .and_then(|s| trail.find(s, p.id).map(|i| point_alpha(p.state, trail.runs[s][i])))
+            .unwrap_or(1.0);
+        let col = partial_color(p.amp_db, db_min, db_max, hue.hue(p.id, p.freq_hz), alpha);
+        painter.circle_stroke(pos, radius, Stroke::new(width, col));
+    }
+}
+
+/// Trail strip: newest hop at the top edge, `span_s` old at the bottom. One polyline per
+/// track joining consecutive frames that both hold its id. Active solid, Coasting dashed,
+/// Born / Dying alpha-ramped. Points off the x axis or below `db_min` break the line, as
+/// markers are omitted there. UI spec §10.2.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_trail(
+    painter: &Painter,
+    rect: Rect,
+    trail: &TrailHistory,
+    hue: HueMode,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+) {
+    let Some(latest) = trail.latest() else { return };
+    let span = trail.span_s.max(1e-3);
+    let strip_h = rect.height() * th::PARTIAL_TRAIL_FRAC;
+    let strip_top = rect.bottom() - strip_h;
+    let axis_max = axis_max_hz(latest.sample_rate);
+    let width = th::scaled_stroke(th::PARTIAL_LINE_WIDTH, scale);
+    let dash_on = th::scaled(th::PARTIAL_DASH_ON_PX, scale);
+    let dash_off = th::scaled(th::PARTIAL_DASH_OFF_PX, scale);
+    let y_of = |f: &OverlayFrame| strip_top + age_s(f, latest.hop) / span * strip_h;
+
+    let mut start = 0;
+    while start < trail.len && age_s(&trail.frames[trail.slot(start)], latest.hop) > span {
+        start += 1;
+    }
+    for i in (start + 1)..trail.len {
+        let (sa, sb) = (trail.slot(i - 1), trail.slot(i));
+        let (fa, fb) = (&trail.frames[sa], &trail.frames[sb]);
+        let (ya, yb) = (y_of(fa), y_of(fb));
+        let (na, nb) = (fa.count as usize, fb.count as usize);
+        let mut ja = 0;
+        for ib in 0..nb {
+            let pb = &fb.tracks[ib];
+            while ja < na && fa.tracks[ja].id < pb.id {
+                ja += 1;
+            }
+            if ja >= na {
+                break;
+            }
+            let pa = &fa.tracks[ja];
+            if pa.id != pb.id || !(pa.amp_db >= db_min) || !(pb.amp_db >= db_min) {
+                continue;
+            }
+            let (Some(xa), Some(xb)) = (freq_to_x(pa.freq_hz, rect, axis_max), freq_to_x(pb.freq_hz, rect, axis_max))
+            else {
+                continue;
+            };
+            let alpha = 0.5 * (point_alpha(pa.state, trail.runs[sa][ja]) + point_alpha(pb.state, trail.runs[sb][ib]));
+            let col = partial_color(pb.amp_db, db_min, db_max, hue.hue(pb.id, pb.freq_hz), alpha);
+            let stroke = Stroke::new(width, col);
+            let (p0, p1) = (pos2(xa, ya), pos2(xb, yb));
+            if pb.state == PartialState::Coasting {
+                paint_dashed_segment(painter, p0, p1, strip_top, dash_on, dash_off, stroke);
+            } else {
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+    }
+}
+
+/// Dashes a trail segment with an `on`/`off` pattern anchored at `origin_y` and measured
+/// along the time (y) axis, so the pattern stays continuous across a track's per-hop
+/// segments without per-track state. A flat segment is drawn whole or not at all.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_dashed_segment(painter: &Painter, p0: Pos2, p1: Pos2, origin_y: f32, on: f32, off: f32, stroke: Stroke) {
+    let period = on + off;
+    let in_dash = |y: f32| (y - origin_y).rem_euclid(period) < on;
+    if !(period > 0.0) {
+        painter.line_segment([p0, p1], stroke);
+        return;
+    }
+    let dy = p1.y - p0.y;
+    if dy.abs() < 1e-3 {
+        if in_dash(0.5 * (p0.y + p1.y)) {
+            painter.line_segment([p0, p1], stroke);
+        }
+        return;
+    }
+    let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
+    let mut a = origin_y + ((y0 - origin_y) / period).floor() * period;
+    while a <= y1 {
+        let (lo, hi) = (a.max(y0), (a + on).min(y1));
+        if hi > lo {
+            let (t0, t1) = ((lo - p0.y) / dy, (hi - p0.y) / dy);
+            painter.line_segment([p0.lerp(p1, t0), p0.lerp(p1, t1)], stroke);
+        }
+        a += period;
+    }
+}
+
+// ─── Editor-side state and controls ─────────────────────────────────────────
+
+/// Per-editor overlay state (the egui editor's user state). Holds the trail, the reusable
+/// marker buffer and the last-written atomics; nothing here is persisted.
+pub struct OverlayGui {
+    pub trail: TrailHistory,
+    markers: Vec<(Pos2, CompactPartial)>,
+    was_enabled: bool,
+    just_opened: bool,
+    last_key: Option<(u8, u8)>,
+    last_tune: Option<(u32, u32, u32, u8)>,
+    last_source: Option<u8>,
+    tune_open: bool,
+    row_rect: Option<Rect>,
+    tune_rect: Option<Rect>,
+}
+
+impl Default for OverlayGui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayGui {
+    pub fn new() -> Self {
+        Self {
+            trail: TrailHistory::new(),
+            markers: Vec::with_capacity(MAX_TRACKS),
+            was_enabled: false,
+            just_opened: true,
+            last_key: None,
+            last_tune: None,
+            last_source: None,
+            tune_open: false,
+            row_rect: None,
+            tune_rect: None,
+        }
+    }
+
+    /// Call when the editor window opens: the next enabled frame counts as an overlay open
+    /// (trail cleared, ring drained), the tune atomics are rewritten, the Tune panel closes.
+    pub fn on_editor_open(&mut self) {
+        self.just_opened = true;
+        self.last_tune = None;
+        self.last_source = None;
+        self.tune_open = false;
+    }
+
+    /// Once per GUI frame, before painting. Applies the source fallback to `s`, writes the
+    /// tune values and source to the audio atomics when they change (and on editor open),
+    /// and while enabled bumps the heartbeat and drains the ring into the trail. Frames for
+    /// another source are dropped; on overlay open or a source change the trail is cleared
+    /// and the ring drained without keeping anything (UI spec §10.2).
+    pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings) {
+        let src = effective_source(s.source, s.sc_mode);
+        s.source = src as u8;
+        let tune = (s.rel_threshold_db.to_bits(), s.gate_rel.to_bits(), s.coast_hops, s.sc_mode);
+        if self.last_tune != Some(tune) {
+            h.tracker_rel_threshold_db.store(s.rel_threshold_db);
+            h.tracker_gate_rel.store(s.gate_rel);
+            h.tracker_coast_hops.store(s.coast_hops, Relaxed);
+            h.tracker_sc_mode.store(s.sc_mode, Relaxed);
+            self.last_tune = Some(tune);
+        }
+        if self.last_source != Some(src as u8) {
+            h.overlay_source.store(src as u8, Relaxed);
+            self.last_source = Some(src as u8);
+        }
+        if !s.enabled {
+            self.was_enabled = false;
+            self.markers.clear();
+            return;
+        }
+        let key = (src as u8, if src.is_sidechain() { s.sc_mode } else { 0 });
+        let reset = !self.was_enabled || self.just_opened || self.last_key != Some(key);
+        self.was_enabled = true;
+        self.just_opened = false;
+        self.last_key = Some(key);
+        if reset {
+            self.trail.clear();
+        }
+        h.overlay_heartbeat.fetch_add(1, Relaxed);
+        if let Some(mut rx) = h.overlay_rx.try_lock() {
+            while let Ok(f) = rx.pop() {
+                if !reset && f.source == key.0 {
+                    self.trail.push(&f);
+                }
+            }
+        }
+    }
+
+    /// The marker under `cursor` (nearest within `PARTIAL_HIT_RADIUS`), or `None` when the
+    /// cursor is over the controls row / Tune panel. The caller handles the curve_rect and
+    /// node hit-target / drag exclusions (UI spec §10.4).
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn hovered_marker(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32) -> Option<CompactPartial> {
+        if self.row_rect.is_some_and(|r| r.contains(cursor)) || self.tune_rect.is_some_and(|r| r.contains(cursor)) {
+            return None;
+        }
+        let latest = self.trail.latest()?;
+        collect_markers(rect, latest, db_min, db_max, scale, &mut self.markers);
+        hit_test_marker(cursor, &self.markers, th::scaled(th::PARTIAL_HIT_RADIUS, scale))
+    }
+
+    /// The controls row at the top-right inside `curve_rect` and, when open, the Tune panel
+    /// under it. Both are foreground areas, so inside their rects they take pointer
+    /// priority over curve nodes; they never move the layout. Mutates `s`. UI spec §10.5.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn controls_ui(
+        &mut self,
+        ctx: &egui::Context,
+        curve_rect: Rect,
+        s: &mut PartialsOverlaySettings,
+        stereo: StereoLink,
+        scale: f32,
+    ) {
+        let margin = th::scaled(th::PARTIAL_CTRL_MARGIN_PX, scale);
+        let font = egui::FontId::proportional(th::scaled(th::FONT_SIZE_BUTTON, scale));
+        let tune_open = &mut self.tune_open;
+        let row = egui::Area::new(egui::Id::new("partials_overlay_row"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(curve_rect.right_top() + egui::vec2(-margin, margin))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(ctx, |ui| {
+                ui.style_mut().override_font_id = Some(font.clone());
+                ui.horizontal(|ui| {
+                    if s.enabled {
+                        if bar_button(ui, "ID", s.hue_mode == 0, scale).clicked() {
+                            s.hue_mode = 0;
+                        }
+                        if bar_button(ui, "Pitch", s.hue_mode == 1, scale).clicked() {
+                            s.hue_mode = 1;
+                        }
+                        ui.separator();
+                        let (c1, c2) = if stereo == StereoLink::MidSide { ("M", "S") } else { ("Ch 1", "Ch 2") };
+                        let sc_stereo = s.sc_mode == 1;
+                        let mut src_btn = |ui: &mut egui::Ui, src: OverlaySource, label: &str| {
+                            if bar_button(ui, label, s.source == src as u8, scale).clicked() {
+                                s.source = src as u8;
+                            }
+                        };
+                        src_btn(ui, OverlaySource::Main0, c1);
+                        src_btn(ui, OverlaySource::Main1, c2);
+                        if sc_stereo {
+                            src_btn(ui, OverlaySource::ScL, "SC L");
+                            src_btn(ui, OverlaySource::ScR, "SC R");
+                        } else {
+                            src_btn(ui, OverlaySource::ScL, "SC");
+                        }
+                        ui.separator();
+                        if bar_button(ui, "Tune", *tune_open, scale).clicked() {
+                            *tune_open = !*tune_open;
+                        }
+                    }
+                    if bar_button(ui, "Partials", s.enabled, scale).clicked() {
+                        s.enabled = !s.enabled;
+                    }
+                });
+            });
+        let row_rect = row.response.rect;
+        self.row_rect = Some(row_rect);
+
+        if !(s.enabled && self.tune_open) {
+            self.tune_rect = None;
+            return;
+        }
+        let gap = th::scaled(th::PARTIAL_CTRL_GAP_PX, scale);
+        let panel = egui::Area::new(egui::Id::new("partials_overlay_tune"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(row_rect.right_bottom() + egui::vec2(0.0, gap))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(ctx, |ui| {
+                ui.style_mut().override_font_id = Some(font.clone());
+                ui.spacing_mut().slider_width = th::scaled(th::PARTIAL_TUNE_SLIDER_W, scale);
+                egui::Frame::NONE
+                    .fill(th::BG_RAISED)
+                    .stroke(Stroke::new(th::scaled_stroke(th::STROKE_BORDER, scale), th::BORDER))
+                    .inner_margin(margin)
+                    .show(ui, |ui| {
+                        egui::Grid::new("partials_overlay_tune_grid").show(ui, |ui| {
+                            ui.label(egui::RichText::new("Threshold").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.rel_threshold_db, -100.0..=-20.0)
+                                    .step_by(1.0)
+                                    .custom_formatter(|v, _| format!("{:.0} dB", v)),
+                            );
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Gate").color(th::LABEL_DIM));
+                            let mut pct = s.gate_rel * 100.0;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut pct, 0.5..=10.0)
+                                        .step_by(0.1)
+                                        .custom_formatter(|v, _| format!("{:.1} %", v)),
+                                )
+                                .changed()
+                            {
+                                s.gate_rel = pct / 100.0;
+                            }
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Coast").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.coast_hops, 0..=8)
+                                    .custom_formatter(|v, _| format!("{} hops", v as u32)),
+                            );
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("SC mode").color(th::LABEL_DIM));
+                            ui.horizontal(|ui| {
+                                if bar_button(ui, "Mono", s.sc_mode == 0, scale).clicked() {
+                                    s.sc_mode = 0;
+                                }
+                                if bar_button(ui, "Stereo", s.sc_mode == 1, scale).clicked() {
+                                    s.sc_mode = 1;
+                                }
+                            });
+                            ui.end_row();
+                        });
+                    });
+            });
+        self.tune_rect = Some(panel.response.rect);
+    }
+}
+
+/// Top-bar button style (lit = filled `BORDER` with `BG` text, unlit = `BG` with dim text).
+fn bar_button(ui: &mut egui::Ui, label: &str, active: bool, scale: f32) -> egui::Response {
+    let (fill, text) = if active { (th::BORDER, th::BG) } else { (th::BG, th::LABEL_DIM) };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(text).size(th::scaled(th::FONT_SIZE_BUTTON, scale)))
+            .fill(fill)
+            .stroke(Stroke::new(th::scaled_stroke(th::STROKE_BORDER, scale), th::BORDER)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(hop: u64, tracks: &[(u32, PartialState)]) -> OverlayFrame {
+        let mut f = OverlayFrame::EMPTY;
+        f.hop = hop;
+        f.count = tracks.len() as u16;
+        for (i, &(id, state)) in tracks.iter().enumerate() {
+            f.tracks[i] = CompactPartial { id, freq_hz: 440.0, amp_db: -20.0, state };
+        }
+        f
+    }
+
+    fn alpha_at(t: &TrailHistory, pos: usize, id: u32) -> f32 {
+        let s = t.slot(pos);
+        let i = t.find(s, id).unwrap();
+        point_alpha(t.frames[s].tracks[i].state, t.runs[s][i])
+    }
+
+    #[test]
+    fn born_and_dying_runs_ramp_linearly() {
+        use PartialState::*;
+        let mut t = TrailHistory::new();
+        let seq = [Born, Born, Born, Active, Coasting, Dying, Dying];
+        for (h, &st) in seq.iter().enumerate() {
+            t.push(&frame(h as u64, &[(7, st)]));
+        }
+        t.push(&frame(seq.len() as u64, &[]));
+        // Born run of 3 (back-filled): 1/4, 2/4, 3/4; then full.
+        let a: Vec<f32> = (0..seq.len()).map(|p| alpha_at(&t, p, 7)).collect();
+        let want = [0.25, 0.5, 0.75, 1.0, 1.0, 2.0 / 3.0, 1.0 / 3.0];
+        for (g, w) in a.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn open_born_run_uses_default_fade_length() {
+        let mut t = TrailHistory::new();
+        t.push(&frame(0, &[(1, PartialState::Born)]));
+        // Provisional length = default fade (2 hops): first Born frame at 1/3.
+        assert!((alpha_at(&t, 0, 1) - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stale_hop_counter_clears() {
+        let mut t = TrailHistory::new();
+        t.push(&frame(10, &[(1, PartialState::Active)]));
+        t.push(&frame(11, &[(1, PartialState::Active)]));
+        t.push(&frame(3, &[(1, PartialState::Active)]));
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.latest().unwrap().hop, 3);
+    }
+}
