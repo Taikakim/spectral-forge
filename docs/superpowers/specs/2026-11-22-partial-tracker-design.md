@@ -279,6 +279,30 @@ channel-hop is ~0.8 % of one core per channel (≈ 1.7 % in stereo) — well ins
 the starting budget. Decide whether to relax the budget or optimise (profile first) after the
 overlay review.
 
+### After matcher/phase optimisation (2026-12-01)
+A stage profile showed the greedy matcher (O(peaks × tracks)) and `atan2` of every bin dominated.
+Two changes (commit 0475f59), both output-identical (bit-identical partials on test signals;
+the matcher is checked by a randomized equivalence test against the old loop):
+`matcher::GreedyMatcher` sorts eligible tracks by prediction and scans only the gate window
+`pred ∈ [f/(1+g), f/(1−g)]` per peak; the tracker keeps the previous hop's complex bins and takes
+`arg()` only at the IF bin (`estimate_freq_bins`). Same bench, same machine, two runs. The
+"before" column is a re-run of the stage-1 code on the same day, for a like-for-like comparison.
+
+| Signal | N | p99 µs before (run 1 / run 2) | p50 µs after | p99 µs after (run 1 / run 2) |
+|--------|---|-------------------------------|--------------|------------------------------|
+| noise + 1 kHz tone | 512 | 18.7 / 16.5 | 9.1 | 10.6 / 10.5 |
+| 58 sines | 512 | 10.4 / 10.6 | 6.9 | 7.7 / 7.8 |
+| noise + 1 kHz tone | 2048 | 91.8 / 113.3 | 41.1 | 49.7 / 44.7 |
+| 230 sines (gated) | 2048 | 65.1 / 85.0 | 28.8 | 33.2 / 32.1 |
+| 255 sines, 3.6-bin (gated) | 2048 | 81.7 / 80.6 | 39.9 | 44.2 / 43.8 |
+| noise + 1 kHz tone | 8192 | 274.2 / 207.2 | 109.3 | 119.4 / 115.2 |
+| 256 sines (gated) | 8192 | 100.7 / 101.4 | 45.3 | 50.7 / 49.0 |
+
+**Result: the ≤ 40 µs p99 gate still does NOT pass** for two of the three gated cases: 255 sines
+at N = 2048 (44 µs) and 256 sines at N = 8192 (49–51 µs). 230 sines at N = 2048 passes (32–33 µs).
+p99 dropped by roughly half in every 2048/8192 case. Not optimised further (per the task brief);
+the remaining cost was not re-profiled.
+
 ## 8b. Plan scope (my call)
 The plan covers stage 1 in detail and stages 2–3 as outlines. Work stops after stage 1 for Kim to
 judge the overlay on real material; stage 2's costs and component cap are tuned from that, and
