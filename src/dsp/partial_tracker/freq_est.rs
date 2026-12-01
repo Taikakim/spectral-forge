@@ -2,6 +2,7 @@
 //! phase-difference instantaneous frequency (IF), combined with a fallback.
 
 use crate::dsp::plpv::principal_arg;
+use num_complex::Complex;
 use std::f32::consts::TAU;
 
 /// Maximum distance (in bins) between an IF and the bin it was measured at
@@ -77,6 +78,44 @@ pub fn estimate_freq(
     debug_assert!(!mags.is_empty());
     debug_assert_eq!(mags.len(), prev_phase.len());
     debug_assert_eq!(mags.len(), curr_phase.len());
+    estimate_freq_with(predicted_hz, peak_k, mags, fft_size, hop, sr, |k| (prev_phase[k], curr_phase[k]))
+}
+
+/// `estimate_freq` taking the previous and current complex spectra instead of phase
+/// spectra: the phase (`arg`) is computed only at the one bin the IF is measured at.
+/// Returns exactly what `estimate_freq` returns for `prev_phase[k] = prev_bins[k].arg()`,
+/// `curr_phase[k] = curr_bins[k].arg()`. `mags`, `prev_bins`, `curr_bins` have equal,
+/// non-zero length.
+pub fn estimate_freq_bins(
+    predicted_hz: Option<f32>,
+    peak_k: usize,
+    mags: &[f32],
+    prev_bins: &[Complex<f32>],
+    curr_bins: &[Complex<f32>],
+    fft_size: usize,
+    hop: usize,
+    sr: f32,
+) -> f32 {
+    debug_assert!(!mags.is_empty());
+    debug_assert_eq!(mags.len(), prev_bins.len());
+    debug_assert_eq!(mags.len(), curr_bins.len());
+    estimate_freq_with(predicted_hz, peak_k, mags, fft_size, hop, sr, |k| {
+        (prev_bins[k].arg(), curr_bins[k].arg())
+    })
+}
+
+/// Shared body of `estimate_freq` / `estimate_freq_bins`; `phases(k)` returns
+/// `(prev_phase, curr_phase)` at bin `k`.
+#[inline]
+fn estimate_freq_with(
+    predicted_hz: Option<f32>,
+    peak_k: usize,
+    mags: &[f32],
+    fft_size: usize,
+    hop: usize,
+    sr: f32,
+    phases: impl Fn(usize) -> (f32, f32),
+) -> f32 {
     let bin_hz = sr / fft_size as f32;
 
     let last = mags.len() - 1;
@@ -87,7 +126,8 @@ pub fn estimate_freq(
         }
         None => peak_k,
     };
-    let f_if = bin_if_hz(prev_phase[k_if], curr_phase[k_if], k_if, fft_size, hop, sr);
+    let (prev, curr) = phases(k_if);
+    let f_if = bin_if_hz(prev, curr, k_if, fft_size, hop, sr);
 
     if (f_if - k_if as f32 * bin_hz).abs() > MAX_DISAGREE_BINS * bin_hz {
         parabolic_peak(mags, peak_k).0 * bin_hz

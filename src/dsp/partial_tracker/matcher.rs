@@ -1,0 +1,124 @@
+//! Greedy peak-to-track matcher with a frequency-sorted candidate window.
+//!
+//! Semantics (identical to the stage-1 O(peaks × tracks) loop): peaks are visited in the
+//! given order (loudest first). Each peak claims the eligible, not-yet-claimed track that
+//! minimises `d = |f_peak − pred|` subject to `d ≤ gate_rel · pred`; ties on `d` go to the
+//! lowest track index.
+//!
+//! Instead of scanning every track per peak, eligible tracks are sorted by prediction once
+//! per hop. The gate admits only `pred ∈ [f/(1+g), f/(1−g)]`, so each peak binary-searches
+//! the lower bound and scans upward to the upper bound. The bounds are widened by a relative
+//! `WINDOW_SLACK` and every candidate is still checked with the exact original test, so no
+//! float-edge candidate is lost and none is wrongly admitted.
+//!
+//! All scratch is preallocated in `new`; `assign` never allocates.
+
+use super::types::MAX_TRACKS;
+
+/// "No peak" marker in the assignment output.
+pub const NO_PEAK: u32 = u32::MAX;
+
+/// Relative widening of the gate window (covers f32 rounding in the bound and gate tests).
+const WINDOW_SLACK: f32 = 1.0e-6;
+
+/// Reusable scratch for the windowed greedy matcher.
+pub struct GreedyMatcher {
+    /// Eligible tracks as `(pred, track index)`, sorted by `(pred, index)`.
+    cand: Vec<(f32, u32)>,
+}
+
+impl Default for GreedyMatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GreedyMatcher {
+    /// Allocates scratch for `MAX_TRACKS` tracks; call off the audio thread.
+    pub fn new() -> Self {
+        Self { cand: Vec::with_capacity(MAX_TRACKS) }
+    }
+
+    /// Greedy assignment.
+    ///
+    /// - `peak_freqs`: peak frequencies (Hz) in matching order (loudest first).
+    /// - `preds`, `eligible`: per-track prediction (Hz) and eligibility (not Dying). A track
+    ///   is also ineligible unless `pred` is positive and finite.
+    /// - `assign`: per-track output, `assign[ti]` = position in `peak_freqs` of the peak the
+    ///   track claimed, or `NO_PEAK`.
+    ///
+    /// `preds`, `eligible` and `assign` must have equal length `≤ MAX_TRACKS`. Never allocates.
+    pub fn assign(
+        &mut self,
+        peak_freqs: &[f32],
+        preds: &[f32],
+        eligible: &[bool],
+        gate_rel: f32,
+        assign: &mut [u32],
+    ) {
+        let nt = preds.len();
+        debug_assert_eq!(eligible.len(), nt);
+        debug_assert_eq!(assign.len(), nt);
+        debug_assert!(nt <= MAX_TRACKS);
+        assign.fill(NO_PEAK);
+
+        // Eligible tracks, then insertion sort by (pred, index): the tracker keeps its
+        // tracks sorted by frequency, so predictions arrive nearly sorted (≈ O(n)).
+        self.cand.clear();
+        for ti in 0..nt {
+            let p = preds[ti];
+            if eligible[ti] && p > 0.0 && p.is_finite() {
+                self.cand.push((p, ti as u32));
+            }
+        }
+        let c = &mut self.cand;
+        for i in 1..c.len() {
+            let x = c[i];
+            let mut j = i;
+            while j > 0 && (c[j - 1].0 > x.0 || (c[j - 1].0 == x.0 && c[j - 1].1 > x.1)) {
+                c[j] = c[j - 1];
+                j -= 1;
+            }
+            c[j] = x;
+        }
+        if c.is_empty() {
+            return;
+        }
+
+        let g = gate_rel;
+        if !(g >= 0.0) {
+            // Negative or NaN gate: `d ≤ g·pred` can never hold (d ≥ 0, pred > 0).
+            return;
+        }
+        for (pi, &fp) in peak_freqs.iter().enumerate() {
+            if !fp.is_finite() {
+                // Infinite/NaN d never passes the original gate test.
+                continue;
+            }
+            // pred window admitted by |fp − pred| ≤ g·pred, widened by WINDOW_SLACK. Rounding
+            // near the upper edge is amplified by 1/(1−g), so above g = 0.5 the window is left
+            // open upward (still exact, just slower; the dev control limits g to ≤ 0.1).
+            let lo = fp / (1.0 + g) * (1.0 - WINDOW_SLACK);
+            let hi = if g <= 0.5 { fp / (1.0 - g) * (1.0 + WINDOW_SLACK) } else { f32::INFINITY };
+            let start = c.partition_point(|&(p, _)| p < lo);
+            let mut best: Option<(u32, f32)> = None;
+            for &(p, ti) in &c[start..] {
+                if p > hi {
+                    break;
+                }
+                if assign[ti as usize] != NO_PEAK {
+                    continue;
+                }
+                let d = (fp - p).abs();
+                if d <= g * p
+                    && best.map_or(true, |(bt, bd)| d < bd || (d == bd && ti < bt))
+                {
+                    best = Some((ti, d));
+                }
+            }
+            if let Some((ti, _)) = best {
+                assign[ti as usize] = pi as u32;
+            }
+        }
+    }
+}

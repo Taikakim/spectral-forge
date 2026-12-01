@@ -4,14 +4,16 @@
 pub mod bank;
 pub mod freq_est;
 pub mod kalman;
+pub mod matcher;
 pub mod overlay_msg;
 pub mod sc_ring;
 pub mod tracker;
 pub mod types;
 
 pub use bank::{partials_gate, PartialTrackerBank};
-pub use freq_est::{bin_if_hz, estimate_freq, parabolic_peak};
+pub use freq_est::{bin_if_hz, estimate_freq, estimate_freq_bins, parabolic_peak};
 pub use kalman::Kalman2;
+pub use matcher::{GreedyMatcher, NO_PEAK};
 pub use tracker::PartialTracker;
 pub use overlay_msg::{
     fill_overlay_frame, overlay_alive, tracker_config_from_live, CompactPartial, OverlayFrame,

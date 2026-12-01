@@ -906,3 +906,219 @@ mod overlay {
         assert!(OverlaySource::ScL.is_sidechain());
     }
 }
+
+// ── Task 9b: windowed matcher and on-demand phase ───────────────────────────
+
+use spectral_forge::dsp::partial_tracker::{estimate_freq_bins, GreedyMatcher, NO_PEAK};
+
+/// Brute-force reference: the stage-1 O(peaks × tracks) greedy loop, verbatim semantics.
+/// Returns the assignment and how many tie events (equal d to the current best) it met.
+fn greedy_reference(
+    peak_freqs: &[f32],
+    preds: &[f32],
+    eligible: &[bool],
+    gate_rel: f32,
+) -> (Vec<u32>, usize) {
+    let mut assign = vec![NO_PEAK; preds.len()];
+    let mut ties = 0;
+    for (pi, &fp) in peak_freqs.iter().enumerate() {
+        let mut best: Option<(usize, f32)> = None;
+        for ti in 0..preds.len() {
+            let pred = preds[ti];
+            if assign[ti] != NO_PEAK || !eligible[ti] || !(pred > 0.0) {
+                continue;
+            }
+            let d = (fp - pred).abs();
+            if d <= gate_rel * pred {
+                if best.map_or(false, |(_, bd)| d == bd) {
+                    ties += 1;
+                }
+                if best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some((ti, d));
+                }
+            }
+        }
+        if let Some((ti, _)) = best {
+            assign[ti] = pi as u32;
+        }
+    }
+    (assign, ties)
+}
+
+struct XorShift64(u64);
+impl XorShift64 {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn next_up(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() + 1)
+}
+fn next_down(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() - 1)
+}
+
+#[test]
+fn windowed_matcher_equals_greedy_reference() {
+    let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+    let mut m = GreedyMatcher::new();
+    let mut assign = vec![0u32; 256];
+    let (mut total_matches, mut edge_matches, mut ties) = (0usize, 0usize, 0usize);
+    for case in 0..4000 {
+        let gate = 0.005 + 0.095 * rng.unit();
+        let gate = match case % 7 {
+            0 => 0.005,
+            1 => 0.1,
+            2 => 0.03,
+            _ => gate,
+        };
+        let nt = if case % 5 == 0 { rng.below(9) } else { rng.below(257) };
+        let np = if case % 5 == 1 { rng.below(9) } else { rng.below(301) };
+        // Dense cases put everything in one narrow band so many tracks compete per peak.
+        let (f_lo, f_hi) = if case % 3 == 0 { (900.0f32, 1100.0f32) } else { (20.0, 20_000.0) };
+
+        let mut preds = Vec::with_capacity(nt);
+        let mut elig = Vec::with_capacity(nt);
+        while preds.len() < nt {
+            let r = rng.unit();
+            if r < 0.15 && !preds.is_empty() {
+                // Duplicate prediction (tie on d for any peak).
+                let j = rng.below(preds.len());
+                preds.push(preds[j]);
+            } else if r < 0.25 && preds.len() + 2 <= nt {
+                // Equidistant pair around an integer centre: exact tie on d.
+                let c = (f_lo + (f_hi - f_lo) * rng.unit()).round().max(2.0);
+                let dl = ((gate * c * 0.9 * rng.unit()).floor()).max(1.0).min(c - 1.0);
+                preds.push(c - dl);
+                preds.push(c + dl);
+            } else if r < 0.28 {
+                // Invalid predictions: ineligible in both implementations.
+                preds.push([0.0, -50.0, f32::NAN][rng.below(3)]);
+            } else {
+                preds.push(f_lo * (f_hi / f_lo).powf(rng.unit()));
+            }
+        }
+        for _ in 0..nt {
+            elig.push(rng.unit() >= 0.12); // ~12 % Dying
+        }
+        if case % 2 == 0 {
+            // Mostly sorted, as the tracker delivers them; else leave in random order.
+            let mut idx: Vec<usize> = (0..nt).collect();
+            idx.sort_by(|&a, &b| preds[a].total_cmp(&preds[b]));
+            preds = idx.iter().map(|&i| preds[i]).collect();
+            elig = idx.iter().map(|&i| elig[i]).collect();
+        }
+
+        let mut peaks = Vec::with_capacity(np);
+        while peaks.len() < np {
+            let r = rng.unit();
+            let base = if preds.is_empty() { f32::NAN } else { preds[rng.below(preds.len())] };
+            let fp = if base.is_nan() || !(base > 0.0) || r < 0.15 {
+                f_lo * (f_hi / f_lo).powf(rng.unit())
+            } else if r < 0.35 {
+                // Exactly on (or one ulp either side of) a gate edge, as the f32 test sees it.
+                let edge = if rng.unit() < 0.5 { base + gate * base } else { base - gate * base };
+                match rng.below(3) {
+                    0 => edge,
+                    1 => next_up(edge),
+                    _ => next_down(edge),
+                }
+            } else if r < 0.45 {
+                // Integer centre: hits the equidistant pairs exactly.
+                base.round()
+            } else if r < 0.55 && !peaks.is_empty() {
+                peaks[rng.below(peaks.len())] // duplicate peak frequency
+            } else {
+                base * (1.0 + gate * (2.4 * rng.unit() - 1.2))
+            };
+            peaks.push(fp);
+        }
+
+        let (want, t) = greedy_reference(&peaks, &preds, &elig, gate);
+        ties += t;
+        m.assign(&peaks, &preds, &elig, gate, &mut assign[..nt]);
+        assert_eq!(
+            &assign[..nt],
+            &want[..],
+            "case {case}: gate {gate}, {nt} tracks, {np} peaks"
+        );
+        for (ti, &pi) in want.iter().enumerate() {
+            if pi != NO_PEAK {
+                total_matches += 1;
+                if (peaks[pi as usize] - preds[ti]).abs() == gate * preds[ti] {
+                    edge_matches += 1;
+                }
+            }
+        }
+    }
+    // The generator must actually exercise the edge and tie paths.
+    assert!(total_matches > 100_000, "matches {total_matches}");
+    assert!(edge_matches > 100, "exact gate-edge matches {edge_matches}");
+    assert!(ties > 1000, "tie events {ties}");
+}
+
+#[test]
+fn matcher_extreme_gates_equal_reference() {
+    // Outside the dev-control range (0.005..0.1): zero, wide and > 1 gates stay exact.
+    let mut rng = XorShift64(12345);
+    let mut m = GreedyMatcher::new();
+    let mut assign = vec![0u32; 64];
+    for &gate in &[0.0f32, 0.3, 0.5, 0.75, 0.99, 1.0, 2.5, -0.1, f32::NAN] {
+        for _ in 0..200 {
+            let nt = rng.below(65);
+            let preds: Vec<f32> =
+                (0..nt).map(|_| (20.0 * 1000f32.powf(rng.unit())).round()).collect();
+            let elig: Vec<bool> = (0..nt).map(|_| rng.unit() > 0.1).collect();
+            let peaks: Vec<f32> = (0..rng.below(80))
+                .map(|_| if nt > 0 && rng.unit() < 0.3 { preds[rng.below(nt)] } else { 20.0 * 1000f32.powf(rng.unit()) })
+                .collect();
+            let (want, _) = greedy_reference(&peaks, &preds, &elig, gate);
+            m.assign(&peaks, &preds, &elig, gate, &mut assign[..nt]);
+            assert_eq!(&assign[..nt], &want[..], "gate {gate}");
+        }
+    }
+}
+
+#[test]
+fn estimate_freq_bins_equals_estimate_freq() {
+    let sr = 48_000.0f32;
+    for &n in &[512usize, 2048, 8192] {
+        let hop = n / 4;
+        // Two sines and a chirp; the chirp makes some bins fail the self-consistency check.
+        let sig: Vec<f32> = (0..n * 4)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                let tau = std::f64::consts::TAU;
+                (0.5 * (tau * 440.0 * t).sin()
+                    + 0.2 * (tau * 3137.7 * t).sin()
+                    + 0.3 * (tau * (1500.0 * t + 4000.0 * t * t)).sin()) as f32
+            })
+            .collect();
+        let frames = common::stft_frames(&sig, n);
+        for i in 1..frames.len() {
+            let (prev, curr) = (&frames[i - 1], &frames[i]);
+            let mags: Vec<f32> = curr.iter().map(|c| c.norm()).collect();
+            let pp: Vec<f32> = prev.iter().map(|c| c.arg()).collect();
+            let cp: Vec<f32> = curr.iter().map(|c| c.arg()).collect();
+            let bin_hz = sr / n as f32;
+            for k in (0..mags.len()).step_by(7).chain([0, 1, mags.len() - 2, mags.len() - 1]) {
+                for pred in [None, Some(k as f32 * bin_hz), Some((k as f32 + 1.7) * bin_hz), Some(0.0)] {
+                    let a = estimate_freq(pred, k, &mags, &pp, &cp, n, hop, sr);
+                    let b = estimate_freq_bins(pred, k, &mags, prev, curr, n, hop, sr);
+                    assert_eq!(a.to_bits(), b.to_bits(), "n {n} frame {i} k {k} pred {pred:?}");
+                }
+            }
+        }
+    }
+}

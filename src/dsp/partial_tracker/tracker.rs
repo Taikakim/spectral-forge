@@ -6,20 +6,21 @@
 //! Per hop, in order:
 //! 1. amplitudes (`|X|·4/N`), peak detection at the death threshold;
 //! 2. Kalman prediction of every live track;
-//! 3. greedy matching: peaks in descending amplitude each claim the nearest
-//!    unclaimed track within the relative gate `|f_peak − f̂| / f̂ ≤ gate_rel`;
+//! 3. greedy matching (`matcher::GreedyMatcher`): peaks in descending amplitude each
+//!    claim the nearest unclaimed track within the relative gate `|f_peak − f̂| / f̂ ≤ gate_rel`;
 //! 4. matched tracks update with the midpoint-time IF shifted to frame time
 //!    (parabolic peak frequency when the in-window sweep exceeds 1 bin);
 //! 5. unmatched tracks coast on the prediction, then die;
 //! 6. unmatched peaks above the birth threshold are born, loudest first;
 //! 7. birth/death fades (one continuous fade level per track); dead tracks are removed;
 //! 8. sort by frequency and assign Voronoi bin spans;
-//! 9. roll the previous-phase buffer.
+//! 9. keep a copy of this frame's bins (phase is taken on demand at the IF bin only).
 
 use num_complex::Complex;
 
-use super::freq_est::{estimate_freq, parabolic_peak};
+use super::freq_est::{estimate_freq_bins, parabolic_peak};
 use super::kalman::Kalman2;
+use super::matcher::{GreedyMatcher, NO_PEAK};
 use super::types::{Partial, PartialState, TrackerConfig, MAX_TRACKS};
 use crate::dsp::modules::PeakInfo;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
@@ -67,8 +68,6 @@ struct Track {
     slope_hist: [f32; SLOPE_HOLD_HOPS],
 }
 
-const NO_PEAK: u32 = u32::MAX;
-
 /// Measured properties of one detected peak.
 #[derive(Clone, Copy, Debug, Default)]
 struct PeakMeas {
@@ -84,17 +83,24 @@ pub struct PartialTracker {
     sample_rate: f32,
     fft_size: usize,
     hop: usize,
-    /// No valid previous phase yet (first hop after reset).
+    /// No valid previous frame yet (first hop after reset).
     have_prev: bool,
     next_id: u32,
     mags: Vec<f32>,
-    curr_phase: Vec<f32>,
-    prev_phase: Vec<f32>,
+    /// Previous hop's complex bins (phase is computed from them only where needed).
+    prev_bins: Vec<Complex<f32>>,
     peaks: Vec<PeakInfo>,
     meas: Vec<PeakMeas>,
     /// Peak indices in descending amplitude order.
     order: Vec<u32>,
+    /// Peak frequencies in `order` (loudest-first) order, for the matcher.
+    order_freq: Vec<f32>,
     tracks: Vec<Track>,
+    /// Matcher inputs/outputs, one entry per track.
+    track_pred: Vec<f32>,
+    track_elig: Vec<bool>,
+    track_assign: Vec<u32>,
+    matcher: GreedyMatcher,
     out: Vec<Partial>,
 }
 
@@ -115,12 +121,16 @@ impl PartialTracker {
             have_prev: false,
             next_id: 0,
             mags: vec![0.0; MAX_NUM_BINS],
-            curr_phase: vec![0.0; MAX_NUM_BINS],
-            prev_phase: vec![0.0; MAX_NUM_BINS],
+            prev_bins: vec![Complex::new(0.0, 0.0); MAX_NUM_BINS],
             peaks: vec![zero_peak; MAX_PEAKS],
             meas: vec![PeakMeas::default(); MAX_PEAKS],
             order: vec![0; MAX_PEAKS],
+            order_freq: vec![0.0; MAX_PEAKS],
             tracks: Vec::with_capacity(MAX_TRACKS),
+            track_pred: vec![0.0; MAX_TRACKS],
+            track_elig: vec![false; MAX_TRACKS],
+            track_assign: vec![NO_PEAK; MAX_TRACKS],
+            matcher: GreedyMatcher::new(),
             out: Vec::with_capacity(MAX_TRACKS),
         };
         t.reset(48_000.0, 2048);
@@ -135,7 +145,7 @@ impl PartialTracker {
         self.hop = fft_size / OVERLAP;
         self.have_prev = false;
         self.next_id = 0;
-        self.prev_phase.fill(0.0);
+        self.prev_bins.fill(Complex::new(0.0, 0.0));
         self.tracks.clear();
         self.out.clear();
     }
@@ -162,7 +172,6 @@ impl PartialTracker {
         for k in 0..nb {
             let m = bins[k].norm() * scale;
             self.mags[k] = m;
-            self.curr_phase[k] = bins[k].arg();
             max_amp = max_amp.max(m);
         }
         let max_db = if max_amp > 0.0 { 20.0 * max_amp.log10() } else { f32::NEG_INFINITY };
@@ -193,21 +202,26 @@ impl PartialTracker {
 
         // ── 3. Greedy matching, loudest peak first ─────────────────────────
         for oi in 0..n_peaks {
-            let pi = self.order[oi] as usize;
-            let fp = self.meas[pi].freq;
-            let mut best: Option<(usize, f32)> = None;
-            for (ti, t) in self.tracks.iter().enumerate() {
-                if t.peak != NO_PEAK || t.state == PartialState::Dying || !(t.pred > 0.0) {
-                    continue;
-                }
-                let d = (fp - t.pred).abs();
-                if d <= cfg.gate_rel * t.pred && best.map_or(true, |(_, bd)| d < bd) {
-                    best = Some((ti, d));
-                }
-            }
-            if let Some((ti, _)) = best {
-                self.tracks[ti].peak = pi as u32;
-                self.meas[pi].claimed = true;
+            self.order_freq[oi] = self.meas[self.order[oi] as usize].freq;
+        }
+        let nt = self.tracks.len();
+        for (ti, t) in self.tracks.iter().enumerate() {
+            self.track_pred[ti] = t.pred;
+            self.track_elig[ti] = t.state != PartialState::Dying;
+        }
+        self.matcher.assign(
+            &self.order_freq[..n_peaks],
+            &self.track_pred[..nt],
+            &self.track_elig[..nt],
+            cfg.gate_rel,
+            &mut self.track_assign[..nt],
+        );
+        for (ti, t) in self.tracks.iter_mut().enumerate() {
+            let oi = self.track_assign[ti];
+            if oi != NO_PEAK {
+                let pi = self.order[oi as usize];
+                t.peak = pi;
+                self.meas[pi as usize].claimed = true;
             }
         }
 
@@ -232,9 +246,9 @@ impl PartialTracker {
                     // Ruling D: IF is midpoint-time; predict the midpoint, then
                     // shift the estimate to the current frame centre.
                     let f_mid_pred = 0.5 * (t.prev_freq + t.pred);
-                    let f_mid = estimate_freq(
-                        Some(f_mid_pred), pm.k, &self.mags[..nb], &self.prev_phase[..nb],
-                        &self.curr_phase[..nb], n, self.hop, sr,
+                    let f_mid = estimate_freq_bins(
+                        Some(f_mid_pred), pm.k, &self.mags[..nb], &self.prev_bins[..nb],
+                        &bins[..nb], n, self.hop, sr,
                     );
                     f_mid + t.kf.slope() * 0.5 * dt
                 } else {
@@ -286,8 +300,8 @@ impl PartialTracker {
                 continue;
             }
             let f = if self.have_prev {
-                estimate_freq(
-                    None, pm.k, &self.mags[..nb], &self.prev_phase[..nb], &self.curr_phase[..nb],
+                estimate_freq_bins(
+                    None, pm.k, &self.mags[..nb], &self.prev_bins[..nb], &bins[..nb],
                     n, self.hop, sr,
                 )
             } else {
@@ -349,8 +363,8 @@ impl PartialTracker {
             };
         }
 
-        // ── 9. Roll phase ──────────────────────────────────────────────────
-        std::mem::swap(&mut self.prev_phase, &mut self.curr_phase);
+        // ── 9. Keep this frame for next hop's phase difference ────────────
+        self.prev_bins[..nb].copy_from_slice(&bins[..nb]);
         self.have_prev = true;
 
         &self.out
