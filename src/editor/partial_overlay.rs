@@ -206,14 +206,16 @@ impl TrailHistory {
     /// the previous frame, and when a run ends write its final length back over its frames.
     fn update_runs(&mut self, prev: Option<usize>, cur: usize) {
         let fade = TrackerConfig::default().fade_hops.max(1) as u16;
-        // A hop gap (frames dropped on a full ring) is not "consecutive": runs restart.
-        let prev = prev.filter(|&ps| self.frames[ps].hop + 1 == self.frames[cur].hop);
+        // A hop gap (frames dropped on a full ring, or a tracker reset) is not
+        // "consecutive": runs restart. Runs open in the frame before the gap still end there
+        // and are finalised below.
+        let consecutive = prev.filter(|&ps| self.frames[ps].hop + 1 == self.frames[cur].hop);
         let n = self.frames[cur].count as usize;
         for i in 0..n {
             let p = self.frames[cur].tracks[i];
             let mut run = Run::default();
             if is_ramp(p.state) {
-                if let Some(ps) = prev {
+                if let Some(ps) = consecutive {
                     if let Some(j) = self.find(ps, p.id) {
                         if self.frames[ps].tracks[j].state == p.state {
                             run.idx = self.runs[ps][j].idx.saturating_add(1);
@@ -231,10 +233,11 @@ impl TrailHistory {
             if !is_ramp(pp.state) {
                 continue;
             }
-            let continues = self
-                .find(cur, pp.id)
-                .map(|i| self.frames[cur].tracks[i].state == pp.state)
-                .unwrap_or(false);
+            let continues = consecutive.is_some()
+                && self
+                    .find(cur, pp.id)
+                    .map(|i| self.frames[cur].tracks[i].state == pp.state)
+                    .unwrap_or(false);
             if continues {
                 continue;
             }
@@ -606,7 +609,8 @@ pub struct OverlayGui {
     markers: Vec<(Pos2, CompactPartial)>,
     was_enabled: bool,
     just_opened: bool,
-    last_key: Option<(u8, u8)>,
+    /// (source, sidechain mode for SC sources, stereo mode): a change clears the trail.
+    last_key: Option<(u8, u8, u8)>,
     last_tune: Option<(u32, u32, u32, u8)>,
     last_source: Option<u8>,
     tune_open: bool,
@@ -649,8 +653,11 @@ impl OverlayGui {
     /// tune values and source to the audio atomics when they change (and on editor open),
     /// and while enabled bumps the heartbeat and drains the ring into the trail. Frames for
     /// another source are dropped; on overlay open or a source change the trail is cleared
-    /// and the ring drained without keeping anything (UI spec §10.2).
-    pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings) {
+    /// and the ring drained without keeping anything (UI spec §10.2). A stereo-mode change
+    /// counts as a source change (`Ch 1` becomes `M`). A saved `sc_mode` other than 0 / 1
+    /// is normalised to Mono, matching what the audio side does with it.
+    pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
+        s.sc_mode = (s.sc_mode == 1) as u8;
         let src = effective_source(s.source, s.sc_mode);
         s.source = src as u8;
         let tune = (s.rel_threshold_db.to_bits(), s.gate_rel.to_bits(), s.coast_hops, s.sc_mode);
@@ -670,7 +677,7 @@ impl OverlayGui {
             self.markers.clear();
             return;
         }
-        let key = (src as u8, if src.is_sidechain() { s.sc_mode } else { 0 });
+        let key = (src as u8, if src.is_sidechain() { s.sc_mode } else { 0 }, stereo as u8);
         let reset = !self.was_enabled || self.just_opened || self.last_key != Some(key);
         self.was_enabled = true;
         self.just_opened = false;
@@ -896,13 +903,19 @@ mod tests {
     #[test]
     fn hop_gap_restarts_born_run() {
         let mut t = TrailHistory::new();
+        // A Born run of 3 (longer than the 2-hop provisional default), then a gap.
         t.push(&frame(0, &[(1, PartialState::Born)]));
         t.push(&frame(1, &[(1, PartialState::Born)]));
-        t.push(&frame(3, &[(1, PartialState::Born)])); // hop 2 dropped
-        let s = t.slot(2);
-        assert_eq!(t.runs[s][0].idx, 0, "run continued across a hop gap");
-        // The run before the gap was finalised at length 2.
-        assert_eq!(t.runs[t.slot(1)][0].idx, 1);
+        t.push(&frame(2, &[(1, PartialState::Born)]));
+        // Provisional while open: the first frame's length is still the default fade.
         assert_eq!(t.runs[t.slot(0)][0].len, 2);
+        t.push(&frame(4, &[(1, PartialState::Born)])); // hop 3 dropped
+        let s = t.slot(3);
+        assert_eq!(t.runs[s][0].idx, 0, "run continued across a hop gap");
+        // The run before the gap was finalised at its real length, 3, on every frame.
+        assert_eq!(t.runs[t.slot(2)][0].idx, 2);
+        for pos in 0..3 {
+            assert_eq!(t.runs[t.slot(pos)][0].len, 3, "frame {pos} not finalised");
+        }
     }
 }

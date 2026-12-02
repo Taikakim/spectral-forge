@@ -172,6 +172,7 @@ mod task8 {
     };
     use spectral_forge::dsp::partial_tracker::OverlaySource;
     use spectral_forge::editor::spectrum_display::bin_x;
+    use spectral_forge::params::StereoLink;
 
     fn frame(hop: u64, sr: f32, fft: u32, ids: &[u32]) -> OverlayFrame {
         let mut f = OverlayFrame::EMPTY;
@@ -440,7 +441,7 @@ mod task8 {
         let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::ScL as u8, sc_mode: 0, ..Default::default() };
         // Stale frame queued before the overlay opened: drained and dropped on open.
         sh.overlay_tx.push(frame(0, 48_000.0, 2048, &[9])).ok().unwrap();
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         assert!(gui.trail.is_empty());
         let hb = h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(h.overlay_source.load(std::sync::atomic::Ordering::Relaxed), OverlaySource::ScL as u8);
@@ -460,7 +461,7 @@ mod task8 {
         ] {
             sh.overlay_tx.push(f).ok().unwrap();
         }
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
         assert_eq!(hops, vec![1, 5]);
         assert!(h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed) > hb);
@@ -468,20 +469,20 @@ mod task8 {
         // Switching to Stereo SC clears the trail and drops everything queued.
         s.sc_mode = 1;
         sh.overlay_tx.push(mk(6, OverlaySource::ScL, 1)).ok().unwrap();
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         assert!(gui.trail.is_empty());
         sh.overlay_tx.push(mk(7, OverlaySource::ScL, 0)).ok().unwrap(); // late Mono frame
         sh.overlay_tx.push(mk(8, OverlaySource::ScL, 1)).ok().unwrap();
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
         assert_eq!(hops, vec![8]);
 
         // Main sources ignore the sidechain mode stamp.
         s.source = OverlaySource::Main1 as u8;
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         sh.overlay_tx.push(mk(9, OverlaySource::Main1, 0)).ok().unwrap();
         sh.overlay_tx.push(mk(10, OverlaySource::Main1, 1)).ok().unwrap();
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
         assert_eq!(hops, vec![9, 10]);
 
@@ -489,8 +490,53 @@ mod task8 {
         s.enabled = false;
         let hb = h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
         sh.overlay_tx.push(mk(11, OverlaySource::Main1, 0)).ok().unwrap();
-        gui.update(&h, &mut s);
+        gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed), hb);
         assert_eq!(h.overlay_rx.lock().slots(), 1);
+    }
+
+    // ---- Final fix wave: corrupt sc_mode, stereo-mode switch ----
+
+    #[test]
+    fn corrupt_saved_sc_mode_is_normalised_to_mono() {
+        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+        use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};
+        let mut sh = SharedState::new(2048, 48_000.0);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        // A hand-edited save: sc_mode 7. The audio side tracks Mono and stamps 0.
+        let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::ScL as u8, sc_mode: 7, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(s.sc_mode, 0);
+        assert_eq!(h.tracker_sc_mode.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let mut f = frame(1, 48_000.0, 2048, &[1]);
+        f.source = OverlaySource::ScL as u8;
+        f.sc_mode = 0;
+        sh.overlay_tx.push(f).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.trail.len(), 1, "Mono sidechain frame hidden by a corrupt sc_mode");
+    }
+
+    #[test]
+    fn stereo_mode_switch_clears_the_trail() {
+        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+        use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};
+        let mut sh = SharedState::new(2048, 48_000.0);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::Main0 as u8, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..4 {
+            sh.overlay_tx.push(frame(hop, 48_000.0, 2048, &[1])).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.trail.len(), 3);
+        // Linked -> MidSide: "Ch 1" becomes "M"; the old trail and queued frames go.
+        sh.overlay_tx.push(frame(4, 48_000.0, 2048, &[1])).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::MidSide);
+        assert!(gui.trail.is_empty());
+        sh.overlay_tx.push(frame(5, 48_000.0, 2048, &[1])).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::MidSide);
+        assert_eq!(gui.trail.len(), 1);
     }
 }
