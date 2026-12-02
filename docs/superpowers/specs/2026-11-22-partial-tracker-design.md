@@ -241,8 +241,10 @@ STFT (periodic Hann, 4×), at N = 512, 2048, 8192:
 - Stationary sine → frequency error < a few cents after 2 hops.
 - Sidechain hop alignment: same signal on main and sidechain → identical track frames per hop.
 - No allocation (`assert_process_allocs` path) and gate-off = no tracker work.
-- Benchmark: p99 per channel-hop at 256 tracks, release build. Starting budget ≤ 40 µs on Kim's
-  machine (calibrate in stage 1, record the number).
+- Benchmark: p99 per channel-hop at 256 tracks, release build. **Budget (ruled 2026-12-02, Kim):
+  p99 hop time ≤ 0.5 % of one core per channel**, i.e. p99 / hop duration ≤ 0.005 at 48 kHz. This
+  replaces the starting budget of ≤ 40 µs per hop, which was the wrong yardstick at large N (a hop
+  at N = 8192 is 42.7 ms of audio).
 Stage-1 (greedy) gates, ruled 2026-11-23: swaps counted only where the chirp is > 3 bins from a
 component, bounded by the measured value; **0 swaps is the stage-2 (Hungarian) target**. Chatter
 counts tracks with < 5 matched hops; stage 2's SMR pruning should cut it. When a track's in-window sweep
@@ -302,6 +304,22 @@ the matcher is checked by a randomized equivalence test against the old loop):
 at N = 2048 (44 µs) and 256 sines at N = 8192 (49–51 µs). 230 sines at N = 2048 passes (32–33 µs).
 p99 dropped by roughly half in every 2048/8192 case. Not optimised further (per the task brief);
 the remaining cost was not re-profiled.
+
+**Budget restated as CPU share (2026-12-02).** Same build, one run, p99 as a share of the hop's
+real-time duration (one core, one channel):
+
+| Signal | N | p99 µs | p99 % of a core |
+|---|---|---|---|
+| noise + 1 kHz tone | 512 | 10.9 | 0.41 |
+| 58 sines | 512 | 7.4 | 0.28 |
+| noise + 1 kHz tone | 2048 | 43.6 | 0.41 |
+| 230 sines (gated) | 2048 | 32.2 | 0.30 |
+| 255 sines (gated) | 2048 | 42.3 | 0.40 |
+| noise + 1 kHz tone | 8192 | 113.0 | 0.27 |
+| 256 sines (gated) | 8192 | 49.2 | 0.12 |
+
+**Result: the 0.5 % gate passes in every case**, gated or not. The bench
+(`tests/partial_tracker_bench.rs`) asserts it for the gated cases.
 
 ## 8b. Plan scope (my call)
 The plan covers stage 1 in detail and stages 2–3 as outlines. Work stops after stage 1 for Kim to

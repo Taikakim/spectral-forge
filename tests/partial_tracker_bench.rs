@@ -19,7 +19,9 @@ const SR: f32 = 48_000.0;
 const PERIOD: usize = 1 << 18; // 262 144 samples (5.46 s); multiple of every hop
 const WARMUP_HOPS: usize = 500;
 const MEASURED_HOPS: usize = 10_000;
-const BUDGET_US: f64 = 40.0;
+/// Budget: p99 hop time as a share of the hop's real-time duration (one core, one channel).
+/// Ruled 2026-12-02 (Kim), replacing the fixed 40 us per hop: 0.5 % of a core per channel.
+const BUDGET_CPU_PCT: f64 = 0.5;
 
 /// Same xorshift32 generator as `noise` in tests/partial_tracker.rs.
 fn noise(n: usize, a: f32, seed: u32) -> Vec<f32> {
@@ -126,8 +128,8 @@ fn p99_hop_time() {
          signals periodic over {PERIOD} samples (frame list looped)"
     );
     println!(
-        "{:<22} {:>5} {:>7} {:>8} {:>8} {:>9} {:>11} {:>12}",
-        "signal", "N", "frames", "p50 us", "p99 us", "max us", "tracks max", "tracks mean"
+        "{:<22} {:>5} {:>7} {:>8} {:>8} {:>9} {:>11} {:>12} {:>9}",
+        "signal", "N", "frames", "p50 us", "p99 us", "max us", "tracks max", "tracks mean", "p99 cpu%"
     );
     // (label, N, gate applies?)  The gate applies to the sines case with the most tracks per N.
     let mut gate_failures = Vec::new();
@@ -147,8 +149,10 @@ fn p99_hop_time() {
         for (label, sig, gated) in cases {
             let frames = common::stft_frames(&sig, n);
             let r = bench(&frames, n);
+            let hop_us = (n / 4) as f64 / SR as f64 * 1e6;
+            let cpu_pct = 100.0 * r.p99_us / hop_us;
             println!(
-                "{:<22} {:>5} {:>7} {:>8.2} {:>8.2} {:>9.2} {:>11} {:>12.1}{}",
+                "{:<22} {:>5} {:>7} {:>8.2} {:>8.2} {:>9.2} {:>11} {:>12.1} {:>9.3}{}",
                 label,
                 n,
                 frames.len(),
@@ -157,12 +161,13 @@ fn p99_hop_time() {
                 r.max_us,
                 r.tracks_max,
                 r.tracks_mean,
-                if gated { "   [gate <= 40 us]" } else { "" }
+                cpu_pct,
+                if gated { "   [gate <= 0.5 % cpu]" } else { "" }
             );
-            if gated && r.p99_us > BUDGET_US {
-                gate_failures.push(format!("{label} N={n}: p99 {:.2} us", r.p99_us));
+            if gated && cpu_pct > BUDGET_CPU_PCT {
+                gate_failures.push(format!("{label} N={n}: p99 {:.2} us = {cpu_pct:.3} % cpu", r.p99_us));
             }
         }
     }
-    assert!(gate_failures.is_empty(), "p99 over {BUDGET_US} us budget: {gate_failures:?}");
+    assert!(gate_failures.is_empty(), "p99 over {BUDGET_CPU_PCT} % cpu budget: {gate_failures:?}");
 }

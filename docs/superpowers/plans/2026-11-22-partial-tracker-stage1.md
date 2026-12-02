@@ -1,6 +1,6 @@
 # Partial Tracker — Stage 1 Implementation Plan
 
-> **Status:** Stage 1 IMPLEMENTED (2026-11-24) — awaiting Kim's review of the overlay on real material; stages 2–3 not started (outlines only, no detailed plan yet). Task 9 benchmark: p99 budget of 40 µs not met at 256 tracks, see spec §8.
+> **Status:** Stage 1 IMPLEMENTED (2026-11-24) — awaiting Kim's review of the overlay on real material; stages 2–3 not started (outlines only, no detailed plan yet). Task 9 benchmark: after the 2026-12-01 matcher/phase speed-up the budget was restated as ≤ 0.5 % of a core per channel (Kim, 2026-12-02) and passes, see spec §8.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
