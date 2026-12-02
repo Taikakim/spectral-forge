@@ -109,6 +109,34 @@ impl OverlaySource {
     }
 }
 
+/// Per-channel hop numbers stamped into overlay frames.
+///
+/// `next` is called on EVERY main hop of a channel, whether or not a frame is pushed, so
+/// time the overlay did not see (heartbeat lapse, gate off, other source shown) shows up
+/// as a hop gap. When the bank's reset epoch changed since the channel's last hop, one
+/// extra hop is skipped: track ids restart at 0 on a reset, and the GUI breaks runs on
+/// `hop != prev + 1`, so frames on either side of a reset never look consecutive.
+/// Plain integers; never allocates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OverlayHopClock {
+    hop: [u64; 2],
+    epoch_seen: [u64; 2],
+}
+
+impl OverlayHopClock {
+    /// The hop number for this main hop of channel `ch` (clamped to 0..=1); advances it.
+    pub fn next(&mut self, ch: usize, epoch: u64) -> u64 {
+        let ch = ch.min(1);
+        if epoch != self.epoch_seen[ch] {
+            self.epoch_seen[ch] = epoch;
+            self.hop[ch] = self.hop[ch].wrapping_add(1);
+        }
+        let h = self.hop[ch];
+        self.hop[ch] = h.wrapping_add(1);
+        h
+    }
+}
+
 /// True while the overlay's heartbeat is fresh. `last_seen` is the heartbeat value at the
 /// last change, `now` the current value, `samples_since_change` the samples elapsed since
 /// that change. A changed value is alive; an unchanged one is alive for 250 ms of samples.

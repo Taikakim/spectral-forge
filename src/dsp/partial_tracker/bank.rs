@@ -19,6 +19,20 @@ pub fn partials_gate(slot_types: &[ModuleType; 9], overlay_active: bool) -> bool
     overlay_active || slot_types.iter().any(|&ty| module_spec(ty).needs_partials)
 }
 
+/// True when the sidechain trackers must run this block (spec §6.1): an aux input is
+/// present AND either the open overlay shows a sidechain source or some slot's spec asks
+/// for partials (`needs_partials` is the slot-side proxy for "needs sidechain partials").
+pub fn sc_partials_gate(
+    slot_types: &[ModuleType; 9],
+    overlay_active: bool,
+    overlay_shows_sidechain: bool,
+    has_aux: bool,
+) -> bool {
+    has_aux
+        && ((overlay_active && overlay_shows_sidechain)
+            || slot_types.iter().any(|&ty| module_spec(ty).needs_partials))
+}
+
 /// Two main-input trackers (L/R or M/S channels 0/1) and two sidechain trackers.
 pub struct PartialTrackerBank {
     main: [PartialTracker; 2],
@@ -35,6 +49,10 @@ pub struct PartialTrackerBank {
     fft_size: usize,
     was_active_main: bool,
     was_active_sc: bool,
+    /// Bumped on every tracker reset (explicit `reset`, gate rising edge, sidechain mode
+    /// switch). Track ids restart at 0 on a reset, so the overlay adds a hop gap whenever
+    /// this changes and the GUI never joins an old id N to an unrelated new id N.
+    epoch: u64,
 }
 
 impl Default for PartialTrackerBank {
@@ -57,6 +75,7 @@ impl PartialTrackerBank {
             fft_size: 2048,
             was_active_main: false,
             was_active_sc: false,
+            epoch: 0,
         }
     }
 
@@ -68,6 +87,12 @@ impl PartialTrackerBank {
             t.reset(sample_rate, fft_size);
         }
         self.sc_ring.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Reset counter: changes whenever any tracker in the bank was reset (ids restarted).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Call once per block before any hop. A rising edge (false -> true) of either
@@ -79,11 +104,13 @@ impl PartialTrackerBank {
             for t in self.main.iter_mut() {
                 t.reset(self.sample_rate, self.fft_size);
             }
+            self.epoch = self.epoch.wrapping_add(1);
         }
         if sc_active && !self.was_active_sc {
             for t in self.sc.iter_mut() {
                 t.reset(self.sample_rate, self.fft_size);
             }
+            self.epoch = self.epoch.wrapping_add(1);
         }
         self.was_active_main = main_active;
         self.was_active_sc = sc_active;
@@ -112,6 +139,7 @@ impl PartialTrackerBank {
             for t in self.sc.iter_mut() {
                 t.reset(self.sample_rate, self.fft_size);
             }
+            self.epoch = self.epoch.wrapping_add(1);
         }
     }
 

@@ -155,8 +155,10 @@ pub struct Pipeline {
     /// changed. Starts "long ago" so the overlay is inactive until the GUI beats.
     overlay_last_seen: u64,
     overlay_idle_samples: u64,
-    /// Per-channel monotonic hop counters stamped into overlay frames.
-    overlay_hop: [u64; 2],
+    /// Per-channel hop numbers stamped into overlay frames. Advances on every main hop
+    /// (pushed or not) and skips one extra hop after any tracker reset, so the GUI sees a
+    /// gap wherever track ids may have restarted.
+    overlay_hop: crate::dsp::partial_tracker::OverlayHopClock,
     /// Preallocated scratch for the frame pushed to the GUI ring (about 4 KiB).
     overlay_frame: Box<crate::dsp::partial_tracker::OverlayFrame>,
     /// MIDI state mirrored from `lib.rs::process()`. Updated before each block,
@@ -294,7 +296,7 @@ impl Pipeline {
             tracker_cfg: crate::dsp::partial_tracker::TrackerConfig::default(),
             overlay_last_seen: 0,
             overlay_idle_samples: u64::MAX,
-            overlay_hop: [0; 2],
+            overlay_hop: crate::dsp::partial_tracker::OverlayHopClock::default(),
             overlay_frame: Box::new(crate::dsp::partial_tracker::OverlayFrame::EMPTY),
             held_notes:         [false; crate::dsp::midi::NUM_MIDI_NOTES],
             held_pitch_classes: [false; crate::dsp::midi::NUM_PITCH_CLASSES],
@@ -609,11 +611,17 @@ impl Pipeline {
         // Partial tracker gate: slot specs or an open overlay demand partials. Computed
         // before the sidechain pass because the sidechain trackers run inside it.
         // `begin_block` resets the trackers on a rising edge so stale tracks never survive
-        // a gap, and clears the sidechain partial ring. Sidechain tracking needs the gate
-        // AND an aux input (so a sidechain overlay source works whenever aux is present).
+        // a gap, and clears the sidechain partial ring. Sidechain tracking (spec §6.1) runs
+        // only with an aux input AND either the open overlay showing a sidechain source or
+        // a slot whose spec needs partials.
         let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, overlay_active);
         let sc_has_aux = aux.inputs.get(0).map(|a| a.samples() > 0).unwrap_or(false);
-        let sc_track = any_needs_partials && sc_has_aux;
+        let sc_track = crate::dsp::partial_tracker::sc_partials_gate(
+            &slot_types_snap,
+            overlay_active,
+            overlay_src.is_sidechain(),
+            sc_has_aux,
+        );
         self.partial_bank.begin_block(any_needs_partials, sc_track);
 
         // ── Process single stereo sidechain input ──
@@ -1393,12 +1401,17 @@ impl Pipeline {
                 hop_ctx.harmonic_groups = Some(harmonic_groups_ref[ch].groups());
             }
 
+            // Overlay hop number for this main hop. Advances on every hop, pushed or not,
+            // and skips one more after a tracker reset (bank epoch change): ids restart at 0
+            // on a reset, and the GUI only joins frames with consecutive hop numbers.
+            let overlay_hop_now = overlay_hop_ref.next(ch, partial_bank_ref.epoch());
+
             // Partial tracker: runs on the dry input spectrum (before any slot touches
             // complex_buf) and exposes this channel's partials to every module.
             if any_needs_partials {
                 partial_bank_ref.process_main(ch, &complex_buf[..num_bins], tracker_cfg_ref);
                 hop_ctx.partials = Some(partial_bank_ref.main_partials(ch));
-                // Sidechain partials for the same hop (empty when there is no aux input).
+                // Sidechain partials for the same hop (empty unless sidechain tracking runs).
                 hop_ctx.sc_partials = Some(partial_bank_ref.sc_frame(sc_hop_idx[ch], ch));
                 // Overlay: one frame per main hop for the selected source only. A full ring
                 // drops the frame; the audio thread never waits for the GUI.
@@ -1410,7 +1423,7 @@ impl Pipeline {
                     };
                     crate::dsp::partial_tracker::fill_overlay_frame(
                         overlay_frame_ref,
-                        overlay_hop_ref[ch],
+                        overlay_hop_now,
                         sample_rate,
                         fft_size as u32,
                         src,
@@ -1421,7 +1434,6 @@ impl Pipeline {
                         crate::dsp::partial_tracker::ScTrackMode::Stereo => 1,
                     };
                     let _ = overlay_tx_ref.push(*overlay_frame_ref);
-                    overlay_hop_ref[ch] += 1;
                 }
                 sc_hop_idx[ch] += 1;
             }

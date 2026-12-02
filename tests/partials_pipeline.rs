@@ -13,7 +13,8 @@ use spectral_forge::dsp::{
         MAX_SLOTS,
     },
     partial_tracker::{
-        partials_gate, Partial, PartialState, PartialTrackerBank, TrackerConfig,
+        partials_gate, sc_partials_gate, OverlayHopClock, Partial, PartialState,
+        PartialTrackerBank, ScTrackMode, TrackerConfig,
     },
     pipeline::MAX_NUM_BINS,
 };
@@ -135,6 +136,146 @@ fn bank_channels_are_independent() {
     }
     assert!((bank.main_partials(0)[0].freq_hz - 1000.0).abs() < 5.0);
     assert!((bank.main_partials(1)[0].freq_hz - 3000.0).abs() < 5.0);
+}
+
+// ── final fix wave: overlay hop gaps across tracker resets ─────────────────
+
+/// Runs `blocks` through a bank + hop clock the way the pipeline does: one `begin_block`
+/// per block, then for each main hop `clock.next` (always) and a "push" only while the
+/// gate is on. Returns the pushed (hop, first id) pairs.
+fn drive(
+    bank: &mut PartialTrackerBank,
+    clock: &mut OverlayHopClock,
+    frames: &mut std::slice::Iter<'_, Vec<Complex<f32>>>,
+    blocks: &[(bool, usize)],
+    pushed: &mut Vec<(u64, u32)>,
+) {
+    let cfg = TrackerConfig::default();
+    for &(gate, hops) in blocks {
+        bank.begin_block(gate, false);
+        for _ in 0..hops {
+            let f = frames.next().unwrap();
+            if gate {
+                bank.process_main(0, f, &cfg);
+            }
+            let hop = clock.next(0, bank.epoch());
+            if gate {
+                let id = bank.main_partials(0).first().map_or(u32::MAX, |p| p.id);
+                pushed.push((hop, id));
+            }
+        }
+    }
+}
+
+#[test]
+fn overlay_hop_gaps_after_bank_reset() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&sine(1000.0, sr as f64, 0.5, n * 20), n);
+    let mut it = frames.iter();
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    let mut clock = OverlayHopClock::default();
+    let mut pushed = Vec::new();
+    drive(&mut bank, &mut clock, &mut it, &[(true, 6)], &mut pushed);
+    let last = pushed.last().unwrap().0;
+    // Consecutive while nothing resets.
+    assert!(pushed.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{pushed:?}");
+    // Hard reset between blocks (clear_state / host reset): ids restart at 0.
+    bank.reset(sr, n);
+    let e = bank.epoch();
+    drive(&mut bank, &mut clock, &mut it, &[(true, 1)], &mut pushed);
+    let next = pushed.last().unwrap().0;
+    assert_ne!(next, last + 1, "frame after a reset looks consecutive");
+    assert!(next > last);
+    assert_eq!(bank.epoch(), e);
+}
+
+#[test]
+fn overlay_hop_gaps_after_gate_rising_edge_without_missed_hops() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&sine(1000.0, sr as f64, 0.5, n * 20), n);
+    let mut it = frames.iter();
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    let mut clock = OverlayHopClock::default();
+    let mut pushed = Vec::new();
+    // Gate on, then off for a hop-less block (small host buffer), then on again: the
+    // rising edge resets the trackers although no main hop was missed.
+    drive(&mut bank, &mut clock, &mut it, &[(true, 4), (false, 0), (true, 1)], &mut pushed);
+    let (a, b) = (pushed[3].0, pushed[4].0);
+    assert_ne!(b, a + 1, "{pushed:?}");
+    // Gate off for hops (heartbeat lapse): those hops still advance the counter.
+    let mut pushed2 = Vec::new();
+    drive(&mut bank, &mut clock, &mut it, &[(false, 3), (true, 1)], &mut pushed2);
+    assert!(pushed2[0].0 >= b + 4, "{pushed2:?}");
+}
+
+#[test]
+fn bank_epoch_changes_only_on_resets() {
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(48_000.0, 2048);
+    let e0 = bank.epoch();
+    bank.begin_block(true, false);
+    let e1 = bank.epoch();
+    assert_ne!(e1, e0, "main rising edge");
+    bank.begin_block(true, false);
+    assert_eq!(bank.epoch(), e1, "steady gate");
+    bank.begin_block(true, true);
+    let e2 = bank.epoch();
+    assert_ne!(e2, e1, "sidechain rising edge");
+    bank.begin_block(true, true);
+    assert_eq!(bank.epoch(), e2);
+}
+
+// ── final fix wave: sidechain tracking gate ────────────────────────────────
+
+#[test]
+fn sc_gate_follows_overlay_source_not_main_gate() {
+    let empty = types_with(ModuleType::Empty);
+    // Overlay open on a main source: main gate on, sidechain trackers off.
+    assert!(partials_gate(&empty, true));
+    assert!(!sc_partials_gate(&empty, true, false, true));
+    // Overlay open on a sidechain source with aux present: on.
+    assert!(sc_partials_gate(&empty, true, true, true));
+    // No aux input: off. Overlay closed: off.
+    assert!(!sc_partials_gate(&empty, true, true, false));
+    assert!(!sc_partials_gate(&empty, false, true, true));
+    for ty in [ModuleType::Dynamics, ModuleType::Freeze, ModuleType::Harmonic] {
+        assert_eq!(
+            sc_partials_gate(&types_with(ty), false, false, true),
+            module_spec(ty).needs_partials,
+        );
+    }
+}
+
+#[test]
+fn sc_tracking_switched_on_mid_stream_starts_clean() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let mut cfg = TrackerConfig::default();
+    cfg.sc_mode = ScTrackMode::Mono;
+    let frames = common::stft_frames(&sine(1000.0, sr as f64, 0.5, n * 12), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    // Sidechain tracked for a while.
+    bank.begin_block(true, true);
+    for f in &frames[..6] {
+        bank.process_sc_mono(f, f, &cfg);
+    }
+    assert_eq!(bank.sc_frame(0, 0).len(), 1);
+    // Sidechain gate off (overlay switched to a main source): no sidechain partials.
+    bank.begin_block(true, false);
+    assert!(bank.sc_frame(0, 0).is_empty());
+    // Switched back on, ring still empty this block (sidechain STFT completed no hop):
+    // the fallback returns the freshly reset tracker's (empty) partials, not stale ones.
+    bank.begin_block(true, true);
+    assert_eq!(bank.sc_len(), 0);
+    assert!(bank.sc_frame(0, 0).is_empty());
+    assert!(bank.sc_frame(0, 1).is_empty());
+    // First sidechain hop: a fresh Born track with id 0.
+    bank.process_sc_mono(&frames[6], &frames[6], &cfg);
+    let p = bank.sc_frame(0, 1);
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].id, p[0].state), (0, PartialState::Born));
 }
 
 // ── ctx probe ───────────────────────────────────────────────────────────────
