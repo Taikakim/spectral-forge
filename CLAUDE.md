@@ -61,7 +61,7 @@ cp target/bundled/spectral_forge.clap ~/.clap/
 ## Test
 
 ```bash
-cargo test          # 28 tests across 5 test files
+cargo test          # full suite
 cargo test engine   # engine_contract tests only
 cargo test stft     # stft_roundtrip only
 cargo test module   # module_trait tests only
@@ -76,13 +76,19 @@ src/
   lib.rs              — Plugin entry point: Plugin/ClapPlugin impl, initialize/reset/process
   params.rs           — All nih-plug Params: floats, bools, enums, persisted slot state
   bridge.rs           — SharedState: triple-buffer channels GUI↔Audio (9 slots × 7 curves),
-                        AtomicF32, sidechain_active flags
+                        AtomicF32, sidechain_active flags; partial-overlay transport:
+                        overlay_tx/rx (rtrb ring of OverlayFrame, audio → GUI),
+                        overlay_heartbeat, overlay_source, tracker_* live dev atomics
+                        (OverlayGuiHandles = the editor's clones)
   editor_ui.rs        — create_editor(): top-level egui frame, assembles all widgets
   editor/
     curve.rs          — CurveNode, compute_curve_response(), curve_widget(), paint_response_curve()
     spectrum_display.rs — pre/post-FX spectrum gradient painter
     suppression_display.rs — legacy gain-reduction stalactite display (kept for reference)
     fx_matrix_grid.rs — 9×9 slot routing matrix widget
+    partial_overlay.rs — dev partial-tracker overlay: markers, trail strip, controls row,
+                        hover (UI spec §10)
+    partial_colors.rs — overlay colour maths (OKLCH, track-ID / pitch-class hue)
     module_popup.rs   — right-click module assignment popup
     theme.rs          — ALL visual constants (colours, sizes). Edit only here.
     mod.rs            — pub use
@@ -91,6 +97,15 @@ src/
                         STFT, slot curve application, delta monitor, FxMatrix call
     fx_matrix.rs      — FxMatrix: RouteMatrix-driven slot dispatch and inter-slot mixing
     guard.rs          — flush_denormals(), sanitize() (clamp NaN/Inf before FFT)
+    partial_tracker/  — causal sinusoidal partial tracker (lazy, gated per block)
+      types.rs        — Partial, PartialState, TrackerConfig, MAX_TRACKS
+      kalman.rs       — 2-state (freq, rate) Kalman filter
+      freq_est.rs     — parabolic peak + phase-difference IF frequency estimate
+      matcher.rs      — windowed greedy peak-to-track matcher
+      tracker.rs      — PartialTracker: per-hop births, matching, coasting, fades
+      bank.rs         — PartialTrackerBank: 2 main + 2 sidechain trackers, gates, reset epoch
+      sc_ring.rs      — per-block ring of sidechain frames read back by main hop index
+      overlay_msg.rs  — OverlayFrame, OverlayHopClock, heartbeat, live TrackerConfig
     utils.rs          — shared DSP helpers (linear_to_db, etc.)
     engines/
       mod.rs          — SpectralEngine trait + BinParams<'_> struct + EngineSelection enum
