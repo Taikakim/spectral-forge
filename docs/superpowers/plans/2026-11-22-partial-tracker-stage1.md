@@ -314,6 +314,14 @@ Content to write:
 ---
 
 ## Stage 2 outline (detailed plan after stage 1 review)
+
+**Carry-overs from the stage-1 reviews (2026-12-02), to fold into the stage-2 plan:**
+- Seed the saved Tune values (`partials_overlay`) into the SharedState tracker atomics in `initialize()` — today they only reach the audio thread once the editor opens. Must land before any `needs_partials` module ships.
+- Split a `needs_sc_partials` ModuleSpec flag from `needs_partials` once a consumer of `ctx.sc_partials` exists (the sidechain gate uses `needs_partials` as a proxy).
+- Add a `Pipeline::process`-level test harness: gate, `sc_hop_idx` alignment, overlay hop stamps.
+- Births ignore the in-window-sweep guard (Ruling L); `max_db` is the loudest bin, not the loudest peak (~1 dB threshold bias).
+- The shared reset epoch also gaps the main-source trail on sidechain edges (harmless, at most a restarted run).
+- UI spec §10.2: a stereo-mode change now clears the trail (treated as a source change); write it into the spec when §10 is next revised.
 - `matcher_hungarian.rs`: Neri & Depalle (DAFx 2018) causal assignment.
   - Dummy birth/death costs and midpoint continuity cost.
   - Per connected component of the gate graph.
