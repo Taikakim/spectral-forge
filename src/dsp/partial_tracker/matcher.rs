@@ -47,7 +47,9 @@ impl GreedyMatcher {
     /// - `assign`: per-track output, `assign[ti]` = position in `peak_freqs` of the peak the
     ///   track claimed, or `NO_PEAK`.
     ///
-    /// `preds`, `eligible` and `assign` must have equal length `≤ MAX_TRACKS`. Never allocates.
+    /// `preds`, `eligible` and `assign` should have equal length `≤ MAX_TRACKS`. Only the
+    /// first `min(len, MAX_TRACKS)` tracks are matched (the rest stay `NO_PEAK`), so the
+    /// scratch never grows past its capacity even in release builds. Never allocates.
     pub fn assign(
         &mut self,
         peak_freqs: &[f32],
@@ -56,10 +58,10 @@ impl GreedyMatcher {
         gate_rel: f32,
         assign: &mut [u32],
     ) {
-        let nt = preds.len();
-        debug_assert_eq!(eligible.len(), nt);
-        debug_assert_eq!(assign.len(), nt);
-        debug_assert!(nt <= MAX_TRACKS);
+        debug_assert_eq!(eligible.len(), preds.len());
+        debug_assert_eq!(assign.len(), preds.len());
+        // Clamped in every build: `cand` has capacity MAX_TRACKS and must never reallocate.
+        let nt = preds.len().min(eligible.len()).min(assign.len()).min(MAX_TRACKS);
         assign.fill(NO_PEAK);
 
         // Eligible tracks, then insertion sort by (pred, index): the tracker keeps its
@@ -120,5 +122,26 @@ impl GreedyMatcher {
                 assign[ti as usize] = pi as u32;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_tracks_than_capacity_never_grow_scratch() {
+        let mut m = GreedyMatcher::new();
+        let cap = m.cand.capacity();
+        let n = MAX_TRACKS + 44;
+        let preds: Vec<f32> = (0..n).map(|i| 100.0 + i as f32 * 10.0).collect();
+        let elig = vec![true; n];
+        let mut assign = vec![0u32; n];
+        // One peak exactly on the last (out-of-capacity) track and one on track 0.
+        let peaks = [preds[n - 1], preds[0]];
+        m.assign(&peaks, &preds, &elig, 0.001, &mut assign);
+        assert_eq!(m.cand.capacity(), cap, "scratch reallocated");
+        assert_eq!(assign[0], 1);
+        assert!(assign[MAX_TRACKS..].iter().all(|&a| a == NO_PEAK));
     }
 }
