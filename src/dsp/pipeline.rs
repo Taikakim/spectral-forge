@@ -174,6 +174,11 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// The FFT size this pipeline was built with (fixed until the next `Pipeline::new`).
+    pub fn fft_size(&self) -> usize {
+        self.fft_size
+    }
+
     pub fn new(
         sample_rate: f32,
         num_channels: usize,

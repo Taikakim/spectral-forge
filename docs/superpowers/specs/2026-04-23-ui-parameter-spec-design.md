@@ -513,7 +513,8 @@ The `tests/curve_calibration_matrix.rs` test verifies offset_fn endpoints (v=±1
 
 ## 10. Partial overlay (stage 1 of the partial tracker)
 
-> **Status: APPROVED 2026-11-24 (Kim).** Values marked *(proposal)* are approved starting points,
+> **Status: APPROVED 2026-11-24 (Kim); marker smoothing and minimum age (§10.1) approved
+> 2026-12-03 after the Bitwig review.** Values marked *(proposal)* are approved starting points,
 > tunable by eye after Kim tries the overlay; everything else is the intended behaviour. Design background:
 > [`2026-11-22-partial-tracker-design.md`](2026-11-22-partial-tracker-design.md) §7.
 
@@ -535,6 +536,19 @@ line are drawn, and when it is off nothing on screen differs from today.
   or when `amp_db` is below the display's dB floor (`db_min`). Markers are omitted there, not
   pinned to the border. This deliberately differs from §3.4 (curves and nodes are pinned). At high
   sample rates markers follow the axis past 20 kHz up to Nyquist, as the §3 X-axis does.
+- **Smoothed display, not raw hops.** Raw positions jump every hop and short-lived tracks blink,
+  which is unreadable. Markers therefore show a per-track display smoothing of the tracker output
+  (GUI-side only; the tracker, `ctx.partials` and the trail are unchanged):
+  - **Glide:** per track id, `log2(freq_hz)` and `amp_db` follow the raw values through a one-pole
+    smoother with time constant `theme::PARTIAL_SMOOTH_TAU_S` *(proposal 0.08 s)*, stepped once per
+    hop with `a = 1 - exp(-hop_s / tau)`, `hop_s = (fft_size / 4) / sample_rate`. A track's first
+    hop starts at its raw values.
+  - **Minimum age:** a track's marker is drawn only once it has existed for at least
+    `theme::PARTIAL_MIN_AGE_S` *(proposal 0.1 s)*: `(hop - first_hop) * hop_s >= min_age`.
+  - **Continuity:** a track's smoothing state survives only while its id is in every consecutive
+    hop. An id missing for a hop, a hop gap, a FFT-size or sample-rate change, or any trail clear
+    (§10.2) restarts it (raw values, age 0).
+  - The omit rules above apply to the smoothed position.
 - **Markers show their own source, not the spectrum line.** The spectrum line stays the
   peak-held maximum over channels. A marker is one source at one hop, so it usually sits at or
   below that line, and with a sidechain source it is unrelated to it. This is not a bug.
@@ -575,12 +589,13 @@ line are drawn, and when it is off nothing on screen differs from today.
 ### 10.4 Hover
 
 - Marker hover applies only when the cursor is inside `curve_rect`, within `PARTIAL_HIT_RADIUS`
-  *(proposal 6 px, scaled)* of a marker, and **not** over a curve-node hit target (the node's
+  *(proposal 10 px, scaled; was 6 px before 2026-12-03)* of a drawn (smoothed, old-enough) marker, and **not** over a curve-node hit target (the node's
   interact rect) and not while a node is being dragged. Node editing is identical with the overlay
   on or off; the overlay never claims clicks or drags.
 - If several markers are in range, the nearest wins.
 - Text, one line: `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dBFS · id {id} · {state}"`,
-  e.g. `440.0 Hz · A4 +0 c · -12.0 dBFS · id 17 · active`. `note` is the nearest equal-tempered
+  e.g. `440.0 Hz · A4 +0 c · -12.0 dBFS · id 17 · active`. Frequency and level are the
+  marker's smoothed values (what is drawn); id and state are the newest hop's. `note` is the nearest equal-tempered
   semitone (sharps, `C#`), `oct` uses the scientific numbering where A4 = 440 Hz, `cents` is the
   signed offset from that semitone (-50..+50, rounded), `state` is lowercase
   (`born`, `active`, `coasting`, `dying`). Minus signs are ASCII `-`.
@@ -632,7 +647,9 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_LINE_WIDTH` | 1.0 px | marker outline and trail line stroke |
 | `PARTIAL_ALPHA` | 0.55 | overall opacity of overlay strokes |
 | `PARTIAL_DASH_ON_PX` / `PARTIAL_DASH_OFF_PX` | 4.0 / 3.0 px | Coasting dash pattern |
-| `PARTIAL_HIT_RADIUS` | 6.0 px | marker hover radius |
+| `PARTIAL_HIT_RADIUS` | 10.0 px | marker hover radius |
+| `PARTIAL_SMOOTH_TAU_S` | 0.08 s | marker glide time constant |
+| `PARTIAL_MIN_AGE_S` | 0.1 s | marker minimum track age |
 | `PARTIAL_L_MIN` / `PARTIAL_L_MAX` | 0.45 / 0.72 | OKLCH lightness ramp |
 | `PARTIAL_C_MIN` / `PARTIAL_C_MAX` | 0.04 / 0.14 | OKLCH chroma ramp |
 

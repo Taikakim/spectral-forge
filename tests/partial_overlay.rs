@@ -148,7 +148,9 @@ fn theme_constants_match_spec_10_6() {
     assert_eq!(theme::PARTIAL_ALPHA, 0.55);
     assert_eq!(theme::PARTIAL_DASH_ON_PX, 4.0);
     assert_eq!(theme::PARTIAL_DASH_OFF_PX, 3.0);
-    assert_eq!(theme::PARTIAL_HIT_RADIUS, 6.0);
+    assert_eq!(theme::PARTIAL_HIT_RADIUS, 10.0);
+    assert_eq!(theme::PARTIAL_SMOOTH_TAU_S, 0.08);
+    assert_eq!(theme::PARTIAL_MIN_AGE_S, 0.1);
     assert_eq!(theme::PARTIAL_L_MIN, 0.45);
     assert_eq!(theme::PARTIAL_L_MAX, 0.72);
     assert_eq!(theme::PARTIAL_C_MIN, 0.04);
@@ -538,5 +540,155 @@ mod task8 {
         sh.overlay_tx.push(frame(5, 48_000.0, 2048, &[1])).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::MidSide);
         assert_eq!(gui.trail.len(), 1);
+    }
+}
+
+// Marker display smoothing and minimum age (UI spec §10.1, approved 2026-12-03).
+mod smoothing {
+    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
+    use spectral_forge::editor::partial_overlay::MarkerSmoother;
+    use spectral_forge::editor::theme;
+
+    const SR: f32 = 48_000.0;
+    const FFT: u32 = 2048;
+
+    fn hop_s(fft: u32) -> f32 {
+        (fft / 4) as f32 / SR
+    }
+
+    fn frame(hop: u64, fft: u32, tracks: &[(u32, f32, f32)]) -> OverlayFrame {
+        let mut f = OverlayFrame::EMPTY;
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = fft;
+        f.count = tracks.len() as u16;
+        for (i, &(id, freq_hz, amp_db)) in tracks.iter().enumerate() {
+            f.tracks[i] = CompactPartial { id, freq_hz, amp_db, state: PartialState::Active };
+        }
+        f
+    }
+
+    fn get(sm: &MarkerSmoother, id: u32) -> Option<CompactPartial> {
+        sm.visible().find(|p| p.id == id)
+    }
+
+    /// Hops until a track first counts as old enough.
+    fn min_age_hops() -> u64 {
+        (theme::PARTIAL_MIN_AGE_S / hop_s(FFT)).ceil() as u64
+    }
+
+    #[test]
+    fn glide_follows_one_pole_in_log_freq_and_db() {
+        let mut sm = MarkerSmoother::new();
+        let mut hop = 1;
+        while hop <= 40 {
+            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
+            hop += 1;
+        }
+        let p = get(&sm, 1).expect("steady track is visible");
+        assert!((p.freq_hz - 440.0).abs() < 1e-3);
+        sm.push(&frame(hop, FFT, &[(1, 880.0, -40.0)]));
+        let a = 1.0 - (-hop_s(FFT) / theme::PARTIAL_SMOOTH_TAU_S).exp();
+        let p = get(&sm, 1).unwrap();
+        let want_f = 2f32.powf(440f32.log2() + a);
+        assert!((p.freq_hz - want_f).abs() / want_f < 1e-4, "freq {} want {want_f}", p.freq_hz);
+        assert!((p.amp_db - (-20.0 - 20.0 * a)).abs() < 1e-3, "amp {}", p.amp_db);
+        // About 13 time constants later it has arrived.
+        for _ in 0..100 {
+            hop += 1;
+            sm.push(&frame(hop, FFT, &[(1, 880.0, -40.0)]));
+        }
+        let p = get(&sm, 1).unwrap();
+        assert!((p.freq_hz - 880.0).abs() < 0.5, "freq {}", p.freq_hz);
+        assert!((p.amp_db + 40.0).abs() < 0.05, "amp {}", p.amp_db);
+    }
+
+    #[test]
+    fn young_tracks_are_hidden_until_min_age() {
+        let mut sm = MarkerSmoother::new();
+        let k = min_age_hops();
+        for i in 0..k {
+            sm.push(&frame(1 + i, FFT, &[(7, 1000.0, -10.0)]));
+            assert!(get(&sm, 7).is_none(), "visible after {} hops", i);
+        }
+        sm.push(&frame(1 + k, FFT, &[(7, 1000.0, -10.0)]));
+        assert!(get(&sm, 7).is_some());
+    }
+
+    #[test]
+    fn missing_id_restarts_the_track() {
+        let mut sm = MarkerSmoother::new();
+        for hop in 1..=30 {
+            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0), (2, 2000.0, -30.0)]));
+        }
+        sm.push(&frame(31, FFT, &[(2, 2000.0, -30.0)]));
+        sm.push(&frame(32, FFT, &[(1, 880.0, -20.0), (2, 2000.0, -30.0)]));
+        assert!(get(&sm, 1).is_none(), "restarted track is young again");
+        assert!(get(&sm, 2).is_some(), "uninterrupted track unaffected");
+        for hop in 33..33 + min_age_hops() {
+            sm.push(&frame(hop, FFT, &[(1, 880.0, -20.0)]));
+        }
+        let p = get(&sm, 1).unwrap();
+        assert!((p.freq_hz - 880.0).abs() < 1e-2, "restart begins at raw value, got {}", p.freq_hz);
+    }
+
+    #[test]
+    fn hop_gap_and_format_change_restart_everything() {
+        let mut sm = MarkerSmoother::new();
+        for hop in 1..=30 {
+            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
+        }
+        sm.push(&frame(35, FFT, &[(1, 440.0, -20.0)]));
+        assert!(get(&sm, 1).is_none(), "hop gap");
+        for hop in 36..=70 {
+            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
+        }
+        assert!(get(&sm, 1).is_some());
+        sm.push(&frame(71, 4096, &[(1, 440.0, -20.0)]));
+        assert!(get(&sm, 1).is_none(), "FFT size change");
+        assert_eq!(sm.sample_rate(), Some(SR));
+    }
+
+    #[test]
+    fn clear_empties() {
+        let mut sm = MarkerSmoother::new();
+        for hop in 1..=30 {
+            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
+        }
+        sm.clear();
+        assert_eq!(sm.visible().count(), 0);
+        assert_eq!(sm.sample_rate(), None);
+    }
+
+    #[test]
+    fn state_and_id_come_from_the_newest_hop() {
+        let mut sm = MarkerSmoother::new();
+        for hop in 1..=30 {
+            sm.push(&frame(hop, FFT, &[(3, 440.0, -20.0)]));
+        }
+        let mut f = frame(31, FFT, &[(3, 440.0, -20.0)]);
+        f.tracks[0].state = PartialState::Coasting;
+        sm.push(&f);
+        assert_eq!(get(&sm, 3).unwrap().state, PartialState::Coasting);
+    }
+
+    #[test]
+    fn overlay_gui_feeds_and_clears_the_smoother() {
+        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+        use spectral_forge::dsp::partial_tracker::OverlaySource;
+        use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};
+        use spectral_forge::params::StereoLink;
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::Main0 as u8, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..=30 {
+            sh.overlay_tx.push(frame(hop, FFT, &[(1, 440.0, -20.0)])).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.smoother.visible().count(), 1);
+        gui.update(&h, &mut s, StereoLink::MidSide);
+        assert_eq!(gui.smoother.visible().count(), 0, "a trail clear also clears the smoother");
     }
 }

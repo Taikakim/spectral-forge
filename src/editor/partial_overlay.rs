@@ -321,24 +321,123 @@ fn marker_pos(p: &CompactPartial, rect: Rect, inner: Rect, axis_max: f32, db_min
     Some(pos2(x, db_y(p.amp_db, db_min, db_max, inner)))
 }
 
-/// Fills `out` (cleared first, capacity reused) with the visible markers of `frame`.
+/// Fills `out` (cleared first, capacity reused) with the drawn markers: the smoothed,
+/// old-enough tracks of `markers` that land on the axes. UI spec §10.1.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 pub fn collect_markers(
     rect: Rect,
-    frame: &OverlayFrame,
+    markers: &MarkerSmoother,
     db_min: f32,
     db_max: f32,
     scale: f32,
     out: &mut Vec<(Pos2, CompactPartial)>,
 ) {
     out.clear();
+    let Some(sr) = markers.sample_rate() else { return };
     let inner = db_inner_rect(rect, scale);
-    let axis_max = axis_max_hz(frame.sample_rate);
-    for p in &frame.tracks[..(frame.count as usize).min(MAX_TRACKS)] {
-        if let Some(pos) = marker_pos(p, rect, inner, axis_max, db_min, db_max) {
-            out.push((pos, *p));
+    let axis_max = axis_max_hz(sr);
+    for p in markers.visible() {
+        if let Some(pos) = marker_pos(&p, rect, inner, axis_max, db_min, db_max) {
+            out.push((pos, p));
         }
+    }
+}
+
+// ─── Marker smoothing ────────────────────────────────────────────────────────
+
+/// One track's display state: smoothed `log2(freq_hz)` and `amp_db`, the hop it was first
+/// seen at, and its newest raw partial (for id and state).
+#[derive(Clone, Copy)]
+struct SmoothedTrack {
+    log2_f: f32,
+    amp_db: f32,
+    first_hop: u64,
+    newest: CompactPartial,
+}
+
+/// GUI-side marker smoothing (UI spec §10.1): a one-pole glide per track id in log
+/// frequency and dB (`PARTIAL_SMOOTH_TAU_S`), and a minimum track age before a marker is
+/// drawn (`PARTIAL_MIN_AGE_S`). A track's state survives only while its id is present in
+/// every consecutive hop; an absent id, a hop gap or a format change restarts it. Display
+/// only: the tracker, `ctx.partials` and the trail never see these values.
+pub struct MarkerSmoother {
+    /// Sorted by id.
+    cur: Vec<SmoothedTrack>,
+    next: Vec<SmoothedTrack>,
+    /// (hop, sample_rate, fft_size) of the newest frame.
+    meta: Option<(u64, f32, u32)>,
+}
+
+impl Default for MarkerSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MarkerSmoother {
+    pub fn new() -> Self {
+        Self { cur: Vec::with_capacity(MAX_TRACKS), next: Vec::with_capacity(MAX_TRACKS), meta: None }
+    }
+
+    pub fn clear(&mut self) {
+        self.cur.clear();
+        self.meta = None;
+    }
+
+    /// Sample rate of the newest frame, `None` when empty.
+    pub fn sample_rate(&self) -> Option<f32> {
+        self.meta.map(|m| m.1)
+    }
+
+    fn hop_s(&self) -> f32 {
+        self.meta.map_or(1.0, |(_, sr, fft)| (fft / 4).max(1) as f32 / sr.max(1.0))
+    }
+
+    /// Steps every track by one hop. Partials with a non-positive or non-finite frequency or
+    /// a non-finite level are skipped (they are never drawn).
+    pub fn push(&mut self, f: &OverlayFrame) {
+        let continues = self
+            .meta
+            .is_some_and(|(hop, sr, fft)| sr == f.sample_rate && fft == f.fft_size && f.hop == hop.wrapping_add(1));
+        if !continues {
+            self.cur.clear();
+        }
+        self.meta = Some((f.hop, f.sample_rate, f.fft_size));
+        let a = 1.0 - (-self.hop_s() / th::PARTIAL_SMOOTH_TAU_S).exp();
+        self.next.clear();
+        for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
+            if !(p.freq_hz > 0.0 && p.freq_hz.is_finite() && p.amp_db.is_finite()) {
+                continue;
+            }
+            let lf = p.freq_hz.log2();
+            let t = match self.cur.binary_search_by_key(&p.id, |e| e.newest.id) {
+                Ok(i) => {
+                    let e = self.cur[i];
+                    SmoothedTrack {
+                        log2_f: e.log2_f + a * (lf - e.log2_f),
+                        amp_db: e.amp_db + a * (p.amp_db - e.amp_db),
+                        first_hop: e.first_hop,
+                        newest: *p,
+                    }
+                }
+                Err(_) => SmoothedTrack { log2_f: lf, amp_db: p.amp_db, first_hop: f.hop, newest: *p },
+            };
+            self.next.push(t);
+        }
+        self.next.sort_unstable_by_key(|e| e.newest.id);
+        std::mem::swap(&mut self.cur, &mut self.next);
+    }
+
+    /// The tracks old enough to draw, with smoothed `freq_hz` and `amp_db` and the newest
+    /// hop's id and state.
+    pub fn visible(&self) -> impl Iterator<Item = CompactPartial> + '_ {
+        let hop = self.meta.map_or(0, |m| m.0);
+        let hop_s = self.hop_s();
+        self.cur
+            .iter()
+            .filter(move |e| hop.saturating_sub(e.first_hop) as f32 * hop_s >= th::PARTIAL_MIN_AGE_S)
+            .map(|e| CompactPartial { freq_hz: e.log2_f.exp2(), amp_db: e.amp_db, ..e.newest })
     }
 }
 
@@ -386,14 +485,15 @@ pub fn hit_test_marker(cursor: Pos2, markers: &[(Pos2, CompactPartial)], radius:
 // ─── Painting ────────────────────────────────────────────────────────────────
 
 /// Paints the trail strip (bottom `PARTIAL_TRAIL_FRAC` of `rect`) and one outline marker
-/// per live partial of `latest`. Draws no background, border or axis. UI spec §10.1–§10.3.
+/// per drawn (smoothed, old-enough) track of `markers`. Draws no background, border or
+/// axis. UI spec §10.1–§10.3.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 pub fn paint_partial_overlay(
     painter: &Painter,
     rect: Rect,
     trail: &TrailHistory,
-    latest: Option<&OverlayFrame>,
+    markers: &MarkerSmoother,
     settings: &PartialsOverlaySettings,
     db_min: f32,
     db_max: f32,
@@ -401,18 +501,18 @@ pub fn paint_partial_overlay(
     let scale = painter.ctx().pixels_per_point();
     let hue = settings.hue();
     paint_trail(painter, rect, trail, hue, db_min, db_max, scale);
-    let Some(f) = latest else { return };
+    let Some((hop, sr, fft)) = markers.meta else { return };
     let inner = db_inner_rect(rect, scale);
-    let axis_max = axis_max_hz(f.sample_rate);
+    let axis_max = axis_max_hz(sr);
     let radius = th::scaled(th::PARTIAL_MARKER_RADIUS, scale);
     let width = th::scaled_stroke(th::PARTIAL_LINE_WIDTH, scale);
     // Markers share their trail's colour, including the Born/Dying ramp of the newest hop.
     let newest = trail
         .latest()
-        .filter(|l| l.hop == f.hop && l.fft_size == f.fft_size)
+        .filter(|l| l.hop == hop && l.fft_size == fft)
         .map(|_| trail.slot(trail.len - 1));
-    for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
-        let Some(pos) = marker_pos(p, rect, inner, axis_max, db_min, db_max) else { continue };
+    for p in markers.visible() {
+        let Some(pos) = marker_pos(&p, rect, inner, axis_max, db_min, db_max) else { continue };
         let alpha = newest
             .and_then(|s| trail.find(s, p.id).map(|i| point_alpha(p.state, trail.runs[s][i])))
             .unwrap_or(1.0);
@@ -606,6 +706,8 @@ fn paint_dashed_segment(painter: &Painter, p0: Pos2, p1: Pos2, origin_y: f32, on
 /// marker buffer and the last-written atomics; nothing here is persisted.
 pub struct OverlayGui {
     pub trail: TrailHistory,
+    /// Smoothed marker state (UI spec §10.1); fed and cleared together with `trail`.
+    pub smoother: MarkerSmoother,
     markers: Vec<(Pos2, CompactPartial)>,
     was_enabled: bool,
     just_opened: bool,
@@ -628,6 +730,7 @@ impl OverlayGui {
     pub fn new() -> Self {
         Self {
             trail: TrailHistory::new(),
+            smoother: MarkerSmoother::new(),
             markers: Vec::with_capacity(MAX_TRACKS),
             was_enabled: false,
             just_opened: true,
@@ -684,6 +787,7 @@ impl OverlayGui {
         self.last_key = Some(key);
         if reset {
             self.trail.clear();
+            self.smoother.clear();
         }
         h.overlay_heartbeat.fetch_add(1, Relaxed);
         if let Some(mut rx) = h.overlay_rx.try_lock() {
@@ -693,6 +797,7 @@ impl OverlayGui {
                 let matches = f.source == key.0 && (!src.is_sidechain() || f.sc_mode == s.sc_mode);
                 if !reset && matches {
                     self.trail.push(&f);
+                    self.smoother.push(&f);
                 }
             }
         }
@@ -707,8 +812,7 @@ impl OverlayGui {
         if self.row_rect.is_some_and(|r| r.contains(cursor)) || self.tune_rect.is_some_and(|r| r.contains(cursor)) {
             return None;
         }
-        let latest = self.trail.latest()?;
-        collect_markers(rect, latest, db_min, db_max, scale, &mut self.markers);
+        collect_markers(rect, &self.smoother, db_min, db_max, scale, &mut self.markers);
         hit_test_marker(cursor, &self.markers, th::scaled(th::PARTIAL_HIT_RADIUS, scale))
     }
 

@@ -514,7 +514,7 @@ pub fn create_editor(
                     overlay_gui.update(&overlay, &mut ov_settings, params.stereo_link.value());
                     if ov_settings.enabled {
                         crate::editor::partial_overlay::paint_partial_overlay(
-                            ui.painter(), curve_rect, &overlay_gui.trail, overlay_gui.trail.latest(),
+                            ui.painter(), curve_rect, &overlay_gui.trail, &overlay_gui.smoother,
                             &ov_settings, db_min, db_max,
                         );
                     }

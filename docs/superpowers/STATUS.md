@@ -71,6 +71,7 @@ but if the two disagree, this index wins.
 | 2026-05-07-stabilization-sweep-bc.md | IMPLEMENTED | Sub-projects B+C: module-switch state reset, inline PAST modes, `natural_at_max` default offsets, off-rect node indicator. |
 | 2026-05-09-prototyping-exposable-scalars.md | IMPLEMENTED | Tasks 0–6 landed (`e1357aa` … `5903fbf`): Contrast THRESHOLD bypass floor + Temporal/Tilt modes, Life/Kinetics/Circuit/Modulate scalars (dev-build-gated UI), PhaseSmear `PHASE_RANGE` curve. The plan's final full-regression/bundle step was not re-verified when this row was written. |
 | 2026-11-22-partial-tracker-stage1.md | IMPLEMENTED (stage 1) | Causal partial tracker (`dsp::partial_tracker`: greedy matcher, Kalman, IF-based sub-bin frequency), pipeline integration (`ctx.partials` / `ctx.sc_partials`, lazy gate), sidechain tracking, live overlay with dev tuning. Done 2026-11-24, awaiting Kim's review of the overlay on real material. Stages 2–3 (Hungarian matcher, SMR pruning, noisiness) not started: outlines only, detailed plans come after the review. Benchmark passes the ≤ 0.5 %-of-a-core-per-channel p99 budget after the 2026-12-01 speed-up (spec §8). |
+| 2026-12-09-tracker-stage2-calm-notes.md | APPROVED (not started) | 16 tasks: Calm knob (1–3), churn measurement and continuity fixes incl. Hungarian and masking (4–10), note layer and Notes view (11–15), docs (16). Implements `specs/2026-12-09-tracker-stage2-calm-notes-design.md`. |
 
 ## Design specs (`docs/superpowers/specs/`)
 
@@ -100,6 +101,7 @@ but if the two disagree, this index wins.
 | 2026-05-07-stabilization-sweep-bc-design.md | IMPLEMENTED | Sub-projects B+C design. |
 | 2026-05-09-prototyping-exposable-scalars-design.md | IMPLEMENTED | Per-module scalar structs with `safe_default()` bit-identical to prior behaviour (§8 invariant). |
 | 2026-11-22-partial-tracker-design.md | IMPLEMENTED (stage 1) | Causal partial tracker + track overlay. Stage 1 implemented 2026-11-24 (paired with the stage-1 plan), awaiting Kim's overlay review; stages 2–3 not started. §8 holds the measured benchmark. |
+| 2026-12-09-tracker-stage2-calm-notes-design.md | APPROVED | Stage 2 after Kim's overlay review: one adaptive Calm knob (display), churn diagnosis and continuity fixes plus Hungarian/masking, and a note layer (harmonic series linked into notes, `ctx.notes`, Notes view). Revises the stage-1 spec's §5 stage 2–3 outline. Approved 2026-12-09; plan pending. |
 
 ---
 

@@ -260,6 +260,16 @@ impl Plugin for SpectralForge {
                     _ => {}
                 }
             }
+            // The FFT size is applied only in initialize(): rebuilding the STFT at another size
+            // allocates, which the audio thread must not do. When the selector no longer matches
+            // the running pipeline, report the new size as latency. nih-plug forwards that to the
+            // host off the audio thread (lock-free task queue) and, while processing, asks it to
+            // restart the plugin (CLAP request_restart), so initialize() rebuilds at the new size.
+            // The call is a no-op once the reported latency already matches.
+            let wanted_fft = params::fft_size_from_choice(self.params.fft_size.value());
+            if wanted_fft != pipeline.fft_size() {
+                ctx.set_latency_samples(wanted_fft as u32);
+            }
             pipeline.process(buffer, aux, shared, &self.params, ctx.transport());
         }
         ProcessStatus::Normal

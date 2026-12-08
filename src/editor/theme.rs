@@ -249,7 +249,11 @@ pub const PARTIAL_DASH_ON_PX:    f32 = 4.0;
 /// Coasting gap length, px. UI spec §10.2 / §10.6.
 pub const PARTIAL_DASH_OFF_PX:   f32 = 3.0;
 /// Marker hover radius, px. UI spec §10.4 / §10.6.
-pub const PARTIAL_HIT_RADIUS:    f32 = 6.0;
+pub const PARTIAL_HIT_RADIUS:    f32 = 10.0;
+/// Marker glide time constant (log-frequency and dB one-pole), seconds. UI spec §10.1 / §10.6.
+pub const PARTIAL_SMOOTH_TAU_S:  f32 = 0.08;
+/// A track's marker is drawn only once the track is at least this old, seconds. UI spec §10.1 / §10.6.
+pub const PARTIAL_MIN_AGE_S:     f32 = 0.1;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
 pub const PARTIAL_L_MIN:         f32 = 0.45;
 /// OKLCH lightness at the loudest level. UI spec §10.3 / §10.6.

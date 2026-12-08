@@ -1,0 +1,265 @@
+# Partial tracker stage 2: Calm display, track continuity, note layer — design
+
+**Status:** APPROVED 2026-12-09 (Kim), not yet implemented · **Date:** 2026-12-09
+**Builds on:** [`2026-11-22-partial-tracker-design.md`](2026-11-22-partial-tracker-design.md) (stage 1,
+implemented; its §5 stage 2–3 outline is revised here). Display behaviour lands in the UI spec
+[`2026-04-23-ui-parameter-spec-design.md`](2026-04-23-ui-parameter-spec-design.md) §10 once this is
+approved; that spec stays authoritative.
+**Patents:** see §8.
+
+## 1. Intent and why
+
+Kim reviewed the stage-1 overlay in Bitwig (2026-12-03 … 12-09). The markers change too fast to
+read, even with the 80 ms glide and 100 ms minimum age added on 2026-12-03. Kim wants:
+
+- markers with inertia that settle in about a 1/32 note, ideally **adaptive, under one knob**;
+- transient noise filtered out;
+- for polyphonic material, a way to find **credible harmonic series** and to **follow continuous
+  notes** over time. Following separate instruments (voices) would be great but is optional.
+
+**Measured cause (2026-12-09).** `examples/track_stats.rs` ran the stage-1 tracker over two of
+Kim's bounces (44.1 kHz, mono sum, default Tune):
+
+| N = 2048 | Saw lead (filtered, legato portamento, 6.3 s) | SID-like backing (30.8 s) |
+|---|---|---|
+| Births per second | 189 | 549 |
+| Tracks per hop (mean) | 40 | 78 |
+| Median track life, all / loud (peak within 20 dB of the frame max) | 116 / 313 ms | 104 / 139 ms |
+| Tracks shorter than 100 ms | 44 % | 44 % |
+| Median per-hop pitch change | 4 cents | 5 cents |
+
+Pitch jitter is small. The motion Kim sees is **churn**: tracks ending and new ids starting. Per-id
+smoothing cannot hide that, because each new id starts from its raw position. The causes of the
+churn are not yet known (§4.1 measures them first). The clips stay on Kim's drive: only their
+numbers enter docs, and tests use synthetic stand-ins.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+1. **Calm** (display): one knob that makes the overlay readable, adaptive to how stable each track is.
+2. **Continuity** (tracker): far fewer births per second and longer-lived loud tracks on the two
+   yardstick clips, with no regression on the stage-1 test battery.
+3. **Notes** (new analysis): per hop, partials grouped into harmonic series, linked over time into
+   notes with a stable id; published as `ctx.notes` and drawn by the overlay.
+
+**Non-goals (this round)**
+- Voices (instrument lines across notes). Deferred until a module needs them on a mixed signal
+  (§7). Nothing here blocks adding them.
+- The Harmonic module itself. It gets its own design; this round only gives it its input.
+- Replacing `dsp/harmonic_groups.rs` (bin-peak groups used by Harmony). Possible later merge.
+- Stage 3 noisiness, beyond what §4.2 needs.
+
+**Anti-goals**
+- Calm or the note layer changing `ctx.partials` (modules must see the raw tracker).
+- Any allocation, lock or I/O on the audio thread; any new cost when nothing asks for notes.
+- A display that hides real musical events (a fast arpeggio must still show its notes).
+
+## 3. Approaches considered
+
+| Part | Option | Trade-off | Pick |
+|---|---|---|---|
+| Calm | A. Fixed glide plus separate Attack / Hold / Release / Settle controls | Kim's first sketch. Four knobs to balance; fixed glide lags portamento. | — |
+| | **B. One adaptive knob**: adaptive glide (1€ filter) plus evidence-based appear / hold / fade, all scaled by the knob | Kim asked for adaptive under one knob. Fewer knobs, follows glides, calms steady notes. | **Kim, 2026-12-09** |
+| | C. Only stronger minimum age | Hides churn without fixing anything; kills fast notes. | — |
+| Continuity | **A. Diagnose churn, then stage 2 as outlined** (causal Hungarian matcher, Bark-masking pruning) plus whatever the diagnosis adds | Evidence first; the outlined parts were already chosen. | **mine** |
+| | B. Just loosen the gate and lengthen coasting | Cheap, but trades churn for swaps and ghost tracks blind. | — |
+| Notes | **A. Note layer on the tracker's partials** | Partials already have ids, sub-bin pitch and continuity, so notes inherit stability. | **Kim, 2026-12-09** |
+| | B. Extend bin-peak `harmonic_groups.rs` | No partial identity; 4 groups, 16 harmonics; would duplicate the tracker. | — |
+| | C. Voices directly | Research-grade for mixes; the plugin usually sits on one instrument's track. | deferred |
+
+## 4. Design
+
+### 4.1 Continuity: tracker stage 2
+
+**Step 0: measure the churn causes.** Extend `examples/track_stats.rs` (kept in the repo as the
+stage-2 yardstick) to record, per track: why it ended (below threshold / no peak in gate after
+coasting / matched elsewhere), and per birth whether a track died within ±2 hops and ±1 semitone
+(a likely break of one track). Run it on both clips at N = 1024 / 2048 / 4096 and record the table
+in this spec. The fixes below are prioritised by that table.
+
+**Then, as outlined in the stage-1 spec §5** (unchanged unless the measurement says otherwise):
+- Causal Hungarian assignment (Neri & Depalle, DAFx 2018) per connected component of the gate
+  graph, greedy fallback above a size cap.
+- Bark signal-to-mask pruning before matching, with hysteresis (+2 / −4 dB), replacing the plain
+  relative threshold. This targets the quiet chatter.
+- Candidate additions, each only if the measurement shows its cause:
+  - **Re-join:** a birth within `rejoin_hops` *(proposal 3)* of a death, within the death's
+    predicted trajectory (gate widened by the elapsed hops), takes over the dead id.
+  - **Level-aware death:** a track whose level is dropping smoothly (filter sweep) coasts longer.
+  - **Gate on the Kalman prediction's uncertainty** instead of a fixed relative gate.
+- Live A/B switch in the Tune panel: simple / full matcher, threshold / masking pruning.
+
+**Acceptance** *(proposals, ruled by Kim after Step 0)*: on both clips at N = 2048, births per
+second at most half of the table in §1 and loud-track median life at least doubled; stage-1 swap and
+chatter bounds still pass; synthetic stand-ins (§6) pin the gains in CI; p99 still within 0.5 % of a
+core per channel.
+
+### 4.2 Calm (display only)
+
+One Tune-panel knob, **Calm**, in tempo-synced note values from 1/128 to 1/4 *(default 1/32)*,
+shown as e.g. `1/32`. With no host tempo it maps to ms at 120 BPM (1/32 = 62.5 ms) and shows ms.
+Its value `T` (seconds) sets everything below. `T` reaches the GUI through a new `host_bpm` atomic
+in `SharedState`, written by the audio thread from `transport.tempo` each block.
+
+- **Adaptive glide** (1€ filter, Casiez et al. 2012) per track id, stepped once per hop, on
+  `log2(freq)` (octaves) and on `amp_db`. Cutoff `fc = fc_min + beta * |d/dt|` of the filtered
+  derivative, `fc_min = 3 / (2π T)` so a steady value settles to ~95 % in about `T`. `beta` is
+  fixed per quantity in `theme.rs`. *(Amended 2026-12-09 while planning: the original target of
+  ≤ ~20 cents of lag on a 1-octave portamento in 100 ms is unreachable at hop rate, because a 12 000
+  cents/s glide would need a cutoff above the ~43 Hz hop Nyquist. The pinned bound is now: at most
+  half the lag of a plain one-pole at `fc_min`, and within 20 cents of the target by 2 `T` after the
+  glide ends.)* Replaces the fixed 80 ms one-pole from 2026-12-03.
+- **Appear by evidence.** Each track accumulates evidence per hop:
+  `e += hop_s * w(level)`, where `w` is 1 at 20 dB or more above the tracker's threshold, falling
+  linearly to 0.25 at the threshold. The marker appears once `e >= T`. A loud stable partial shows
+  after about `T`; a faint one needs up to 4 `T`. This replaces the fixed 100 ms minimum age.
+- **Hold and fade.** After its track ends, a marker stays at its last smoothed position for `T`,
+  then fades out over `T`. A new track within the hold window and within 50 cents takes over the
+  held marker (no blink). Display-only re-join; the tracker's ids stay as they are.
+- **Unchanged:** the trail strip keeps raw tracker data. Hover reads the drawn markers.
+
+### 4.3 Notes (new analysis)
+
+Runs per channel after the tracker, on its `Partial`s, only when gated (§5).
+
+**Per hop, find harmonic series**
+- **Candidates:** each partial above 30 Hz proposes f0 = f/h for h = 1..`MAX_SUBHARMONIC` *(4)*,
+  within 30 Hz … 5 kHz.
+- **Score** a candidate f0 by the partials it explains: partial k counts as harmonic h when
+  `|1200·log2(f_k / (h·f0))| <= tol` *(proposal ±30 cents, absorbing piano-like stretch)*.
+  - Score = number of matched harmonics, weighted by level;
+  - plus an evenness term: matched harmonics should be consecutive from low h;
+  - minus a penalty for strong unexplained partials between matched harmonics (guards against
+    octave and fifth errors).
+  - Exact weights are left to the builder, documented in code.
+- **Accept** a series with at least 3 matched harmonics, at least 2 of them among h = 1..4. The
+  fundamental need not be present (missing-fundamental basses still count).
+- **Select** greedily by score. A partial belongs to at most one series, except a partial within
+  tolerance of two accepted series' harmonics, which is shared and marked shared.
+- **Limits:** at most `MAX_NOTES` *(16)* series per hop, 32 harmonics each.
+
+**Over time, link series into notes**
+- **Membership overlap first.** A series continues an existing note when they share partial ids
+  carrying at least half of the note's level. Because partial ids are stable, this keeps a note
+  alive while upper harmonics churn.
+- **Otherwise pitch and timbre:**
+  - **Pitch:** the f0 lies within a gate of the note's Kalman-predicted f0, so a portamento is one
+    note.
+  - **Timbre:** the harmonic profile (levels of h = 1..16 in dB relative to the strongest) is
+    within a distance of the note's slowly updated average profile (time constant ~0.5 s). A
+    filter sweep stays one note; a jump to a different sound does not.
+  - Two series competing for one note go to the better combined pitch and timbre cost (greedy;
+    a Hungarian matcher is unnecessary at 16 notes).
+- **Births, deaths and coasting** mirror the partial tracker: hysteresis, a short coast, a fade.
+- **A legato step** to a new pitch (outside the pitch gate) is a new note. Linking notes into
+  lines is the deferred voice layer.
+
+**Output** (fixed capacity, no allocation): `ctx.notes: Option<&[Note]>` and `ctx.sc_notes`.
+
+```rust
+pub struct Note {
+    pub id: u32,              // stable for the note's life, per channel
+    pub f0_hz: f32,           // smoothed by the note's Kalman filter
+    pub level_db: f32,        // power sum of member partials, dBFS
+    pub harmonic_count: u8,   // matched harmonics this hop
+    pub members: [u32; 32],   // partial ids, index h-1 (0 = absent)
+    pub profile: [f32; 16],   // averaged harmonic profile, dB rel. strongest
+    pub confidence: f32,      // 0..1 from score and age
+    pub age: u32,             // hops
+    pub state: PartialState,  // Born / Active / Coasting / Dying, reused
+}
+```
+
+### 4.4 Overlay changes (become UI spec §10 additions on approval)
+
+- **View** `[Partials | Notes]` in the controls row, next to Hue. Partials is today's view plus
+  Calm. **Notes** draws:
+  - one larger outline marker per note at its f0 and level;
+  - small dots for its member partials in the note's colour;
+  - non-member partials hidden.
+- **Note colour:** the hue modes apply to the note (ID, or Pitch class of f0). Calm applies to note
+  markers the same way.
+- **Note hover:** `"{note}{oct} {cents:+} c · {f0:.1} Hz · {level:.1} dBFS · {n} harmonics · id {id} · {state}"`.
+- **Trail in Notes view:** one line per note at f0. No note boxes, no editing (see §8).
+- **Transport:** in Notes view the pipeline pushes note frames, not partial frames: a fixed-size
+  `OverlayNoteFrame` (hop, format, source, notes, plus each note's member partials' frequency and
+  level) into the existing ring. The ring item becomes an enum of the two frame kinds, and the
+  heartbeat and source rules are unchanged.
+- **Tune panel:** Calm knob; stage-2 A/B switches (matcher, pruning); note tolerance (cents) as a
+  dev control.
+
+## 5. Where it runs and cost
+
+- `ModuleSpec.needs_notes` (default false) implies `needs_partials`. Notes compute when any
+  active slot needs them or the overlay's Notes view is visible; the sidechain likewise. This is
+  the same gate style as partials, and the same reset rules.
+- Budget (p99, one core, per channel): tracker stays ≤ 0.5 %; note layer ≤ 0.2 % *(proposal)*,
+  measured by extending `tests/partial_tracker_bench.rs`.
+- Calm runs on the GUI thread only.
+
+## 6. Tests
+
+- **Synthetic stand-ins:**
+  - a filtered saw with legato portamento and a filter sweep;
+  - a fast pulse-wave arpeggio (SID-like);
+  - a three-note chord of mixed timbres with two voices crossing in pitch.
+- **Continuity:** births per second and loud-track life on the stand-ins, bounded by values
+  measured after the fix; existing stage-1 battery unchanged.
+- **Notes:**
+  - chord → 3 notes with correct f0 (±10 cents) and stable ids;
+  - portamento → 1 note;
+  - legato step → 2 notes;
+  - a filter sweep keeps the note;
+  - crossing voices keep their ids through the crossing (timbre);
+  - missing fundamental found;
+  - an octave pair is not merged into one note when both have their own odd harmonics.
+- **Calm:**
+  - the 1€ glide settles in about `T` on a step;
+  - a fast glide lags no more than the bound;
+  - evidence order: loud before faint;
+  - hold and take-over without a blink;
+  - knob ↔ tempo mapping including no tempo.
+- **Real-time:** no allocation in the note layer (`assert_no_alloc`); gate off costs nothing.
+- **Manual (Kim, Bitwig):** both clips through the overlay in both views at the default Calm.
+
+## 7. Later: voices
+
+Link notes into lines by register and timbre continuity across silences. It works in easy cases
+(bass / lead / pad) and is unreliable for crossing lines of similar timbre or chords from one
+instrument. Add it only when a module needs it on a mixed bus. `Note.profile` and ids are the
+inputs it would use.
+
+## 8. Patents
+
+Engineering screen, not legal advice. Report 10 / digest rules still apply (sidechain analysis
+from the sidechain alone). **Celemony US 8,022,286** (live to ~2029-06-15): claim 1 needs, together:
+event (transient) objects, note objects, associating them in time, per-note spectral portions
+resynthesised per note, and a monitor time/frequency display of note objects. **Kim decided
+2026-12-08** that continuous note tracking is wanted. This design tracks notes and shows them
+live, but has no transient event objects, no per-note separation or resynthesis, and no editable
+note objects. Any later design that adds per-note resynthesis **and** an editable note display
+must be screened first.
+
+## 9. Order of work (plans follow approval)
+
+1. **Calm** (small, GUI only, plus the `host_bpm` atomic): Kim sees an immediate difference.
+2. **Stage 2 continuity:** Step 0 measurement, then fixes by measured cause, then Hungarian /
+   masking.
+3. **Note layer** and the Notes view.
+4. Stage 3 noisiness only if notes still suffer from noise.
+
+## 10. My calls (check these)
+
+- Calm default 1/32 and range 1/128 … 1/4; ms fallback at 120 BPM.
+- Evidence weighting (1 to 0.25), hold = fade = `T`, 50-cent take-over.
+- Note limits: 16 notes, 32 harmonics, subharmonics up to 4, ±30 cents, ≥ 3 harmonics with ≥ 2
+  in h = 1..4, f0 30 Hz … 5 kHz.
+- Membership overlap before pitch / timbre linking; timbre average time constant ~0.5 s.
+- A legato step is a new note.
+- Notes view hides non-member partials.
+- Acceptance numbers in §4.1 and the 0.2 % note budget are proposals for Kim to rule.
+
+## 11. Left to the builder
+
+Score weights; timbre distance measure and threshold; 1€ `beta` values; the exact candidate
+pruning that keeps the note layer within budget; the measurement table format.
