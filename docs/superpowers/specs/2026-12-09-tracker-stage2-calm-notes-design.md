@@ -96,24 +96,40 @@ core per channel.
 
 **Step 0 results (2026-12-09)**
 
-Measured with `examples/track_stats.rs` on the two clips of §1 (saw lead = clip 1, SID backing =
-clip 2) using `PartialTracker::ended()` (end reasons) and `base_threshold_db()`. "Loud" = the track's
-level came within 20 dB of its frame's loudest partial at some hop. A death is a track that
-entered `Dying`; deaths by reason are percentages of deaths. A re-birth is a birth of a new id
-within +-2 hops of the dead track's last output hop and +-100 cents of its last frequency (each
-death counted once); "alt" anchors the same window at the hop the track turned `Dying` instead.
+Measured with `examples/track_stats.rs` on the two clips of §1 (both 44.1 kHz; saw lead = clip 1, SID
+backing = clip 2) using `PartialTracker::ended()` (end reasons) and `base_threshold_db()`. "Loud" =
+the track's level came within 20 dB of its frame's loudest partial at some hop. A death is a track
+that entered `Dying`; reason cells are counts, all deaths / loud deaths.
 
-| N | clip | births/s | deaths all / loud | Level / CoastExpired / Lost (loud) | re-births all / loud | alt re-births loud |
-|---|---|---|---|---|---|---|
-| 1024 | 1 | 184.1 | 1147 / 170 | 0 / 100 % / 0 | 38.5 % / 42.9 % | 53.5 % |
-| 1024 | 2 | 439.2 | 13544 / 3621 | 0 / 100 % / 0 | 46.0 % / 52.4 % | 53.8 % |
-| 1024 | both | | 14691 / 3791 | 0 / 100 % / 0 | 45.4 % / 51.9 % | 53.8 % |
-| 2048 | 1 | 189.4 | 1172 / 123 | 0 / 100 % / 0 | 36.0 % / 40.7 % | 49.6 % |
-| 2048 | 2 | 549.0 | 16915 / 2884 | 0 / 2883 / 1 | 36.3 % / 42.3 % | 46.9 % |
-| 2048 | both | | 18087 / 3007 | 0 / 3006 / 1 | 36.2 % / 42.2 % | 47.0 % |
-| 4096 | 1 | 226.8 | 1388 / 114 | 0 / 100 % / 0 | 40.6 % / 51.8 % | 50.0 % |
-| 4096 | 2 | 581.9 | 17904 / 2277 | 0 / 2264 / 13 | 59.3 % / 54.5 % | 50.4 % |
-| 4096 | both | | 19292 / 2391 | 0 / 2378 / 13 | 57.9 % / 54.3 % | 50.4 % |
+| N | clip | births/s | deaths all | deaths loud | Level (all / loud) | CoastExpired (all / loud) | Lost (all / loud) |
+|---|---|---|---|---|---|---|---|
+| 1024 | 1 | 184.1 | 1147 | 170 | 0 / 0 | 1147 / 170 | 0 / 0 |
+| 1024 | 2 | 439.2 | 13544 | 3621 | 0 / 0 | 13544 / 3621 | 0 / 0 |
+| 1024 | both |  | 14691 | 3791 | 0 / 0 | 14691 / 3791 | 0 / 0 |
+| 2048 | 1 | 189.4 | 1172 | 123 | 0 / 0 | 1172 / 123 | 0 / 0 |
+| 2048 | 2 | 549.0 | 16915 | 2884 | 0 / 0 | 16914 / 2883 | 1 / 1 |
+| 2048 | both |  | 18087 | 3007 | 0 / 0 | 18086 / 3006 | 1 / 1 |
+| 4096 | 1 | 226.8 | 1388 | 114 | 0 / 0 | 1388 / 114 | 0 / 0 |
+| 4096 | 2 | 581.9 | 17904 | 2277 | 0 / 0 | 17866 / 2264 | 38 / 13 |
+| 4096 | both |  | 19292 | 2391 | 0 / 0 | 19254 / 2378 | 38 / 13 |
+
+A re-birth is a birth of a new id within +-2 hops of the dead track's last output hop and +-100
+cents of its last frequency (each death counted once). Because that window is wide and clip 2 is
+dense (about 550 births/s at N = 2048), a **chance-level control** uses the same test with the
+window anchored 50 hops after the death's last hop. Deaths whose shifted window runs past the clip
+end are dropped from both rates. Rates in %, excess in percentage points (pp):
+
+| N | clip | loud deaths in control | loud rate (%) | loud control (%) | loud excess (pp) | all rate (%) | all control (%) | all excess (pp) |
+|---|---|---|---|---|---|---|---|---|
+| 1024 | 1 | 164 | 42.1 | 15.9 | 26.2 | 38.4 | 16.9 | 21.5 |
+| 1024 | 2 | 3621 | 52.4 | 23.1 | 29.2 | 46.0 | 25.7 | 20.3 |
+| 1024 | both | 3785 | 51.9 | 22.8 | 29.1 | 45.4 | 25.0 | 20.4 |
+| 2048 | 1 | 116 | 42.2 | 35.3 | 6.9 | 37.9 | 31.2 | 6.8 |
+| 2048 | 2 | 2884 | 42.3 | 39.9 | 2.4 | 36.3 | 43.3 | -7.0 |
+| 2048 | both | 3000 | 42.3 | 39.7 | 2.5 | 36.4 | 42.6 | -6.2 |
+| 4096 | 1 | 101 | 53.5 | 41.6 | 11.9 | 44.5 | 43.1 | 1.5 |
+| 4096 | 2 | 2277 | 54.5 | 58.8 | -4.4 | 59.3 | 64.0 | -4.7 |
+| 4096 | both | 2378 | 54.4 | 58.1 | -3.7 | 58.4 | 62.8 | -4.4 |
 
 Threshold jumps (`base_threshold_db` rose >= 6 dB over the lowest of the previous 3 hops):
 `Level` deaths are 0 at every N, so the specified measure is 0 of 0. As a supplementary
@@ -129,9 +145,12 @@ Essentially every death is therefore `CoastExpired` (all but 1 of 18087 at N = 2
 R3 true by construction and R2 vacuous as specified.
 
 **Selection rules, at N = 2048 from the summed counts of both clips** (per-clip in brackets, clip 1 / clip 2):
-- **R1, re-join (Task 5): MET (42.2 %)**: loud re-births 1269 of 3007 loud deaths [40.7 % / 42.3 %].
-- **R2, threshold smoothing (Task 6): NOT MET (0.0 %)**: 0 of 0 `Level` deaths [n/a / n/a]. On the
-  supplementary measure it is borderline, 25.7 % [11.2 % / 26.7 %], and clip 1 alone is below 25 %.
+- **R1, re-join (Task 5): NOT MET (rate 42.3 %, control 39.7 %, excess 2.5 pp)**, needs an excess of
+  at least 10 pp [6.9 pp / 2.4 pp]. Most of the raw re-birth rate is what the window finds by
+  chance. The earlier "42.2 % MET" reading had no control and is withdrawn. The excess is clear
+  only at N = 1024 (29.1 pp) and absent at N = 4096 (-3.7 pp).
+- **R2, threshold smoothing (Task 6): n/a (0 of 0 Level deaths)**. On the supplementary measure it
+  is borderline, 25.7 % [11.2 % / 26.7 %], and clip 1 alone is below 25 %.
 - **R3, uncertainty gate (Task 7): MET (100.0 %)**: loud `CoastExpired` 3006 of 3007 loud deaths
   [100 % / 99.97 %]. Not discriminating: see the finding above.
 

@@ -2,7 +2,7 @@
 //! mono f32le file and report track churn. Usage:
 //!   cargo run --release --example track_stats -- <file.f32[,more.f32...]> <sample_rate> [fft_size]
 //! Several comma-separated files are analysed one by one, then their counts are summed and the
-//! stage-2 selection rules R1-R3 (design spec 4.1) are evaluated on the sums.
+//! stage-2 selection rules R1-R3 (design spec 4.1; R1 is the excess over a shifted-window control) are evaluated on the sums.
 //! Besides churn metrics it reports why tracks ended (`PartialTracker::ended`), re-births and
 //! threshold jumps (Step 0 of tracker stage 2).
 use std::collections::HashMap;
@@ -21,6 +21,11 @@ struct Counts {
     rebirth: [usize; 2],
     /// Same, with the window anchored at the end event hop (the hop the track turned Dying).
     rebirth_at_end: [usize; 2],
+    /// Chance-level control: deaths whose window shifted 50 hops later still lies inside the clip
+    /// (`elig`), the real re-births among those, and the shifted-window rate (`control`).
+    elig: [usize; 2],
+    rebirth_elig: [usize; 2],
+    control: [usize; 2],
     /// Level deaths, and those in a hop where base_threshold_db rose >= 6 dB within 3 hops.
     level: usize,
     level_jump: usize,
@@ -35,6 +40,9 @@ impl Counts {
             self.deaths[i] += o.deaths[i];
             self.rebirth[i] += o.rebirth[i];
             self.rebirth_at_end[i] += o.rebirth_at_end[i];
+            self.elig[i] += o.elig[i];
+            self.rebirth_elig[i] += o.rebirth_elig[i];
+            self.control[i] += o.control[i];
             for r in 0..3 {
                 self.by_reason[r][i] += o.by_reason[r][i];
             }
@@ -45,6 +53,9 @@ impl Counts {
         self.coast_jump += o.coast_jump;
     }
 }
+
+/// Hops by which the control window is shifted after a death's last hop.
+const CONTROL_SHIFT: usize = 50;
 
 fn pct(a: usize, b: usize) -> f32 {
     if b == 0 { 0.0 } else { 100.0 * a as f32 / b as f32 }
@@ -62,6 +73,12 @@ fn print_counts(c: &Counts) {
         println!(
             "  re-births {label}: {} of {d} ({:.1}%)   [window anchored at end event: {} ({:.1}%)]",
             c.rebirth[i], pct(c.rebirth[i], d), c.rebirth_at_end[i], pct(c.rebirth_at_end[i], d),
+        );
+        println!(
+            "  re-births vs control {label}: rate {:.1}%  control (window shifted +{CONTROL_SHIFT} hops) {:.1}%  excess {:.1} pp   [{} / {} / {} of {} deaths with the shifted window inside the clip]",
+            pct(c.rebirth_elig[i], c.elig[i]), pct(c.control[i], c.elig[i]),
+            pct(c.rebirth_elig[i], c.elig[i]) - pct(c.control[i], c.elig[i]),
+            c.rebirth_elig[i], c.control[i], c.elig[i], c.deaths[i],
         );
     }
     println!(
@@ -160,12 +177,21 @@ fn analyse(path: &str, sr: f32, n: usize) -> Counts {
         let r = match why { EndReason::Level => 0, EndReason::CoastExpired => 1, EndReason::Lost => 2 };
         let rb = near(t.last.saturating_sub(2), t.last + 2, id, t.lastf);
         let rb_end = near(e.saturating_sub(2), e + 2, id, t.lastf);
+        // Control: the same test with the window anchored CONTROL_SHIFT hops after the death.
+        // Deaths whose shifted window runs past the clip end are excluded from both rates.
+        let ctl_ok = t.last + CONTROL_SHIFT + 2 < hops;
+        let ctl = ctl_ok && near(t.last + CONTROL_SHIFT - 2, t.last + CONTROL_SHIFT + 2, id, t.lastf);
         for (i, on) in [(0, true), (1, loud)] {
             if !on { continue; }
             c.deaths[i] += 1;
             c.by_reason[r][i] += 1;
             c.rebirth[i] += rb as usize;
             c.rebirth_at_end[i] += rb_end as usize;
+            if ctl_ok {
+                c.elig[i] += 1;
+                c.rebirth_elig[i] += rb as usize;
+                c.control[i] += ctl as usize;
+            }
         }
         match why {
             EndReason::Level => {
@@ -203,8 +229,20 @@ fn main() {
             let p = pct(num, den);
             println!("  {name}: {} ({p:.1} %)  {what}: {num} of {den}", if p >= 25.0 { "MET" } else { "NOT MET" });
         };
-        verdict("R1", "loud re-births / loud deaths", sum.rebirth[1], sum.deaths[1]);
-        verdict("R2", "threshold-jump Level deaths / Level deaths", sum.level_jump, sum.level);
+        let rate = pct(sum.rebirth_elig[1], sum.elig[1]);
+        let ctl = pct(sum.control[1], sum.elig[1]);
+        println!(
+            "  R1: {} (rate {rate:.1} %, control {ctl:.1} %, excess {:.1} pp)  loud re-births vs +{CONTROL_SHIFT}-hop control; MET needs >= 10 pp",
+            if rate - ctl >= 10.0 { "MET" } else { "NOT MET" }, rate - ctl,
+        );
+        if sum.level == 0 {
+            println!(
+                "  R2: n/a (0 of 0 Level deaths)  [supplementary: CoastExpired deaths whose coast began in a jump hop: {} of {} ({:.1}%)]",
+                sum.coast_jump, sum.coast, pct(sum.coast_jump, sum.coast),
+            );
+        } else {
+            verdict("R2", "threshold-jump Level deaths / Level deaths", sum.level_jump, sum.level);
+        }
         verdict("R3", "loud CoastExpired / loud deaths", sum.by_reason[1][1], sum.deaths[1]);
     }
 }
