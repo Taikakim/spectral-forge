@@ -64,8 +64,11 @@ pub enum ScTrackMode {
 /// Tracker tunables (dev controls, not automatable plugin params).
 #[derive(Clone, Copy, Debug)]
 pub struct TrackerConfig {
-    /// Peak threshold in dB below the frame's loudest peak.
+    /// Peak threshold in dB below the threshold reference (see `ref_release_db_s`).
     pub rel_threshold_db: f32,
+    /// The threshold reference is the frame's loudest peak, rising instantly and falling at
+    /// most this many dB per second. `f32::INFINITY` follows every frame (stage-1 behaviour).
+    pub ref_release_db_s: f32,
     /// Absolute amplitude floor in dBFS.
     pub floor_dbfs: f32,
     /// A track is born when a peak exceeds threshold + this margin (dB).
@@ -86,6 +89,7 @@ impl Default for TrackerConfig {
     fn default() -> Self {
         Self {
             rel_threshold_db: -60.0,
+            ref_release_db_s: 60.0,
             floor_dbfs: -100.0,
             birth_margin_db: 2.0,
             death_margin_db: 4.0,

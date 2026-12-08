@@ -1246,3 +1246,139 @@ fn base_threshold_db_follows_loudest_peak() {
     let t = tr.base_threshold_db();
     assert!((t - -66.0).abs() < 1.0, "T = {t}");
 }
+
+// ── Smoothed threshold reference (stage 2, Task 6) ─────────────────────────
+
+/// A 3 kHz sine at -80 dBFS under a 500 Hz sine at 0 dBFS that plays for 3 hops (with a
+/// short raised-cosine edge) every `period` hops, after a quiet lead-in of `period` hops.
+fn note_train(n: usize, sr: f64, period: usize, notes: usize, tail_hops: usize) -> Vec<f32> {
+    let hop = n / 4;
+    let len = hop * (period * (notes + 1) + tail_hops) + n;
+    let quiet = sine(3000.0, sr, 10f64.powf(-80.0 / 20.0), len);
+    let loud = sine(500.0, sr, 1.0, len);
+    let (note_len, edge) = (3 * hop, 256usize);
+    (0..len)
+        .map(|i| {
+            let (blk, pos) = (i / (hop * period), i % (hop * period));
+            let g = if blk == 0 || blk > notes || pos >= note_len {
+                0.0
+            } else {
+                let e = pos.min(note_len - 1 - pos).min(edge) as f64 / edge as f64;
+                0.5 * (1.0 - (std::f64::consts::PI * e).cos())
+            };
+            quiet[i] + (g as f32) * loud[i]
+        })
+        .collect()
+}
+
+/// Number of distinct track ids seen near `f_hz` over a run.
+fn distinct_ids_near(frames: &[Vec<num_complex::Complex<f32>>], n: usize, sr: f32, cfg: &TrackerConfig, f_hz: f32) -> usize {
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let mut ids = std::collections::BTreeSet::new();
+    for fr in frames {
+        for p in tr.process_hop(fr, cfg) {
+            if (p.freq_hz - f_hz).abs() < 30.0 {
+                ids.insert(p.id);
+            }
+        }
+    }
+    ids.len()
+}
+
+fn frame_max_db(fr: &[num_complex::Complex<f32>], n: usize) -> f32 {
+    let m = fr.iter().map(|c| c.norm() * (4.0 / n as f32)).fold(0.0f32, f32::max);
+    20.0 * m.log10()
+}
+
+#[test]
+fn quiet_partial_not_reborn_between_loud_notes() {
+    // Quiet -80 dBFS sine; a 0 dBFS note every 12 hops (at -80 the frames around a note, whose
+    // maximum is above -16 dBFS, put the death threshold over it for 4 hops, longer than the 2
+    // coast hops). At stage 1 the threshold follows each
+    // frame, so the quiet partial is lost at every note and reborn (new id) right after it.
+    // With the 60 dB/s reference the threshold is still high when the next note arrives, so the
+    // quiet partial is not reborn between notes (a note's own onset cannot be helped: the
+    // reference rises instantly, so the quiet partial is lost there either way).
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&note_train(n, sr as f64, 12, 8, 6), n);
+    let stage1 = TrackerConfig { ref_release_db_s: f32::INFINITY, ..TrackerConfig::default() };
+    let smooth = TrackerConfig::default();
+    assert_eq!(smooth.ref_release_db_s, 60.0);
+    let (a, b) = (
+        distinct_ids_near(&frames, n, sr, &stage1, 3000.0),
+        distinct_ids_near(&frames, n, sr, &smooth, 3000.0),
+    );
+    assert!(a >= 6, "stage 1 should churn the quiet partial, got {a} ids");
+    assert!(b <= 2, "smoothed reference should keep the churn down, got {b} ids");
+}
+
+#[test]
+fn infinite_release_is_stage_one() {
+    // INFINITY: the reference is the raw frame maximum every hop, so T = max_db + rel exactly.
+    // The default release can only hold T higher, never lower, and does so after a loud note.
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&note_train(n, sr as f64, 12, 4, 6), n);
+    let stage1 = TrackerConfig { ref_release_db_s: f32::INFINITY, ..TrackerConfig::default() };
+    let smooth = TrackerConfig::default();
+    let (mut t1, mut t2) = (PartialTracker::new(), PartialTracker::new());
+    t1.reset(sr, n);
+    t2.reset(sr, n);
+    let mut held = 0;
+    for fr in &frames {
+        t1.process_hop(fr, &stage1);
+        t2.process_hop(fr, &smooth);
+        let want = (frame_max_db(fr, n) + stage1.rel_threshold_db)
+            .max(stage1.floor_dbfs + stage1.death_margin_db);
+        assert!((t1.base_threshold_db() - want).abs() < 1e-3, "{} vs {want}", t1.base_threshold_db());
+        assert!(t2.base_threshold_db() >= t1.base_threshold_db() - 1e-3);
+        if t2.base_threshold_db() > t1.base_threshold_db() + 1.0 {
+            held += 1;
+        }
+    }
+    assert!(held > 10, "smoothing never held the threshold up ({held} hops)");
+}
+
+#[test]
+fn reference_release_rate() {
+    // After the loud note stops, T may fall no faster than ref_release_db_s per second.
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&note_train(n, sr as f64, 12, 1, 140), n);
+    let cfg = TrackerConfig::default();
+    let step = cfg.ref_release_db_s * (n / 4) as f32 / sr;
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let (mut prev, mut at_rate) = (f32::NAN, 0);
+    for fr in &frames {
+        tr.process_hop(fr, &cfg);
+        let t = tr.base_threshold_db();
+        assert!(t.is_finite());
+        if prev.is_finite() {
+            assert!(prev - t <= step + 1e-3, "fell {} dB in one hop, limit {step}", prev - t);
+            if (prev - t - step).abs() < 1e-3 {
+                at_rate += 1;
+            }
+        }
+        prev = t;
+    }
+    assert!(at_rate > 20, "threshold never ran at the release rate ({at_rate} hops)");
+}
+
+#[test]
+fn smoothed_reference_survives_silence_and_reset() {
+    // Silence after sound: the reference decays, nothing turns NaN; reset forgets it.
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let mut sig = sine(1000.0, sr as f64, 0.5, n * 4);
+    sig.resize(n * 40, 0.0);
+    let frames = common::stft_frames(&sig, n);
+    let cfg = TrackerConfig::default();
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    for fr in &frames {
+        tr.process_hop(fr, &cfg);
+        assert!(!tr.base_threshold_db().is_nan());
+    }
+    tr.reset(sr, n);
+    tr.process_hop(&frames[2], &cfg);
+    assert!((tr.base_threshold_db() - -66.0).abs() < 1.0, "{}", tr.base_threshold_db());
+}

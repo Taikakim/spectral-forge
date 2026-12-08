@@ -106,6 +106,9 @@ pub struct PartialTracker {
     ended: Vec<(u32, EndReason)>,
     /// This hop's base threshold `T` (dB).
     base_db: f32,
+    /// Threshold reference (dB): the frame maximum, rising instantly and falling at most
+    /// `ref_release_db_s`. `-inf` means unset (first hop after reset).
+    ref_db: f32,
 }
 
 impl Default for PartialTracker {
@@ -138,6 +141,7 @@ impl PartialTracker {
             out: Vec::with_capacity(MAX_TRACKS),
             ended: Vec::with_capacity(MAX_TRACKS),
             base_db: f32::NEG_INFINITY,
+            ref_db: f32::NEG_INFINITY,
         };
         t.reset(48_000.0, 2048);
         t
@@ -156,6 +160,7 @@ impl PartialTracker {
         self.out.clear();
         self.ended.clear();
         self.base_db = f32::NEG_INFINITY;
+        self.ref_db = f32::NEG_INFINITY;
     }
 
     /// The partials produced by the last `process_hop`, sorted by frequency.
@@ -195,8 +200,12 @@ impl PartialTracker {
             max_amp = max_amp.max(m);
         }
         let max_db = if max_amp > 0.0 { 20.0 * max_amp.log10() } else { f32::NEG_INFINITY };
+        // Threshold reference: instant rise, release-limited fall (`-inf` = unset, which any
+        // frame maximum, silent ones included, overwrites). An infinite release gives `max_db`.
+        let released = self.ref_db - cfg.ref_release_db_s.max(0.0) * dt;
+        self.ref_db = if max_db >= self.ref_db { max_db } else { max_db.max(released) };
         // Base threshold T; the floor applies to the death threshold T − margin.
-        let base_db = (max_db + cfg.rel_threshold_db).max(cfg.floor_dbfs + cfg.death_margin_db);
+        let base_db = (self.ref_db + cfg.rel_threshold_db).max(cfg.floor_dbfs + cfg.death_margin_db);
         self.base_db = base_db;
         let death_db = base_db - cfg.death_margin_db;
         let death_lin = db_to_lin(death_db);
