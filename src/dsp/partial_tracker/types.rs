@@ -27,6 +27,17 @@ pub enum EndReason {
     Lost,
 }
 
+/// Why a track started coasting (see `PartialTracker::coast_starts`): its first hop without a
+/// matched peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoastCause {
+    /// Some detected peak at or above the death threshold lay outside the track's gate but
+    /// within three times the gate: the gate was too tight (or the track moved too fast).
+    GateMiss,
+    /// No such peak: the partial really vanished (or fell below the death threshold).
+    NoPeak,
+}
+
 /// One tracked sinusoidal partial for the current hop.
 #[derive(Clone, Copy, Debug)]
 pub struct Partial {

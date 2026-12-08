@@ -21,7 +21,7 @@ use num_complex::Complex;
 use super::freq_est::{estimate_freq_bins, parabolic_peak};
 use super::kalman::Kalman2;
 use super::matcher::{GreedyMatcher, NO_PEAK};
-use super::types::{EndReason, Partial, PartialState, TrackerConfig, MAX_TRACKS};
+use super::types::{CoastCause, EndReason, Partial, PartialState, TrackerConfig, MAX_TRACKS};
 use crate::dsp::modules::PeakInfo;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
 use crate::dsp::plpv::detect_peaks;
@@ -104,6 +104,8 @@ pub struct PartialTracker {
     out: Vec<Partial>,
     /// Tracks that entered `Dying` in the last `process_hop`, with the cause.
     ended: Vec<(u32, EndReason)>,
+    /// Tracks whose first unmatched hop was the last `process_hop`, with the cause.
+    coast_starts: Vec<(u32, CoastCause)>,
     /// This hop's base threshold `T` (dB).
     base_db: f32,
     /// Threshold reference (dB): the frame maximum, rising instantly and falling at most
@@ -140,6 +142,7 @@ impl PartialTracker {
             matcher: GreedyMatcher::new(),
             out: Vec::with_capacity(MAX_TRACKS),
             ended: Vec::with_capacity(MAX_TRACKS),
+            coast_starts: Vec::with_capacity(MAX_TRACKS),
             base_db: f32::NEG_INFINITY,
             ref_db: f32::NEG_INFINITY,
         };
@@ -159,6 +162,7 @@ impl PartialTracker {
         self.tracks.clear();
         self.out.clear();
         self.ended.clear();
+        self.coast_starts.clear();
         self.base_db = f32::NEG_INFINITY;
         self.ref_db = f32::NEG_INFINITY;
     }
@@ -174,6 +178,12 @@ impl PartialTracker {
         &self.ended
     }
 
+    /// Tracks that lost their peak in the last `process_hop` (first unmatched hop, i.e. the
+    /// hop they entered `Coasting`), with the cause. Cleared every hop; preallocated.
+    pub fn coast_starts(&self) -> &[(u32, CoastCause)] {
+        &self.coast_starts
+    }
+
     /// This hop's base threshold `T` in dB (peak detection runs at `T − death_margin`).
     pub fn base_threshold_db(&self) -> f32 {
         self.base_db
@@ -183,6 +193,7 @@ impl PartialTracker {
     /// Returns the live partials sorted by frequency. Never allocates.
     pub fn process_hop(&mut self, bins: &[Complex<f32>], cfg: &TrackerConfig) -> &[Partial] {
         self.ended.clear();
+        self.coast_starts.clear();
         let n = self.fft_size;
         let nb = n / 2 + 1;
         debug_assert!(bins.len() >= nb);
@@ -307,6 +318,13 @@ impl PartialTracker {
                 if t.state == PartialState::Coasting {
                     t.state_hops += 1;
                 } else {
+                    let gate = cfg.gate_rel * t.pred;
+                    let cause = if gate_miss(&self.meas[..n_peaks], t.pred, gate, death_lin) {
+                        CoastCause::GateMiss
+                    } else {
+                        CoastCause::NoPeak
+                    };
+                    self.coast_starts.push((t.id, cause));
                     enter(t, PartialState::Coasting);
                 }
                 // A prediction that left (0, Nyquist) cannot be matched again.
@@ -402,6 +420,27 @@ impl PartialTracker {
 
         &self.out
     }
+}
+
+/// True when some detected peak (claimed or not) at or above `death_lin` lies outside the
+/// gate (`|f − pred| > gate`) but within three times it. Peaks are in ascending frequency
+/// (one per ≥ 3 bins), so a binary search bounds the scan: O(log P + peaks in the window).
+fn gate_miss(peaks: &[PeakMeas], pred: f32, gate: f32, death_lin: f32) -> bool {
+    if !(pred.is_finite() && gate >= 0.0) {
+        return false;
+    }
+    let lo = pred - 3.0 * gate;
+    let start = peaks.partition_point(|m| m.freq < lo);
+    for m in &peaks[start..] {
+        let d = (m.freq - pred).abs();
+        if m.freq > pred + 3.0 * gate {
+            break;
+        }
+        if d > gate && d <= 3.0 * gate && m.amp >= death_lin {
+            return true;
+        }
+    }
+    false
 }
 
 fn enter(t: &mut Track, s: PartialState) {

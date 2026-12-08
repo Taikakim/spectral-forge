@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use num_complex::Complex;
 use realfft::RealFftPlanner;
-use spectral_forge::dsp::partial_tracker::{EndReason, PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{CoastCause, EndReason, PartialTracker, TrackerConfig};
 
 /// Counts for the Step 0 tables; `[all, loud]` pairs where a loud subset exists.
 #[derive(Default, Clone, Copy)]
@@ -32,6 +32,8 @@ struct Counts {
     /// CoastExpired deaths, and those whose coast began in a threshold-jump hop (supplementary).
     coast: usize,
     coast_jump: usize,
+    /// Coast starts (first unmatched hop) by cause, `[all, loud][GateMiss, NoPeak]`.
+    coast_start: [[usize; 2]; 2],
 }
 
 impl Counts {
@@ -51,6 +53,11 @@ impl Counts {
         self.level_jump += o.level_jump;
         self.coast += o.coast;
         self.coast_jump += o.coast_jump;
+        for i in 0..2 {
+            for c in 0..2 {
+                self.coast_start[i][c] += o.coast_start[i][c];
+            }
+        }
     }
 }
 
@@ -79,6 +86,13 @@ fn print_counts(c: &Counts) {
             pct(c.rebirth_elig[i], c.elig[i]), pct(c.control[i], c.elig[i]),
             pct(c.rebirth_elig[i], c.elig[i]) - pct(c.control[i], c.elig[i]),
             c.rebirth_elig[i], c.control[i], c.elig[i], c.deaths[i],
+        );
+    }
+    for (i, label) in ["all", "loud"].iter().enumerate() {
+        let [gm, np] = c.coast_start[i];
+        println!(
+            "  coast starts {label}: {}  gate-miss {gm} ({:.1}%)  no-peak {np} ({:.1}%)",
+            gm + np, pct(gm, gm + np), pct(np, gm + np),
         );
     }
     println!(
@@ -111,6 +125,7 @@ fn analyse(path: &str, sr: f32, n: usize) -> Counts {
     struct T { first: usize, last: usize, peak_rel: f32, jit: f64, nj: u32, lastf: f32, firstf: f32, end: Option<(usize, EndReason)> }
     let mut tracks: HashMap<u32, T> = HashMap::new();
     let mut base: Vec<f32> = Vec::new();
+    let mut coast_starts: Vec<(u32, CoastCause)> = Vec::new();
     let mut hops = 0usize;
     let mut track_hops = 0usize;
     let mut start = 0;
@@ -138,6 +153,7 @@ fn analyse(path: &str, sr: f32, n: usize) -> Counts {
         for &(id, why) in tr.ended() {
             tracks.get_mut(&id).unwrap().end = Some((hops, why));
         }
+        coast_starts.extend_from_slice(tr.coast_starts());
         track_hops += ps.len();
         hops += 1;
         start += hop;
@@ -206,6 +222,13 @@ fn analyse(path: &str, sr: f32, n: usize) -> Counts {
             EndReason::Lost => {}
         }
     }
+    for &(id, cause) in &coast_starts {
+        let cc = match cause { CoastCause::GateMiss => 0, CoastCause::NoPeak => 1 };
+        c.coast_start[0][cc] += 1;
+        if tracks[&id].peak_rel >= -20.0 {
+            c.coast_start[1][cc] += 1;
+        }
+    }
     print_counts(&c);
     c
 }
@@ -244,5 +267,7 @@ fn main() {
             verdict("R2", "threshold-jump Level deaths / Level deaths", sum.level_jump, sum.level);
         }
         verdict("R3", "loud CoastExpired / loud deaths", sum.by_reason[1][1], sum.deaths[1]);
+        let [gm, np] = sum.coast_start[1];
+        verdict("R3'", "loud gate-miss coast starts / loud coast starts", gm, gm + np);
     }
 }

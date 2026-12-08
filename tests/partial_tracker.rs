@@ -132,7 +132,7 @@ fn kalman_tracks_linear_glide() {
 // ── Task 2: tracker core ────────────────────────────────────────────────────
 
 use spectral_forge::dsp::partial_tracker::{
-    EndReason, Partial, PartialState, PartialTracker, TrackerConfig,
+    CoastCause, EndReason, Partial, PartialState, PartialTracker, TrackerConfig,
 };
 use std::collections::HashMap;
 
@@ -1232,6 +1232,56 @@ fn ended_is_cleared_each_hop() {
     let total: usize = ended.iter().map(|e| e.len()).sum();
     assert_eq!(total, 1, "one track, one end event, not repeated: {ended:?}");
     assert_eq!(ended.iter().filter(|e| !e.is_empty()).count(), 1);
+}
+
+/// Coast starts per hop for a sine at `f1` that jumps to `f2` at hop `jump` (hops 0..hops).
+fn run_coast_starts(f1: f64, f2: f64, jump: usize, hops: usize) -> (Vec<Vec<(u32, CoastCause)>>, Option<u32>) {
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let len = (n / 4) * (hops - 1) + n;
+    let a = common::stft_frames(&sine(f1, sr as f64, 0.5, len), n);
+    let b = common::stft_frames(&sine(f2, sr as f64, 0.5, len), n);
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let mut out = Vec::new();
+    let mut first_id = None;
+    for h in 0..hops {
+        let fr = if h < jump { &a[h] } else { &b[h] };
+        tr.process_hop(fr, &cfg);
+        if h == jump - 1 {
+            first_id = tr.partials().iter().find(|p| (p.freq_hz - f1 as f32).abs() < 30.0).map(|p| p.id);
+        }
+        out.push(tr.coast_starts().to_vec());
+    }
+    (out, first_id)
+}
+
+#[test]
+fn coast_start_gate_miss_when_peak_just_outside_gate() {
+    // 1 kHz jumps to 1.06 kHz: 6 % away, outside the 3 % gate but inside 3x the gate.
+    let (cs, id) = run_coast_starts(1000.0, 1060.0, 10, 14);
+    let id = id.expect("tracked before the jump");
+    let hits: Vec<(usize, CoastCause)> = cs
+        .iter()
+        .enumerate()
+        .flat_map(|(h, v)| v.iter().filter(|(i, _)| *i == id).map(move |(_, c)| (h, *c)))
+        .collect();
+    assert_eq!(hits, vec![(10, CoastCause::GateMiss)]);
+}
+
+#[test]
+fn coast_start_no_peak_when_partial_vanishes_or_is_far() {
+    // Jump to 1.2 kHz: 20 % away, beyond 3x the gate, so the old peak simply vanished.
+    let (cs, id) = run_coast_starts(1000.0, 1200.0, 10, 14);
+    let id = id.expect("tracked before the jump");
+    let hits: Vec<(usize, CoastCause)> = cs
+        .iter()
+        .enumerate()
+        .flat_map(|(h, v)| v.iter().filter(|(i, _)| *i == id).map(move |(_, c)| (h, *c)))
+        .collect();
+    assert_eq!(hits, vec![(10, CoastCause::NoPeak)]);
+    // Cleared every hop: a coasting track is not reported again.
+    assert_eq!(cs.iter().flatten().filter(|(i, _)| *i == id).count(), 1);
 }
 
 #[test]

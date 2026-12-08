@@ -154,6 +154,26 @@ R3 true by construction and R2 vacuous as specified.
 - **R3, uncertainty gate (Task 7): MET (100.0 %)**: loud `CoastExpired` 3006 of 3007 loud deaths
   [100 % / 99.97 %]. Not discriminating: see the finding above.
 
+**R3' (discriminating sub-measure, Task 7 Step A).** A coast start is the first hop a track has no
+matched peak (`PartialTracker::coast_starts()`). It is a *gate miss* when, at that hop, some detected
+peak (claimed or not) at or above the death threshold lies outside the track's gate but within 3x it
+(`gate < |f_peak - pred| <= 3 gate`, `gate = gate_rel * pred`); otherwise a *no-peak* start. Loud =
+the Step 0 definition. Counts are loud coast starts (gate-miss / all), measured at the commit that
+added `coast_starts()` (the release-limited threshold reference is in, so the death counts differ
+slightly from the table above):
+
+| N | clip 1 | clip 2 | both |
+|---|---|---|---|
+| 1024 | 212 / 355 (59.7 %) | 3844 / 5131 (74.9 %) | 4056 / 5486 (73.9 %) |
+| 2048 | 158 / 219 (72.1 %) | 4073 / 5258 (77.5 %) | 4231 / 5477 (77.3 %) |
+| 4096 | 298 / 343 (86.9 %) | 4121 / 4999 (82.4 %) | 4419 / 5342 (82.7 %) |
+
+**R3': MET (77.3 %)** at N = 2048 (needs >= 25 %). Caveat: a gate-miss band 1-3 gates wide holds a
+peak by chance in a dense spectrum. A one-off chance control (same test with the prediction
+displaced +24 % so the band cannot see the track's own partial; not committed) gives 45.3 % /
+59.9 % / 79.3 % at N = 1024 / 2048 / 4096, so the excess over chance is about 28.6 / 17.4 / 3.4 pp:
+clear at small N, vanishing at N = 4096. The rule is met either way at N = 2048.
+
 ### 4.2 Calm (display only)
 
 One Tune-panel knob, **Calm**, in tempo-synced note values from 1/128 to 1/4 *(default 1/32)*,
