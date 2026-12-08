@@ -72,6 +72,13 @@ impl Kalman2 {
         self.p = [[n00, n01], [n01, n11.max(0.0)]];
     }
 
+    /// Standard deviation (Hz) of the frequency estimate: the square root of the covariance's
+    /// frequency term. Right after `predict` this is the predicted frequency's uncertainty
+    /// (it grows with every unmatched hop); right after `update` it is the posterior's.
+    pub fn freq_std(&self) -> f32 {
+        self.p[0][0].max(0.0).sqrt()
+    }
+
     pub fn freq(&self) -> f32 {
         self.f
     }

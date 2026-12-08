@@ -3,6 +3,11 @@
 /// Maximum number of simultaneously live tracks per tracker.
 pub const MAX_TRACKS: usize = 256;
 
+/// Cap on the uncertainty term of a track's gate, relative to its prediction (a quarter-octave
+/// is already far wider than any plausible same-partial move per hop). Keeps the matcher's
+/// search window bounded for tracks with a huge covariance (large N, long coasts).
+pub const MAX_SIGMA_GATE_REL: f32 = 0.25;
+
 /// Life-cycle state of a tracked partial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartialState {
@@ -88,6 +93,10 @@ pub struct TrackerConfig {
     pub death_margin_db: f32,
     /// Relative frequency gate: |Δf| / f̂ must not exceed this.
     pub gate_rel: f32,
+    /// Uncertainty gate: a track's gate in Hz is `max(gate_rel · pred, gate_sigma · σ)`, with σ
+    /// the Kalman predicted-frequency standard deviation (the σ term is capped at
+    /// `MAX_SIGMA_GATE_REL · pred`). `0.0` gives the stage-1 fixed relative gate exactly.
+    pub gate_sigma: f32,
     /// Hops a track coasts on its prediction before dying.
     pub coast_hops: u32,
     /// Hops over which birth/death amplitude fades run.
@@ -105,6 +114,7 @@ impl Default for TrackerConfig {
             birth_margin_db: 2.0,
             death_margin_db: 4.0,
             gate_rel: 0.03,
+            gate_sigma: 3.0,
             coast_hops: 2,
             fade_hops: 2,
             sc_mode: ScTrackMode::Mono,

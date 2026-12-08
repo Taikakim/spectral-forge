@@ -174,6 +174,14 @@ displaced +24 % so the band cannot see the track's own partial; not committed) g
 59.9 % / 79.3 % at N = 1024 / 2048 / 4096, so the excess over chance is about 28.6 / 17.4 / 3.4 pp:
 clear at small N, vanishing at N = 4096. The rule is met either way at N = 2048.
 
+**Task 7 Step B (uncertainty gate) landed**, `gate_sigma = 3.0`. Per-track gate =
+`max(gate_rel * pred, gate_sigma * sigma)`, sigma = Kalman predicted-frequency std, the sigma term
+capped at 25 % of `pred`. On the clips at N = 2048 (`track_stats ... 2048 0` is stage 1):
+births/s 182.4 -> 170.7 (clip 1) and 508.0 -> 479.0 (clip 2); loud median life 313 -> 325 ms and
+128 -> 151 ms. Loud median per-hop |dcents| rises (5.2 -> 5.8, 4.5 -> 7.1): the wider gate keeps
+tracks across noisier matches. The 6 Hz +-50 cent vibrato at N = 8192 keeps one id only from
+`gate_sigma >= 4`; at 3.0 the track is lost once, 19.2 Hz from a peak against an 18.7 Hz gate.
+
 ### 4.2 Calm (display only)
 
 One Tune-panel knob, **Calm**, in tempo-synced note values from 1/128 to 1/4 *(default 1/32)*,

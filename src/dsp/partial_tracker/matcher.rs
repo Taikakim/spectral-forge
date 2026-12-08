@@ -2,7 +2,8 @@
 //!
 //! Semantics (identical to the stage-1 O(peaks × tracks) loop): peaks are visited in the
 //! given order (loudest first). Each peak claims the eligible, not-yet-claimed track that
-//! minimises `d = |f_peak − pred|` subject to `d ≤ gate_rel · pred`; ties on `d` go to the
+//! minimises `d = |f_peak − pred|` subject to `d ≤ gate_rel · pred` (or, with per-track extra
+//! gates, `d ≤ max(gate_rel · pred, extra)`); ties on `d` go to the
 //! lowest track index.
 //!
 //! Instead of scanning every track per peak, eligible tracks are sorted by prediction once
@@ -58,6 +59,22 @@ impl GreedyMatcher {
         gate_rel: f32,
         assign: &mut [u32],
     ) {
+        self.assign_gated(peak_freqs, preds, eligible, gate_rel, &[], assign);
+    }
+
+    /// Like `assign`, with a per-track gate in Hz of `max(gate_rel · pred, extra_gate_hz[ti])`.
+    /// `extra_gate_hz` may be empty (or shorter than the tracks); missing, non-positive and
+    /// non-finite entries count as 0, which is exactly the fixed relative gate. The search
+    /// window uses the widest per-track relative gate; the exact per-track test runs inside it.
+    pub fn assign_gated(
+        &mut self,
+        peak_freqs: &[f32],
+        preds: &[f32],
+        eligible: &[bool],
+        gate_rel: f32,
+        extra_gate_hz: &[f32],
+        assign: &mut [u32],
+    ) {
         debug_assert_eq!(eligible.len(), preds.len());
         debug_assert_eq!(assign.len(), preds.len());
         // Clamped in every build: `cand` has capacity MAX_TRACKS and must never reallocate.
@@ -92,6 +109,19 @@ impl GreedyMatcher {
             // Negative or NaN gate: `d ≤ g·pred` can never hold (d ≥ 0, pred > 0).
             return;
         }
+        // Widest per-track relative gate (the window bound). Stays exactly `g` when no track
+        // has an extra gate above its relative one, so the window is the stage-1 window.
+        let extra = |ti: u32| {
+            let e = extra_gate_hz.get(ti as usize).copied().unwrap_or(0.0);
+            if e > 0.0 && e.is_finite() { e } else { 0.0 }
+        };
+        let mut g_win = g;
+        for &(p, ti) in c.iter() {
+            let e = extra(ti);
+            if e > g * p {
+                g_win = g_win.max(e / p);
+            }
+        }
         for (pi, &fp) in peak_freqs.iter().enumerate() {
             if !fp.is_finite() {
                 // Infinite/NaN d never passes the original gate test.
@@ -100,8 +130,12 @@ impl GreedyMatcher {
             // pred window admitted by |fp − pred| ≤ g·pred, widened by WINDOW_SLACK. Rounding
             // near the upper edge is amplified by 1/(1−g), so above g = 0.5 the window is left
             // open upward (still exact, just slower; the dev control limits g to ≤ 0.1).
-            let lo = fp / (1.0 + g) * (1.0 - WINDOW_SLACK);
-            let hi = if g <= 0.5 { fp / (1.0 - g) * (1.0 + WINDOW_SLACK) } else { f32::INFINITY };
+            let lo = fp / (1.0 + g_win) * (1.0 - WINDOW_SLACK);
+            let hi = if g_win <= 0.5 {
+                fp / (1.0 - g_win) * (1.0 + WINDOW_SLACK)
+            } else {
+                f32::INFINITY
+            };
             let start = c.partition_point(|&(p, _)| p < lo);
             let mut best: Option<(u32, f32)> = None;
             for &(p, ti) in &c[start..] {
@@ -112,7 +146,8 @@ impl GreedyMatcher {
                     continue;
                 }
                 let d = (fp - p).abs();
-                if d <= g * p
+                let gate = (g * p).max(extra(ti));
+                if d <= gate
                     && best.map_or(true, |(bt, bd)| d < bd || (d == bd && ti < bt))
                 {
                     best = Some((ti, d));

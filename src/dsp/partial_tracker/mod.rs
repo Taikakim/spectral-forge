@@ -20,4 +20,4 @@ pub use overlay_msg::{
     OverlayHopClock, OverlaySource, OVERLAY_RING_FRAMES,
 };
 pub use sc_ring::{ScPartialRing, SC_RING_HOPS};
-pub use types::{CoastCause, EndReason, Partial, PartialState, ScTrackMode, TrackerConfig, MAX_TRACKS};
+pub use types::{CoastCause, EndReason, Partial, PartialState, ScTrackMode, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS};

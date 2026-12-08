@@ -1432,3 +1432,154 @@ fn smoothed_reference_survives_silence_and_reset() {
     tr.process_hop(&frames[2], &cfg);
     assert!((tr.base_threshold_db() - -66.0).abs() < 1.0, "{}", tr.base_threshold_db());
 }
+
+// ── Task 7 Step B: Kalman-uncertainty gate ─────────────────────────────────
+
+/// A single 440 Hz partial with 6 Hz, +-50 cent vibrato, `secs` long at 48 kHz.
+fn vibrato_sine(secs: f64) -> Vec<f32> {
+    let sr = 48_000.0f64;
+    let ratio = |t: f64| (50.0 / 1200.0 * (std::f64::consts::TAU * 6.0 * t).sin()).exp2();
+    let mut ph = 0.0f64;
+    (0..(secs * sr) as usize)
+        .map(|i| {
+            let v = (0.5 * ph.sin()) as f32;
+            ph += std::f64::consts::TAU * 440.0 * ratio(i as f64 / sr) / sr;
+            v
+        })
+        .collect()
+}
+
+#[test]
+fn vibrato_keeps_id_at_large_n() {
+    // Default gate_sigma (3.0) still loses the partial once at this N (the Kalman slope chases
+    // the aliased hop-to-hop zigzag and the prediction ends 19.2 Hz from the peak against an
+    // 18.7 Hz gate); 4.0 keeps it. See the Task 7 report.
+    let cfg = TrackerConfig { gate_sigma: 4.0, ..TrackerConfig::default() };
+    let n = 8192usize;
+    let sig = vibrato_sine(2.0);
+    let (hops, _) = track(&sig, n, 48_000.0, &cfg);
+    let mut ids = std::collections::BTreeSet::new();
+    // Skip the first hops (birth) and look at every track near the vibrato range.
+    for parts in hops.iter().skip(2) {
+        for p in parts.iter().filter(|p| (p.freq_hz - 440.0).abs() < 40.0) {
+            ids.insert(p.id);
+        }
+    }
+    assert_eq!(ids.len(), 1, "ids near 440 Hz: {ids:?}");
+}
+
+/// Per-track-gate reference: the stage-1 greedy loop with `max(gate_rel·pred, extra)`.
+fn greedy_reference_gated(
+    peak_freqs: &[f32],
+    preds: &[f32],
+    eligible: &[bool],
+    gate_rel: f32,
+    extra: &[f32],
+) -> Vec<u32> {
+    let mut assign = vec![NO_PEAK; preds.len()];
+    for (pi, &fp) in peak_freqs.iter().enumerate() {
+        let mut best: Option<(usize, f32)> = None;
+        for ti in 0..preds.len() {
+            let pred = preds[ti];
+            if assign[ti] != NO_PEAK || !eligible[ti] || !(pred > 0.0) {
+                continue;
+            }
+            let d = (fp - pred).abs();
+            if d <= (gate_rel * pred).max(extra[ti]) && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((ti, d));
+            }
+        }
+        if let Some((ti, _)) = best {
+            assign[ti] = pi as u32;
+        }
+    }
+    assign
+}
+
+#[test]
+fn per_track_gate_matcher_equals_reference() {
+    let mut rng = XorShift64(0xDEAD_BEEF_1234_5678);
+    let mut m = GreedyMatcher::new();
+    let mut assign = vec![0u32; 256];
+    let mut widened = 0usize;
+    for case in 0..3000 {
+        let gate = 0.005 + 0.095 * rng.unit();
+        let nt = rng.below(257);
+        let np = rng.below(301);
+        let (f_lo, f_hi) = if case % 3 == 0 { (900.0f32, 1100.0f32) } else { (20.0, 20_000.0) };
+        let mut preds: Vec<f32> = (0..nt).map(|_| (f_lo * (f_hi / f_lo).powf(rng.unit())).round()).collect();
+        let elig: Vec<bool> = (0..nt).map(|_| rng.unit() >= 0.1).collect();
+        if case % 2 == 0 {
+            preds.sort_by(|a, b| a.total_cmp(b));
+        }
+        // Extra gates: none, below the relative gate, a few times above it, or huge.
+        let extra: Vec<f32> = preds
+            .iter()
+            .map(|&p| match rng.below(4) {
+                0 => 0.0,
+                1 => p * gate * 0.5 * rng.unit(),
+                2 => p * gate * 4.0 * rng.unit(),
+                _ => p * 0.25 * rng.unit(),
+            })
+            .collect();
+        let peaks: Vec<f32> = (0..np)
+            .map(|_| {
+                if nt > 0 && rng.unit() < 0.7 {
+                    let ti = rng.below(nt);
+                    let reach = (gate * preds[ti]).max(extra[ti]);
+                    preds[ti] + reach * (2.4 * rng.unit() - 1.2)
+                } else {
+                    f_lo * (f_hi / f_lo).powf(rng.unit())
+                }
+            })
+            .collect();
+        let want = greedy_reference_gated(&peaks, &preds, &elig, gate, &extra);
+        m.assign_gated(&peaks, &preds, &elig, gate, &extra, &mut assign[..nt]);
+        assert_eq!(&assign[..nt], &want[..], "case {case}: gate {gate}, {nt} tracks, {np} peaks");
+        // Zero / empty extras are the fixed relative gate.
+        let zero = vec![0.0f32; nt];
+        let fixed = greedy_reference_gated(&peaks, &preds, &elig, gate, &zero);
+        m.assign_gated(&peaks, &preds, &elig, gate, &zero, &mut assign[..nt]);
+        assert_eq!(&assign[..nt], &fixed[..], "case {case}: zero extras");
+        m.assign(&peaks, &preds, &elig, gate, &mut assign[..nt]);
+        assert_eq!(&assign[..nt], &fixed[..], "case {case}: assign");
+        widened += want.iter().zip(&fixed).filter(|(a, b)| a != b).count();
+    }
+    assert!(widened > 1000, "the extra gates must change some assignments ({widened})");
+}
+
+#[test]
+fn uncertainty_gate_off_matches_stage1() {
+    // gate_sigma = 0 hands the matcher no extra gate (the stage-1 fixed gate, proven against
+    // the reference above); a negligible sigma exercises the uncertainty path with a gate far
+    // below the relative one and must give bit-identical output.
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let len = (n / 4) * 150 + n;
+    let a = 0.1 * 3.0f32.sqrt();
+    let mut s = 777u32;
+    let sig: Vec<f32> = (0..len)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let t = i as f32 / sr;
+            a * (2.0 * (s as f32 / u32::MAX as f32) - 1.0)
+                + (std::f32::consts::TAU * (1000.0 + 30.0 * (t * 20.0).sin()) * t).sin()
+                + 0.3 * (std::f32::consts::TAU * 2500.0 * t).sin()
+        })
+        .collect();
+    let off = TrackerConfig { gate_sigma: 0.0, ..TrackerConfig::default() };
+    let tiny = TrackerConfig { gate_sigma: 1.0e-6, ..TrackerConfig::default() };
+    let (a_out, _) = track(&sig, n, sr, &off);
+    let (b_out, _) = track(&sig, n, sr, &tiny);
+    assert_eq!(a_out.len(), b_out.len());
+    let mut total = 0usize;
+    for (h, (x, y)) in a_out.iter().zip(&b_out).enumerate() {
+        assert_eq!(x.len(), y.len(), "hop {h}");
+        for (p, q) in x.iter().zip(y) {
+            assert_eq!((p.id, p.freq_hz.to_bits(), p.amp.to_bits()), (q.id, q.freq_hz.to_bits(), q.amp.to_bits()), "hop {h}");
+            total += 1;
+        }
+    }
+    assert!(total > 1000, "signal must produce partials ({total})");
+}

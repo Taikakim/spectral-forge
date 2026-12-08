@@ -7,7 +7,8 @@
 //! 1. amplitudes (`|X|·4/N`), peak detection at the death threshold;
 //! 2. Kalman prediction of every live track;
 //! 3. greedy matching (`matcher::GreedyMatcher`): peaks in descending amplitude each
-//!    claim the nearest unclaimed track within the relative gate `|f_peak − f̂| / f̂ ≤ gate_rel`;
+//!    claim the nearest unclaimed track within its gate `|f_peak − f̂| ≤ max(gate_rel·f̂,
+//!    gate_sigma·σ)`, σ = Kalman predicted-frequency std (`gate_sigma = 0`: fixed relative gate);
 //! 4. matched tracks update with the midpoint-time IF shifted to frame time
 //!    (parabolic peak frequency when the in-window sweep exceeds 1 bin);
 //! 5. unmatched tracks coast on the prediction, then die;
@@ -21,7 +22,9 @@ use num_complex::Complex;
 use super::freq_est::{estimate_freq_bins, parabolic_peak};
 use super::kalman::Kalman2;
 use super::matcher::{GreedyMatcher, NO_PEAK};
-use super::types::{CoastCause, EndReason, Partial, PartialState, TrackerConfig, MAX_TRACKS};
+use super::types::{
+    CoastCause, EndReason, Partial, PartialState, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS,
+};
 use crate::dsp::modules::PeakInfo;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
 use crate::dsp::plpv::detect_peaks;
@@ -99,6 +102,8 @@ pub struct PartialTracker {
     /// Matcher inputs/outputs, one entry per track.
     track_pred: Vec<f32>,
     track_elig: Vec<bool>,
+    /// Per-track uncertainty gate in Hz (0 = none), valid during a hop.
+    track_gate: Vec<f32>,
     track_assign: Vec<u32>,
     matcher: GreedyMatcher,
     out: Vec<Partial>,
@@ -138,6 +143,7 @@ impl PartialTracker {
             tracks: Vec::with_capacity(MAX_TRACKS),
             track_pred: vec![0.0; MAX_TRACKS],
             track_elig: vec![false; MAX_TRACKS],
+            track_gate: vec![0.0; MAX_TRACKS],
             track_assign: vec![NO_PEAK; MAX_TRACKS],
             matcher: GreedyMatcher::new(),
             out: Vec::with_capacity(MAX_TRACKS),
@@ -249,12 +255,19 @@ impl PartialTracker {
         for (ti, t) in self.tracks.iter().enumerate() {
             self.track_pred[ti] = t.pred;
             self.track_elig[ti] = t.state != PartialState::Dying;
+            // Uncertainty term of the gate: gate_sigma · σ(predicted frequency), capped.
+            self.track_gate[ti] = if cfg.gate_sigma > 0.0 {
+                (cfg.gate_sigma * t.kf.freq_std()).min(MAX_SIGMA_GATE_REL * t.pred)
+            } else {
+                0.0
+            };
         }
-        self.matcher.assign(
+        self.matcher.assign_gated(
             &self.order_freq[..n_peaks],
             &self.track_pred[..nt],
             &self.track_elig[..nt],
             cfg.gate_rel,
+            &self.track_gate[..nt],
             &mut self.track_assign[..nt],
         );
         for (ti, t) in self.tracks.iter_mut().enumerate() {
@@ -268,7 +281,7 @@ impl PartialTracker {
 
         // ── 4/5. Update matched, coast unmatched ───────────────────────────
         let full = cfg.fade_hops + 1;
-        for t in self.tracks.iter_mut() {
+        for (ti, t) in self.tracks.iter_mut().enumerate() {
             t.age = t.age.saturating_add(1);
             t.fade_lvl = t.fade_lvl.min(full); // fade_hops may change at runtime
             if t.state == PartialState::Dying {
@@ -318,7 +331,7 @@ impl PartialTracker {
                 if t.state == PartialState::Coasting {
                     t.state_hops += 1;
                 } else {
-                    let gate = cfg.gate_rel * t.pred;
+                    let gate = (cfg.gate_rel * t.pred).max(self.track_gate[ti]);
                     let cause = if gate_miss(&self.meas[..n_peaks], t.pred, gate, death_lin) {
                         CoastCause::GateMiss
                     } else {
