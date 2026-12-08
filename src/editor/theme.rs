@@ -250,11 +250,7 @@ pub const PARTIAL_DASH_ON_PX:    f32 = 4.0;
 pub const PARTIAL_DASH_OFF_PX:   f32 = 3.0;
 /// Marker hover radius, px. UI spec §10.4 / §10.6.
 pub const PARTIAL_HIT_RADIUS:    f32 = 10.0;
-/// Marker glide time constant (log-frequency and dB one-pole), seconds. UI spec §10.1 / §10.6.
-pub const PARTIAL_SMOOTH_TAU_S:  f32 = 0.08;
-/// A track's marker is drawn only once the track is at least this old, seconds. UI spec §10.1 / §10.6.
-pub const PARTIAL_MIN_AGE_S:     f32 = 0.1;
-/// Calm filter: cutoff of the derivative low-pass in the 1-euro filter, Hz. Design §4.2.
+/// Calm filter: cutoff of the derivative low-pass in the 1-euro filter, Hz. UI spec §10.1 / §10.6.
 pub const PARTIAL_CALM_DCUTOFF_HZ: f32 = 1.0;
 /// Calm filter: 1-euro speed coefficient for log2-frequency (cutoff Hz gained per octave/s).
 /// Tuned 8.0: a sweep over 2..12 left jitter RMS flat (1.22-1.24 cents); 8 more than halves

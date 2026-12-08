@@ -149,12 +149,16 @@ fn theme_constants_match_spec_10_6() {
     assert_eq!(theme::PARTIAL_DASH_ON_PX, 4.0);
     assert_eq!(theme::PARTIAL_DASH_OFF_PX, 3.0);
     assert_eq!(theme::PARTIAL_HIT_RADIUS, 10.0);
-    assert_eq!(theme::PARTIAL_SMOOTH_TAU_S, 0.08);
-    assert_eq!(theme::PARTIAL_MIN_AGE_S, 0.1);
     assert_eq!(theme::PARTIAL_L_MIN, 0.45);
     assert_eq!(theme::PARTIAL_L_MAX, 0.72);
     assert_eq!(theme::PARTIAL_C_MIN, 0.04);
     assert_eq!(theme::PARTIAL_C_MAX, 0.14);
+    assert_eq!(theme::PARTIAL_CALM_BETA_OCT, 8.0);
+    assert_eq!(theme::PARTIAL_CALM_BETA_DB, 0.05);
+    assert_eq!(theme::PARTIAL_CALM_DCUTOFF_HZ, 1.0);
+    assert_eq!(theme::PARTIAL_CALM_W_MIN, 0.25);
+    assert_eq!(theme::PARTIAL_CALM_W_FULL_DB, 20.0);
+    assert_eq!(theme::PARTIAL_CALM_TAKEOVER_CENTS, 50.0);
 }
 
 #[test]
@@ -543,24 +547,22 @@ mod task8 {
     }
 }
 
-// Marker display smoothing and minimum age (UI spec §10.1, approved 2026-12-03).
-mod smoothing {
-    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
-    use spectral_forge::editor::partial_overlay::MarkerSmoother;
-    use spectral_forge::editor::theme;
+// Calm wired into the editor overlay (UI spec §10.1, approved 2026-12-09).
+mod calm_wiring {
+    use nih_plug_egui::egui::{pos2, Rect};
+    use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, OverlaySource, PartialState};
+    use spectral_forge::editor::partial_overlay::{collect_markers, OverlayGui, PartialsOverlaySettings};
+    use spectral_forge::params::StereoLink;
 
     const SR: f32 = 48_000.0;
     const FFT: u32 = 2048;
 
-    fn hop_s(fft: u32) -> f32 {
-        (fft / 4) as f32 / SR
-    }
-
-    fn frame(hop: u64, fft: u32, tracks: &[(u32, f32, f32)]) -> OverlayFrame {
+    fn frame(hop: u64, tracks: &[(u32, f32, f32)]) -> OverlayFrame {
         let mut f = OverlayFrame::EMPTY;
         f.hop = hop;
         f.sample_rate = SR;
-        f.fft_size = fft;
+        f.fft_size = FFT;
         f.count = tracks.len() as u16;
         for (i, &(id, freq_hz, amp_db)) in tracks.iter().enumerate() {
             f.tracks[i] = CompactPartial { id, freq_hz, amp_db, state: PartialState::Active };
@@ -568,128 +570,87 @@ mod smoothing {
         f
     }
 
-    fn get(sm: &MarkerSmoother, id: u32) -> Option<CompactPartial> {
-        sm.visible().find(|p| p.id == id)
+    fn settings(calm_div: u16) -> PartialsOverlaySettings {
+        PartialsOverlaySettings { enabled: true, source: OverlaySource::Main0 as u8, calm_div, ..Default::default() }
     }
 
-    /// Hops until a track first counts as old enough.
-    fn min_age_hops() -> u64 {
-        (theme::PARTIAL_MIN_AGE_S / hop_s(FFT)).ceil() as u64
-    }
-
-    #[test]
-    fn glide_follows_one_pole_in_log_freq_and_db() {
-        let mut sm = MarkerSmoother::new();
-        let mut hop = 1;
-        while hop <= 40 {
-            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
-            hop += 1;
-        }
-        let p = get(&sm, 1).expect("steady track is visible");
-        assert!((p.freq_hz - 440.0).abs() < 1e-3);
-        sm.push(&frame(hop, FFT, &[(1, 880.0, -40.0)]));
-        let a = 1.0 - (-hop_s(FFT) / theme::PARTIAL_SMOOTH_TAU_S).exp();
-        let p = get(&sm, 1).unwrap();
-        let want_f = 2f32.powf(440f32.log2() + a);
-        assert!((p.freq_hz - want_f).abs() / want_f < 1e-4, "freq {} want {want_f}", p.freq_hz);
-        assert!((p.amp_db - (-20.0 - 20.0 * a)).abs() < 1e-3, "amp {}", p.amp_db);
-        // About 13 time constants later it has arrived.
-        for _ in 0..100 {
-            hop += 1;
-            sm.push(&frame(hop, FFT, &[(1, 880.0, -40.0)]));
-        }
-        let p = get(&sm, 1).unwrap();
-        assert!((p.freq_hz - 880.0).abs() < 0.5, "freq {}", p.freq_hz);
-        assert!((p.amp_db + 40.0).abs() < 0.05, "amp {}", p.amp_db);
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0))
     }
 
     #[test]
-    fn young_tracks_are_hidden_until_min_age() {
-        let mut sm = MarkerSmoother::new();
-        let k = min_age_hops();
-        for i in 0..k {
-            sm.push(&frame(1 + i, FFT, &[(7, 1000.0, -10.0)]));
-            assert!(get(&sm, 7).is_none(), "visible after {} hops", i);
-        }
-        sm.push(&frame(1 + k, FFT, &[(7, 1000.0, -10.0)]));
-        assert!(get(&sm, 7).is_some());
-    }
-
-    #[test]
-    fn missing_id_restarts_the_track() {
-        let mut sm = MarkerSmoother::new();
-        for hop in 1..=30 {
-            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0), (2, 2000.0, -30.0)]));
-        }
-        sm.push(&frame(31, FFT, &[(2, 2000.0, -30.0)]));
-        sm.push(&frame(32, FFT, &[(1, 880.0, -20.0), (2, 2000.0, -30.0)]));
-        assert!(get(&sm, 1).is_none(), "restarted track is young again");
-        assert!(get(&sm, 2).is_some(), "uninterrupted track unaffected");
-        for hop in 33..33 + min_age_hops() {
-            sm.push(&frame(hop, FFT, &[(1, 880.0, -20.0)]));
-        }
-        let p = get(&sm, 1).unwrap();
-        assert!((p.freq_hz - 880.0).abs() < 1e-2, "restart begins at raw value, got {}", p.freq_hz);
-    }
-
-    #[test]
-    fn hop_gap_and_format_change_restart_everything() {
-        let mut sm = MarkerSmoother::new();
-        for hop in 1..=30 {
-            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
-        }
-        sm.push(&frame(35, FFT, &[(1, 440.0, -20.0)]));
-        assert!(get(&sm, 1).is_none(), "hop gap");
-        for hop in 36..=70 {
-            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
-        }
-        assert!(get(&sm, 1).is_some());
-        sm.push(&frame(71, 4096, &[(1, 440.0, -20.0)]));
-        assert!(get(&sm, 1).is_none(), "FFT size change");
-        assert_eq!(sm.sample_rate(), Some(SR));
-    }
-
-    #[test]
-    fn clear_empties() {
-        let mut sm = MarkerSmoother::new();
-        for hop in 1..=30 {
-            sm.push(&frame(hop, FFT, &[(1, 440.0, -20.0)]));
-        }
-        sm.clear();
-        assert_eq!(sm.visible().count(), 0);
-        assert_eq!(sm.sample_rate(), None);
-    }
-
-    #[test]
-    fn state_and_id_come_from_the_newest_hop() {
-        let mut sm = MarkerSmoother::new();
-        for hop in 1..=30 {
-            sm.push(&frame(hop, FFT, &[(3, 440.0, -20.0)]));
-        }
-        let mut f = frame(31, FFT, &[(3, 440.0, -20.0)]);
-        f.tracks[0].state = PartialState::Coasting;
-        sm.push(&f);
-        assert_eq!(get(&sm, 3).unwrap().state, PartialState::Coasting);
-    }
-
-    #[test]
-    fn overlay_gui_feeds_and_clears_the_smoother() {
-        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
-        use spectral_forge::dsp::partial_tracker::OverlaySource;
-        use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};
-        use spectral_forge::params::StereoLink;
+    fn overlay_gui_feeds_and_clears_calm() {
         let mut sh = SharedState::new(2048, SR);
         let h = OverlayGuiHandles::from_shared(&sh);
         let mut gui = OverlayGui::new();
-        let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::Main0 as u8, ..Default::default() };
+        let mut s = settings(32);
         gui.update(&h, &mut s, StereoLink::Linked);
         for hop in 1..=30 {
-            sh.overlay_tx.push(frame(hop, FFT, &[(1, 440.0, -20.0)])).ok().unwrap();
+            sh.overlay_tx.push(frame(hop, &[(1, 440.0, -20.0)])).ok().unwrap();
         }
         gui.update(&h, &mut s, StereoLink::Linked);
-        assert_eq!(gui.smoother.visible().count(), 1);
+        assert_eq!(gui.calm.visible().count(), 1);
+        assert_eq!(gui.calm.hop(), Some(30));
         gui.update(&h, &mut s, StereoLink::MidSide);
-        assert_eq!(gui.smoother.visible().count(), 0, "a trail clear also clears the smoother");
+        assert_eq!(gui.calm.visible().count(), 0, "a trail clear also clears Calm");
+        assert_eq!(gui.calm.hop(), None);
+    }
+
+    #[test]
+    fn hover_finds_held_marker() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings(32);
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..=30 {
+            sh.overlay_tx.push(frame(hop, &[(1, 440.0, -20.0)])).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let mut out = Vec::new();
+        collect_markers(rect(), &gui.calm, -100.0, 0.0, 1.0, &mut out);
+        assert_eq!(out.len(), 1);
+        let (pos, _) = out[0];
+        assert_eq!(gui.hovered_marker(rect(), pos, -100.0, 0.0, 1.0).map(|p| p.id), Some(1));
+
+        // The track ends; it is held for the calm time (62 ms at the 120 BPM fallback).
+        sh.overlay_tx.push(frame(31, &[])).ok().unwrap();
+        sh.overlay_tx.push(frame(32, &[])).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.calm.visible().count(), 1, "held");
+        let hit = gui.hovered_marker(rect(), pos, -100.0, 0.0, 1.0);
+        assert_eq!(hit.map(|p| p.id), Some(1), "hover reads the held marker");
+
+        // Well past hold and fade it is gone and can no longer be hovered.
+        for hop in 33..=60 {
+            sh.overlay_tx.push(frame(hop, &[])).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.calm.visible().count(), 0);
+        assert!(gui.hovered_marker(rect(), pos, -100.0, 0.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn calm_setting_changes_timing() {
+        let first_drawn = |calm_div: u16| {
+            let mut sh = SharedState::new(2048, SR);
+            sh.host_bpm.store(120.0);
+            let h = OverlayGuiHandles::from_shared(&sh);
+            let mut gui = OverlayGui::new();
+            let mut s = settings(calm_div);
+            gui.update(&h, &mut s, StereoLink::Linked);
+            for hop in 1..=80 {
+                sh.overlay_tx.push(frame(hop, &[(1, 440.0, -20.0)])).ok().unwrap();
+                gui.update(&h, &mut s, StereoLink::Linked);
+                if gui.calm.visible().count() > 0 {
+                    return Some(hop);
+                }
+            }
+            None
+        };
+        let fast = first_drawn(128).expect("1/128 draws");
+        let slow = first_drawn(4).expect("1/4 draws");
+        assert!(fast < slow, "1/128 at hop {fast}, 1/4 at hop {slow}");
     }
 }
 
@@ -738,8 +699,6 @@ mod calm_setting {
 mod calm_filter {
     use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
     use spectral_forge::editor::partial_overlay::{calm_seconds, frame_threshold_db, CalmMarkers, DrawnMarker};
-    use spectral_forge::editor::theme;
-
     const SR: f32 = 48_000.0;
     const N: u32 = 2048;
     const THR: f32 = -60.0;
@@ -946,6 +905,37 @@ mod calm_filter {
     }
 
     #[test]
+    fn takeover_nearest_wins_and_inherits_evidence() {
+        let mut r = Rig::new();
+        for _ in 0..30 {
+            r.push(&[(1, 440.0, -20.0), (2, 460.0, -20.0)]);
+        }
+        let last_460 = r.get(2).unwrap().partial.freq_hz;
+        let last_440 = r.get(1).unwrap().partial.freq_hz;
+        // 452 Hz is +46.6 c from 440 but -30.4 c from 460: the 460 entry is taken over.
+        r.push(&[(3, 452.0, -20.0)]);
+        let m = r.get(3).expect("taken over, drawn at once");
+        assert_eq!(m.alpha, 1.0);
+        assert!(cents(m.partial.freq_hz, last_460).abs() < 1.0, "{} vs {last_460}", m.partial.freq_hz);
+        assert!(r.get(2).is_none(), "the 460 entry became id 3");
+        let held = r.get(1).expect("the 440 entry stays held");
+        assert_eq!(held.alpha, 1.0);
+        assert!((held.partial.freq_hz - last_440).abs() < 1e-3);
+        assert_eq!(r.cm.visible().count(), 2);
+
+        // A vanished id that reappears one hop later more than 50 c from every held entry
+        // is fresh: not drawn until it earns evidence again.
+        let mut r = Rig::new();
+        for _ in 0..30 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        r.push(&[]);
+        r.push(&[(1, 500.0, -20.0)]);
+        assert!(r.cm.visible().all(|m| cents(m.partial.freq_hz, 500.0).abs() > 50.0), "fresh entry drawn");
+        assert_eq!(r.cm.visible().count(), 1, "only the old held marker");
+    }
+
+    #[test]
     fn format_change_clears() {
         let mk = |sr: f32, fft: u32, gap: u64| {
             let mut cm = CalmMarkers::new();
@@ -977,13 +967,20 @@ mod calm_filter {
         }
         assert_eq!(r.cm.visible().count(), 20);
         let end = hops_for(2.0 * t() + hop_s()) + 1;
+        let mut prev = [1.0f32; 21];
+        let mut saw_partial_fade = false;
         for k in 1..=end {
             r.push(&[]);
             for m in r.cm.visible() {
                 assert!(m.partial.freq_hz.is_finite() && m.partial.amp_db.is_finite(), "NaN at {k}");
                 assert!(m.alpha.is_finite() && m.alpha > 0.0 && m.alpha <= 1.0, "alpha {} at {k}", m.alpha);
+                let id = m.partial.id as usize;
+                assert!(m.alpha <= prev[id], "id {id} alpha rose {} -> {} at {k}", prev[id], m.alpha);
+                prev[id] = m.alpha;
+                saw_partial_fade |= m.alpha < 1.0;
             }
         }
+        assert!(saw_partial_fade, "no marker was seen mid-fade");
         assert_eq!(r.cm.visible().count(), 0);
         assert_eq!(r.cm.hop(), Some(r.hop));
     }
@@ -995,6 +992,5 @@ mod calm_filter {
         let f = frame_fmt(1, SR, N, &[(1, 100.0, -90.0)]);
         assert_eq!(frame_threshold_db(&f, -40.0), -96.0);
         assert_eq!(frame_threshold_db(&frame_fmt(1, SR, N, &[]), -40.0), -96.0);
-        let _ = theme::PARTIAL_CALM_W_MIN;
     }
 }
