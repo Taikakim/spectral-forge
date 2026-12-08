@@ -77,6 +77,7 @@ fn partials_overlay_default_is_off() {
     assert_eq!(d.hue_mode, 0);
     assert_eq!(d.source, 0);
     assert_eq!(d.sc_mode, 0);
+    assert_eq!(d.calm_div, 32);
     let p = SpectralForgeParams::default();
     assert!(!p.partials_overlay.lock().enabled);
 }
@@ -93,6 +94,7 @@ fn partials_overlay_survives_save_load() {
         gate_rel: 0.05,
         coast_hops: 5,
         sc_mode: 1,
+        calm_div: 16,
     };
     *p1.partials_overlay.lock() = s;
     let serialized = p1.serialize_fields();
@@ -119,4 +121,5 @@ fn partials_overlay_missing_key_or_fields_load_defaults() {
     assert!(got.enabled);
     assert_eq!(got.rel_threshold_db, -60.0);
     assert_eq!(got.coast_hops, 2);
+    assert_eq!(got.calm_div, 32, "an old save without calm_div loads as 1/32");
 }

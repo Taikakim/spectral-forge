@@ -60,6 +60,9 @@ pub struct SharedState {
     pub tracker_rel_threshold_db: Arc<AtomicF32>,
     pub tracker_gate_rel: Arc<AtomicF32>,
     pub tracker_coast_hops: Arc<AtomicU32>,
+    /// Host tempo in BPM, stored once per block by the audio thread (0.0 = unknown).
+    /// Read by the overlay's Calm setting.
+    pub host_bpm: Arc<AtomicF32>,
 
     /// Per-node modulation ring state. GUI writes on click; audio thread may
     /// clone for RT-safe read (378-byte copy, no heap).
@@ -78,6 +81,7 @@ pub struct OverlayGuiHandles {
     pub tracker_rel_threshold_db: Arc<AtomicF32>,
     pub tracker_gate_rel: Arc<AtomicF32>,
     pub tracker_coast_hops: Arc<AtomicU32>,
+    pub host_bpm: Arc<AtomicF32>,
 }
 
 impl OverlayGuiHandles {
@@ -90,6 +94,7 @@ impl OverlayGuiHandles {
             tracker_rel_threshold_db: shared.tracker_rel_threshold_db.clone(),
             tracker_gate_rel: shared.tracker_gate_rel.clone(),
             tracker_coast_hops: shared.tracker_coast_hops.clone(),
+            host_bpm: shared.host_bpm.clone(),
         }
     }
 }
@@ -163,6 +168,7 @@ impl SharedState {
             tracker_rel_threshold_db: Arc::new(AtomicF32::new(cfg_default.rel_threshold_db)),
             tracker_gate_rel: Arc::new(AtomicF32::new(cfg_default.gate_rel)),
             tracker_coast_hops: Arc::new(AtomicU32::new(cfg_default.coast_hops)),
+            host_bpm: Arc::new(AtomicF32::new(0.0)),
         }
     }
 

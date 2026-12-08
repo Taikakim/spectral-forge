@@ -784,6 +784,7 @@ impl Pipeline {
         // Modules consuming these don't ship until Phase 2 (Rhythm), so a 0.0
         // default is currently equivalent to "no BPM info available".
         ctx.bpm = transport.tempo.unwrap_or(0.0) as f32;
+        shared.host_bpm.store(ctx.bpm);
         ctx.beat_position = transport.pos_beats().unwrap_or(0.0);
         // Attach history as the *prior* block's snapshot — readers always look back.
         ctx.history = Some(history_ref);

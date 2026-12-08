@@ -41,6 +41,9 @@ pub struct PartialsOverlaySettings {
     pub coast_hops: u32,
     /// Sidechain tracking: 0 = Mono, 1 = Stereo.
     pub sc_mode: u8,
+    /// Calm: the note-value denominator of the minimum marker display time
+    /// (`1/calm_div` note; one of `CALM_DIVS`). Default 32.
+    pub calm_div: u16,
 }
 
 impl Default for PartialsOverlaySettings {
@@ -54,7 +57,50 @@ impl Default for PartialsOverlaySettings {
             gate_rel: d.gate_rel,
             coast_hops: d.coast_hops,
             sc_mode: 0,
+            calm_div: 32,
         }
+    }
+}
+
+/// Calm note values offered by the controls row, shortest first.
+pub const CALM_DIVS: [u16; 6] = [128, 64, 32, 16, 8, 4];
+
+/// BPM used when the host reports none (or an implausible value).
+const CALM_FALLBACK_BPM: f32 = 120.0;
+
+fn calm_bpm_valid(bpm: f32) -> bool {
+    bpm.is_finite() && (20.0..=999.0).contains(&bpm)
+}
+
+/// The `CALM_DIVS` entry nearest `calm_div` in log terms (0 counts as 1; first minimum wins).
+fn calm_snap(calm_div: u16) -> u16 {
+    let target = (calm_div.max(1) as f32).ln();
+    let mut best = CALM_DIVS[0];
+    let mut best_d = f32::INFINITY;
+    for &d in CALM_DIVS.iter() {
+        let dist = ((d as f32).ln() - target).abs();
+        if dist < best_d {
+            best_d = dist;
+            best = d;
+        }
+    }
+    best
+}
+
+/// Length in seconds of one `1/calm_div` note (a whole note is 4 beats). `calm_div` snaps to
+/// the nearest `CALM_DIVS` entry; a bpm that is not finite or outside 20..=999 uses 120.
+pub fn calm_seconds(calm_div: u16, bpm: f32) -> f32 {
+    let bpm = if calm_bpm_valid(bpm) { bpm } else { CALM_FALLBACK_BPM };
+    4.0 * (60.0 / bpm) / calm_snap(calm_div) as f32
+}
+
+/// Controls-row text for Calm: `"1/32"` when the host tempo is valid, otherwise the
+/// fallback-tempo length in milliseconds (`"62 ms"`).
+pub fn calm_label(calm_div: u16, bpm: f32) -> String {
+    if calm_bpm_valid(bpm) {
+        format!("1/{}", calm_snap(calm_div))
+    } else {
+        format!("{} ms", (calm_seconds(calm_div, bpm) * 1000.0).round_ties_even() as i64)
     }
 }
 

@@ -692,3 +692,45 @@ mod smoothing {
         assert_eq!(gui.smoother.visible().count(), 0, "a trail clear also clears the smoother");
     }
 }
+
+mod calm_setting {
+    use spectral_forge::editor::partial_overlay::{calm_label, calm_seconds, PartialsOverlaySettings, CALM_DIVS};
+
+    #[test]
+    fn calm_seconds_tempo_synced() {
+        assert!((calm_seconds(32, 120.0) - 0.0625).abs() < 1e-6);
+        assert!((calm_seconds(4, 60.0) - 1.0).abs() < 1e-6);
+        assert!((calm_seconds(128, 240.0) - 0.0078125).abs() < 1e-7);
+    }
+
+    #[test]
+    fn calm_seconds_falls_back_to_120() {
+        for bpm in [0.0, -5.0, f32::NAN, f32::INFINITY, 5.0, 5000.0] {
+            assert!((calm_seconds(32, bpm) - 0.0625).abs() < 1e-6, "bpm {bpm}");
+        }
+    }
+
+    #[test]
+    fn calm_div_snaps_to_nearest() {
+        assert_eq!(calm_seconds(30, 120.0), calm_seconds(32, 120.0));
+        assert_eq!(calm_seconds(0, 120.0), calm_seconds(4, 120.0)); // 0 is treated as 1: nearest is 1/4
+        assert_eq!(calm_seconds(9999, 120.0), calm_seconds(128, 120.0));
+    }
+
+    #[test]
+    fn calm_label_forms() {
+        assert_eq!(calm_label(32, 120.0), "1/32");
+        assert_eq!(calm_label(32, 0.0), "62 ms");
+    }
+
+    #[test]
+    fn calm_default_and_host_bpm_handle() {
+        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+        assert_eq!(PartialsOverlaySettings::default().calm_div, 32);
+        assert!(CALM_DIVS.contains(&32));
+        let sh = SharedState::new(2048, 44100.0);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        sh.host_bpm.store(133.0);
+        assert_eq!(h.host_bpm.load(), 133.0);
+    }
+}
