@@ -94,6 +94,47 @@ second at most half of the table in §1 and loud-track median life at least doub
 chatter bounds still pass; synthetic stand-ins (§6) pin the gains in CI; p99 still within 0.5 % of a
 core per channel.
 
+**Step 0 results (2026-12-09)**
+
+Measured with `examples/track_stats.rs` on the two clips of §1 (saw lead = clip 1, SID backing =
+clip 2) using `PartialTracker::ended()` (end reasons) and `base_threshold_db()`. "Loud" = the track's
+level came within 20 dB of its frame's loudest partial at some hop. A death is a track that
+entered `Dying`; deaths by reason are percentages of deaths. A re-birth is a birth of a new id
+within +-2 hops of the dead track's last output hop and +-100 cents of its last frequency (each
+death counted once); "alt" anchors the same window at the hop the track turned `Dying` instead.
+
+| N | clip | births/s | deaths all / loud | Level / CoastExpired / Lost (loud) | re-births all / loud | alt re-births loud |
+|---|---|---|---|---|---|---|
+| 1024 | 1 | 184.1 | 1147 / 170 | 0 / 100 % / 0 | 38.5 % / 42.9 % | 53.5 % |
+| 1024 | 2 | 439.2 | 13544 / 3621 | 0 / 100 % / 0 | 46.0 % / 52.4 % | 53.8 % |
+| 1024 | both | | 14691 / 3791 | 0 / 100 % / 0 | 45.4 % / 51.9 % | 53.8 % |
+| 2048 | 1 | 189.4 | 1172 / 123 | 0 / 100 % / 0 | 36.0 % / 40.7 % | 49.6 % |
+| 2048 | 2 | 549.0 | 16915 / 2884 | 0 / 2883 / 1 | 36.3 % / 42.3 % | 46.9 % |
+| 2048 | both | | 18087 / 3007 | 0 / 3006 / 1 | 36.2 % / 42.2 % | 47.0 % |
+| 4096 | 1 | 226.8 | 1388 / 114 | 0 / 100 % / 0 | 40.6 % / 51.8 % | 50.0 % |
+| 4096 | 2 | 581.9 | 17904 / 2277 | 0 / 2264 / 13 | 59.3 % / 54.5 % | 50.4 % |
+| 4096 | both | | 19292 / 2391 | 0 / 2378 / 13 | 57.9 % / 54.3 % | 50.4 % |
+
+Threshold jumps (`base_threshold_db` rose >= 6 dB over the lowest of the previous 3 hops):
+`Level` deaths are 0 at every N, so the specified measure is 0 of 0. As a supplementary
+measure, the share of `CoastExpired` deaths whose coast began in a jump hop (the hop the peak
+vanished) is, clip 1 / clip 2 / both: N=1024 4.9 % / 13.6 % / 12.9 %; N=2048 11.2 % / 26.7 % /
+25.7 %; N=4096 22.8 % / 36.7 % / 35.7 %.
+
+**Finding: `Level` is a dead branch at stage 1.** Peaks are detected at the death threshold
+itself and a parabolic peak is never below its bin magnitude, so a matched peak never reads
+below the death threshold. A track whose level falls below threshold loses its peak instead and
+ends as `CoastExpired`; "below threshold" and "no peak in gate" cannot be told apart by end reason.
+Essentially every death is therefore `CoastExpired` (all but 1 of 18087 at N = 2048), which makes
+R3 true by construction and R2 vacuous as specified.
+
+**Selection rules, at N = 2048 from the summed counts of both clips** (per-clip in brackets, clip 1 / clip 2):
+- **R1, re-join (Task 5): MET (42.2 %)**: loud re-births 1269 of 3007 loud deaths [40.7 % / 42.3 %].
+- **R2, threshold smoothing (Task 6): NOT MET (0.0 %)**: 0 of 0 `Level` deaths [n/a / n/a]. On the
+  supplementary measure it is borderline, 25.7 % [11.2 % / 26.7 %], and clip 1 alone is below 25 %.
+- **R3, uncertainty gate (Task 7): MET (100.0 %)**: loud `CoastExpired` 3006 of 3007 loud deaths
+  [100 % / 99.97 %]. Not discriminating: see the finding above.
+
 ### 4.2 Calm (display only)
 
 One Tune-panel knob, **Calm**, in tempo-synced note values from 1/128 to 1/4 *(default 1/32)*,

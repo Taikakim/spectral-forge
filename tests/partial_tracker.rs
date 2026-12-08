@@ -131,7 +131,9 @@ fn kalman_tracks_linear_glide() {
 
 // ── Task 2: tracker core ────────────────────────────────────────────────────
 
-use spectral_forge::dsp::partial_tracker::{Partial, PartialState, PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{
+    EndReason, Partial, PartialState, PartialTracker, TrackerConfig,
+};
 use std::collections::HashMap;
 
 /// Run a fresh tracker over a signal; returns (per-hop partial snapshots, hop seconds).
@@ -1121,4 +1123,126 @@ fn estimate_freq_bins_equals_estimate_freq() {
             }
         }
     }
+}
+
+// ── End-reason events (stage 2, Step 0) ────────────────────────────────────
+
+/// Frames of a loud 1 kHz sine plus a 3 kHz sine whose level is scaled by `gain(hop)`
+/// (the STFT is linear, so scaling a frame scales the sine exactly).
+fn two_sine_frames(
+    n: usize,
+    sr: f64,
+    hops: usize,
+    b_amp: f64,
+    gain: impl Fn(usize) -> f32,
+) -> Vec<Vec<num_complex::Complex<f32>>> {
+    let len = (n / 4) * (hops - 1) + n;
+    let a = common::stft_frames(&sine(1000.0, sr, 0.5, len), n);
+    let b = common::stft_frames(&sine(3000.0, sr, b_amp, len), n);
+    (0..hops)
+        .map(|h| a[h].iter().zip(&b[h]).map(|(x, y)| x + y * gain(h)).collect())
+        .collect()
+}
+
+/// Runs the tracker; returns, per hop, the ended list and the live ids near `f_hz`.
+fn run_ended(
+    frames: &[Vec<num_complex::Complex<f32>>],
+    n: usize,
+    sr: f32,
+    cfg: &TrackerConfig,
+    f_hz: f32,
+) -> (Vec<Vec<(u32, EndReason)>>, Vec<Option<u32>>) {
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let (mut ended, mut ids) = (Vec::new(), Vec::new());
+    for fr in frames {
+        let ps = tr.process_hop(fr, cfg);
+        ids.push(ps.iter().find(|p| (p.freq_hz - f_hz).abs() < 30.0).map(|p| p.id));
+        ended.push(tr.ended().to_vec());
+    }
+    (ended, ids)
+}
+
+#[test]
+fn end_reason_level_drop_is_coast_expired() {
+    // Step 0 finding: `EndReason::Level` is effectively unreachable at stage 1. Peaks are
+    // detected at the death threshold itself (`detect_peaks` at `T − death_margin`) and the
+    // parabolic amplitude is never below the bin magnitude, so a matched peak never reads
+    // below `death_lin`. A level drop therefore makes the peak vanish, and the track ends as
+    // `CoastExpired` after `coast_hops`. Loud A at -6 dBFS puts T = -66 dB and the death
+    // threshold at -70 dB; B is stationary at -60 dBFS, then drops 70 dB in one hop.
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let drop_hop = 15usize;
+    let frames = two_sine_frames(n, sr as f64, 30, 0.001, |h| {
+        if h < drop_hop { 1.0 } else { 10f32.powf(-70.0 / 20.0) }
+    });
+    let (ended, ids) = run_ended(&frames, n, sr, &cfg, 3000.0);
+    let b = ids[10].expect("B tracked before the drop");
+    let hit: Vec<(usize, EndReason)> = ended
+        .iter()
+        .enumerate()
+        .flat_map(|(h, e)| e.iter().filter(|(id, _)| *id == b).map(move |(_, r)| (h, *r)))
+        .collect();
+    assert_eq!(hit, vec![(drop_hop + cfg.coast_hops as usize, EndReason::CoastExpired)]);
+    assert!(ended.iter().flatten().all(|(_, r)| *r != EndReason::Level));
+}
+
+#[test]
+fn end_reason_coast() {
+    // A sine that stops: no peak, coasts coast_hops hops, then ends as CoastExpired.
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let mut sig = sine(1000.0, sr as f64, 0.5, n * 8);
+    sig.resize(n * 20, 0.0);
+    let frames = common::stft_frames(&sig, n);
+    let (ended, ids) = run_ended(&frames, n, sr, &cfg, 1000.0);
+    let id = ids[4].expect("sine tracked");
+    let found: Vec<(usize, EndReason)> = ended
+        .iter()
+        .enumerate()
+        .flat_map(|(h, e)| e.iter().filter(|(i, _)| *i == id).map(move |(_, r)| (h, *r)))
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, EndReason::CoastExpired);
+    // The end event is the hop the track turns Dying; it coasted coast_hops hops before.
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let mut states = Vec::new();
+    for fr in &frames {
+        let st = tr.process_hop(fr, &cfg).iter().find(|p| p.id == id).map(|p| p.state);
+        states.push(st);
+    }
+    let e = found[0].0;
+    assert_eq!(states[e], Some(PartialState::Dying));
+    assert_ne!(states[e - 1], Some(PartialState::Dying));
+    for k in 1..=cfg.coast_hops as usize {
+        assert_eq!(states[e - k], Some(PartialState::Coasting), "hop {}", e - k);
+    }
+}
+
+#[test]
+fn ended_is_cleared_each_hop() {
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let mut sig = sine(1000.0, sr as f64, 0.5, n * 8);
+    sig.resize(n * 20, 0.0);
+    let frames = common::stft_frames(&sig, n);
+    let (ended, _) = run_ended(&frames, n, sr, &cfg, 1000.0);
+    let total: usize = ended.iter().map(|e| e.len()).sum();
+    assert_eq!(total, 1, "one track, one end event, not repeated: {ended:?}");
+    assert_eq!(ended.iter().filter(|e| !e.is_empty()).count(), 1);
+}
+
+#[test]
+fn base_threshold_db_follows_loudest_peak() {
+    let cfg = TrackerConfig::default();
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&sine(1000.0, sr as f64, 0.5, n * 4), n);
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    tr.process_hop(&frames[2], &cfg);
+    // Loudest peak is about -6 dBFS, so T = -6 - 60 = -66 dB (the floor is far lower).
+    let t = tr.base_threshold_db();
+    assert!((t - -66.0).abs() < 1.0, "T = {t}");
 }

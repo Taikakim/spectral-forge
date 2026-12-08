@@ -21,7 +21,7 @@ use num_complex::Complex;
 use super::freq_est::{estimate_freq_bins, parabolic_peak};
 use super::kalman::Kalman2;
 use super::matcher::{GreedyMatcher, NO_PEAK};
-use super::types::{Partial, PartialState, TrackerConfig, MAX_TRACKS};
+use super::types::{EndReason, Partial, PartialState, TrackerConfig, MAX_TRACKS};
 use crate::dsp::modules::PeakInfo;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
 use crate::dsp::plpv::detect_peaks;
@@ -102,6 +102,10 @@ pub struct PartialTracker {
     track_assign: Vec<u32>,
     matcher: GreedyMatcher,
     out: Vec<Partial>,
+    /// Tracks that entered `Dying` in the last `process_hop`, with the cause.
+    ended: Vec<(u32, EndReason)>,
+    /// This hop's base threshold `T` (dB).
+    base_db: f32,
 }
 
 impl Default for PartialTracker {
@@ -132,6 +136,8 @@ impl PartialTracker {
             track_assign: vec![NO_PEAK; MAX_TRACKS],
             matcher: GreedyMatcher::new(),
             out: Vec::with_capacity(MAX_TRACKS),
+            ended: Vec::with_capacity(MAX_TRACKS),
+            base_db: f32::NEG_INFINITY,
         };
         t.reset(48_000.0, 2048);
         t
@@ -148,6 +154,8 @@ impl PartialTracker {
         self.prev_bins.fill(Complex::new(0.0, 0.0));
         self.tracks.clear();
         self.out.clear();
+        self.ended.clear();
+        self.base_db = f32::NEG_INFINITY;
     }
 
     /// The partials produced by the last `process_hop`, sorted by frequency.
@@ -155,9 +163,21 @@ impl PartialTracker {
         &self.out
     }
 
+    /// Tracks that entered `Dying` in the last `process_hop`, with the cause. Cleared at the
+    /// start of every hop; preallocated, so reading it never allocates.
+    pub fn ended(&self) -> &[(u32, EndReason)] {
+        &self.ended
+    }
+
+    /// This hop's base threshold `T` in dB (peak detection runs at `T − death_margin`).
+    pub fn base_threshold_db(&self) -> f32 {
+        self.base_db
+    }
+
     /// Process one STFT frame (`fft_size/2 + 1` bins, periodic Hann window).
     /// Returns the live partials sorted by frequency. Never allocates.
     pub fn process_hop(&mut self, bins: &[Complex<f32>], cfg: &TrackerConfig) -> &[Partial] {
+        self.ended.clear();
         let n = self.fft_size;
         let nb = n / 2 + 1;
         debug_assert!(bins.len() >= nb);
@@ -177,6 +197,7 @@ impl PartialTracker {
         let max_db = if max_amp > 0.0 { 20.0 * max_amp.log10() } else { f32::NEG_INFINITY };
         // Base threshold T; the floor applies to the death threshold T − margin.
         let base_db = (max_db + cfg.rel_threshold_db).max(cfg.floor_dbfs + cfg.death_margin_db);
+        self.base_db = base_db;
         let death_db = base_db - cfg.death_margin_db;
         let death_lin = db_to_lin(death_db);
         let birth_lin = db_to_lin(base_db + cfg.birth_margin_db);
@@ -261,6 +282,7 @@ impl PartialTracker {
                     t.amp = pm.amp.min(t.amp);
                     enter(t, PartialState::Dying);
                     t.fade_lvl = t.fade_lvl.saturating_sub(1);
+                    self.ended.push((t.id, EndReason::Level));
                 } else {
                     t.amp = pm.amp;
                     t.fade_lvl = (t.fade_lvl + 1).min(full);
@@ -283,6 +305,8 @@ impl PartialTracker {
                 if t.state_hops > cfg.coast_hops || lost {
                     enter(t, PartialState::Dying);
                     t.fade_lvl = t.fade_lvl.saturating_sub(1);
+                    let why = if lost { EndReason::Lost } else { EndReason::CoastExpired };
+                    self.ended.push((t.id, why));
                 }
             }
         }

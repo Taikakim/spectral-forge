@@ -87,12 +87,19 @@ fn process_hop_does_not_allocate() {
     let mut tr = PartialTracker::new();
     tr.reset(sr, n);
     let mut total = 0usize;
+    let mut ended_total = 0usize;
+    let mut t_sum = 0.0f32;
     let allocs = allocs_in(|| {
         for fr in frames.iter().take(200) {
             total += tr.process_hop(fr, &cfg).len();
+            // The end-reason list and base threshold are read on the same audio path.
+            ended_total += tr.ended().len();
+            t_sum += tr.base_threshold_db();
         }
     });
     assert!(total > 0);
+    assert!(ended_total > 0, "ended() not exercised");
+    assert!(t_sum.is_finite());
     assert_eq!(allocs, 0, "process_hop allocated {allocs} times");
 }
 

@@ -1,17 +1,86 @@
 //! Scratch diagnostic (not part of the plugin): run the stage-1 partial tracker over a raw
 //! mono f32le file and report track churn. Usage:
-//!   cargo run --release --example track_stats -- <file.f32> <sample_rate> [fft_size]
+//!   cargo run --release --example track_stats -- <file.f32[,more.f32...]> <sample_rate> [fft_size]
+//! Several comma-separated files are analysed one by one, then their counts are summed and the
+//! stage-2 selection rules R1-R3 (design spec 4.1) are evaluated on the sums.
+//! Besides churn metrics it reports why tracks ended (`PartialTracker::ended`), re-births and
+//! threshold jumps (Step 0 of tracker stage 2).
 use std::collections::HashMap;
 
 use num_complex::Complex;
 use realfft::RealFftPlanner;
-use spectral_forge::dsp::partial_tracker::{PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{EndReason, PartialTracker, TrackerConfig};
 
-fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let bytes = std::fs::read(&a[1]).unwrap();
-    let sr: f32 = a[2].parse().unwrap();
-    let n: usize = a.get(3).map_or(2048, |s| s.parse().unwrap());
+/// Counts for the Step 0 tables; `[all, loud]` pairs where a loud subset exists.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    deaths: [usize; 2],
+    /// Deaths by reason: Level, CoastExpired, Lost.
+    by_reason: [[usize; 2]; 3],
+    /// Deaths with a birth within +-2 hops of the track's last hop and +-100 cents of its last freq.
+    rebirth: [usize; 2],
+    /// Same, with the window anchored at the end event hop (the hop the track turned Dying).
+    rebirth_at_end: [usize; 2],
+    /// Level deaths, and those in a hop where base_threshold_db rose >= 6 dB within 3 hops.
+    level: usize,
+    level_jump: usize,
+    /// CoastExpired deaths, and those whose coast began in a threshold-jump hop (supplementary).
+    coast: usize,
+    coast_jump: usize,
+}
+
+impl Counts {
+    fn add(&mut self, o: &Counts) {
+        for i in 0..2 {
+            self.deaths[i] += o.deaths[i];
+            self.rebirth[i] += o.rebirth[i];
+            self.rebirth_at_end[i] += o.rebirth_at_end[i];
+            for r in 0..3 {
+                self.by_reason[r][i] += o.by_reason[r][i];
+            }
+        }
+        self.level += o.level;
+        self.level_jump += o.level_jump;
+        self.coast += o.coast;
+        self.coast_jump += o.coast_jump;
+    }
+}
+
+fn pct(a: usize, b: usize) -> f32 {
+    if b == 0 { 0.0 } else { 100.0 * a as f32 / b as f32 }
+}
+
+fn print_counts(c: &Counts) {
+    for (i, label) in ["all", "loud"].iter().enumerate() {
+        let d = c.deaths[i];
+        println!(
+            "  deaths {label}: {d}  Level {} ({:.0}%)  CoastExpired {} ({:.0}%)  Lost {} ({:.0}%)",
+            c.by_reason[0][i], pct(c.by_reason[0][i], d),
+            c.by_reason[1][i], pct(c.by_reason[1][i], d),
+            c.by_reason[2][i], pct(c.by_reason[2][i], d),
+        );
+        println!(
+            "  re-births {label}: {} of {d} ({:.1}%)   [window anchored at end event: {} ({:.1}%)]",
+            c.rebirth[i], pct(c.rebirth[i], d), c.rebirth_at_end[i], pct(c.rebirth_at_end[i], d),
+        );
+    }
+    println!(
+        "  threshold jumps: Level deaths {} of {} ({:.1}%)   [supplementary: CoastExpired deaths whose coast began in a jump hop: {} of {} ({:.1}%)]",
+        c.level_jump, c.level, pct(c.level_jump, c.level), c.coast_jump, c.coast, pct(c.coast_jump, c.coast),
+    );
+}
+
+/// base[h] rose >= 6 dB over the lowest of the previous three hops' base thresholds.
+fn threshold_jump(base: &[f32], h: usize) -> bool {
+    if h == 0 || !base[h].is_finite() {
+        return false;
+    }
+    let lo = base[h.saturating_sub(3)..h].iter().copied().filter(|b| b.is_finite()).fold(f32::INFINITY, f32::min);
+    lo.is_finite() && base[h] - lo >= 6.0
+}
+
+fn analyse(path: &str, sr: f32, n: usize) -> Counts {
+    let bytes = std::fs::read(path).unwrap();
     let sig: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let hop = n / 4;
     let hop_ms = hop as f32 / sr * 1000.0;
@@ -22,8 +91,9 @@ fn main() {
     tr.reset(sr, n);
 
     // id -> (first hop, last hop, peak amp dB relative to frame max, sum |dcents|, n dcents, last freq)
-    struct T { first: usize, last: usize, peak_rel: f32, jit: f64, nj: u32, lastf: f32 }
+    struct T { first: usize, last: usize, peak_rel: f32, jit: f64, nj: u32, lastf: f32, firstf: f32, end: Option<(usize, EndReason)> }
     let mut tracks: HashMap<u32, T> = HashMap::new();
+    let mut base: Vec<f32> = Vec::new();
     let mut hops = 0usize;
     let mut track_hops = 0usize;
     let mut start = 0;
@@ -32,11 +102,13 @@ fn main() {
     while start + n <= sig.len() {
         for i in 0..n { buf[i] = sig[start + i] * win[i]; }
         fft.process(&mut buf, &mut spec).unwrap();
-        let ps = tr.process_hop(&spec, &cfg);
+        tr.process_hop(&spec, &cfg);
+        let ps = tr.partials();
+        base.push(tr.base_threshold_db());
         let maxa = ps.iter().map(|p| p.amp).fold(1e-12f32, f32::max);
         for p in ps {
             let rel = 20.0 * (p.amp.max(1e-12) / maxa).log10();
-            let t = tracks.entry(p.id).or_insert(T { first: hops, last: hops, peak_rel: -999.0, jit: 0.0, nj: 0, lastf: p.freq_hz });
+            let t = tracks.entry(p.id).or_insert(T { first: hops, last: hops, peak_rel: -999.0, jit: 0.0, nj: 0, lastf: p.freq_hz, firstf: p.freq_hz, end: None });
             if t.last + 1 == hops && t.lastf > 0.0 && p.freq_hz > 0.0 {
                 t.jit += (1200.0 * (p.freq_hz / t.lastf).log2()).abs() as f64;
                 t.nj += 1;
@@ -44,6 +116,10 @@ fn main() {
             t.last = hops;
             t.lastf = p.freq_hz;
             t.peak_rel = t.peak_rel.max(rel);
+        }
+        // Ended ids were born at least one hop ago, so they are already in the map.
+        for &(id, why) in tr.ended() {
+            tracks.get_mut(&id).unwrap().end = Some((hops, why));
         }
         track_hops += ps.len();
         hops += 1;
@@ -65,5 +141,70 @@ fn main() {
         println!("  {label}: n={}  life ms p25/p50/p75/p95 = {:.0}/{:.0}/{:.0}/{:.0}  <50ms {:.0}%  <100ms {:.0}%  <250ms {:.0}%  marker-time in >=250ms tracks {:.0}%  median per-hop |dcents| {:.1}",
             life.len(), q(0.25), q(0.5), q(0.75), q(0.95), short(50.0), short(100.0), short(250.0), long_share,
             jit.get(jit.len() / 2).copied().unwrap_or(0.0));
+    }
+
+    // ── Why tracks ended, re-births, threshold jumps ──────────────────────
+    let mut births_by_hop: Vec<Vec<(u32, f32)>> = vec![Vec::new(); hops];
+    for (&id, t) in &tracks {
+        births_by_hop[t.first].push((id, t.firstf));
+    }
+    let near = |h_lo: usize, h_hi: usize, id: u32, f: f32| {
+        (h_lo..=h_hi.min(hops - 1)).any(|h| {
+            births_by_hop[h].iter().any(|&(b, bf)| b != id && f > 0.0 && bf > 0.0 && (1200.0 * (bf / f).log2()).abs() <= 100.0)
+        })
+    };
+    let mut c = Counts::default();
+    for (&id, t) in &tracks {
+        let Some((e, why)) = t.end else { continue };
+        let loud = t.peak_rel >= -20.0;
+        let r = match why { EndReason::Level => 0, EndReason::CoastExpired => 1, EndReason::Lost => 2 };
+        let rb = near(t.last.saturating_sub(2), t.last + 2, id, t.lastf);
+        let rb_end = near(e.saturating_sub(2), e + 2, id, t.lastf);
+        for (i, on) in [(0, true), (1, loud)] {
+            if !on { continue; }
+            c.deaths[i] += 1;
+            c.by_reason[r][i] += 1;
+            c.rebirth[i] += rb as usize;
+            c.rebirth_at_end[i] += rb_end as usize;
+        }
+        match why {
+            EndReason::Level => {
+                c.level += 1;
+                c.level_jump += threshold_jump(&base, e) as usize;
+            }
+            EndReason::CoastExpired => {
+                c.coast += 1;
+                // The peak vanished in the hop the coast began: coast_hops before the end event.
+                c.coast_jump += threshold_jump(&base, e.saturating_sub(cfg.coast_hops as usize)) as usize;
+            }
+            EndReason::Lost => {}
+        }
+    }
+    print_counts(&c);
+    c
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let sr: f32 = a[2].parse().unwrap();
+    let n: usize = a.get(3).map_or(2048, |s| s.parse().unwrap());
+    let files: Vec<&str> = a[1].split(',').collect();
+    let mut sum = Counts::default();
+    for f in &files {
+        if files.len() > 1 {
+            println!("== clip {} ==", f.rsplit('/').next().unwrap_or(f));
+        }
+        sum.add(&analyse(f, sr, n));
+    }
+    if files.len() > 1 {
+        println!("== combined ({} clips, N={n}) ==", files.len());
+        print_counts(&sum);
+        let verdict = |name: &str, what: &str, num: usize, den: usize| {
+            let p = pct(num, den);
+            println!("  {name}: {} ({p:.1} %)  {what}: {num} of {den}", if p >= 25.0 { "MET" } else { "NOT MET" });
+        };
+        verdict("R1", "loud re-births / loud deaths", sum.rebirth[1], sum.deaths[1]);
+        verdict("R2", "threshold-jump Level deaths / Level deaths", sum.level_jump, sum.level);
+        verdict("R3", "loud CoastExpired / loud deaths", sum.by_reason[1][1], sum.deaths[1]);
     }
 }

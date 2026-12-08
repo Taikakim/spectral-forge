@@ -16,6 +16,17 @@ pub enum PartialState {
     Dying,
 }
 
+/// Why a track entered `Dying` (see `PartialTracker::ended`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// Matched to a peak whose amplitude fell below the death threshold.
+    Level,
+    /// No peak in the gate for more than `coast_hops` hops.
+    CoastExpired,
+    /// The prediction left (0, Nyquist), so the track could never be matched again.
+    Lost,
+}
+
 /// One tracked sinusoidal partial for the current hop.
 #[derive(Clone, Copy, Debug)]
 pub struct Partial {
