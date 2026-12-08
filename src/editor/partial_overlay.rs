@@ -487,6 +487,244 @@ impl MarkerSmoother {
     }
 }
 
+// ─── Calm filter ─────────────────────────────────────────────────────────────
+
+/// A marker as drawn by `CalmMarkers`: smoothed frequency and level, the newest id and
+/// state, and an opacity (1 while live or held, then fading to 0).
+#[derive(Clone, Copy, Debug)]
+pub struct DrawnMarker {
+    pub partial: CompactPartial,
+    pub alpha: f32,
+}
+
+/// The tracker's base threshold for a frame: the loudest partial's level plus
+/// `rel_threshold_db`, floored at -100 dBFS + 4 dB. An empty frame gives -96 dBFS.
+pub fn frame_threshold_db(f: &OverlayFrame, rel_threshold_db: f32) -> f32 {
+    const FLOOR_DB: f32 = -100.0 + 4.0;
+    let mut max_db = f32::NEG_INFINITY;
+    for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
+        if p.amp_db.is_finite() && p.amp_db > max_db {
+            max_db = p.amp_db;
+        }
+    }
+    if max_db == f32::NEG_INFINITY {
+        return FLOOR_DB;
+    }
+    (max_db + rel_threshold_db).max(FLOOR_DB)
+}
+
+/// One track's calm state. `x` / `dx` are the 1-euro filter outputs and filtered
+/// derivatives for `[log2(freq_hz), amp_db]`.
+#[derive(Clone, Copy)]
+struct CalmEntry {
+    /// Newest id and state; `freq_hz` / `amp_db` are unused (see `x`).
+    partial: CompactPartial,
+    x: [f32; 2],
+    dx: [f32; 2],
+    /// Weighted seconds of evidence collected.
+    evidence: f32,
+    /// Sticky: set once `evidence` reaches the calm time.
+    drawn: bool,
+    /// Seconds since the id vanished (held entries only).
+    held_s: f32,
+    /// Scratch flag for the current push.
+    seen: bool,
+}
+
+/// One step of a 1-euro filter: derivative `dx = (raw - x)/dt` low-passed with `a_d`,
+/// cutoff `fc_min + beta * |dx|`, output one-pole with `a = 1 / (1 + 1/(2 pi fc dt))`.
+fn one_euro_step(x: &mut f32, dx: &mut f32, raw: f32, dt: f32, a_d: f32, fc_min: f32, beta: f32) {
+    let d = (raw - *x) / dt;
+    *dx += a_d * (d - *dx);
+    let fc = fc_min + beta * dx.abs();
+    let a = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * fc * dt));
+    *x += a * (raw - *x);
+}
+
+/// Evidence weight for a partial `db_above` dB over the tracker threshold.
+fn calm_weight(db_above: f32) -> f32 {
+    let t = (db_above / th::PARTIAL_CALM_W_FULL_DB).clamp(0.0, 1.0);
+    th::PARTIAL_CALM_W_MIN + (1.0 - th::PARTIAL_CALM_W_MIN) * t
+}
+
+/// GUI-side adaptive display filter (design §4.2): a 1-euro glide per track id, evidence
+/// before a marker is shown, hold then fade when an id vanishes, and take-over of a held
+/// marker by a new id within `PARTIAL_CALM_TAKEOVER_CENTS`. A hop gap or a sample-rate /
+/// FFT-size change clears everything. Display only: the tracker, `ctx.partials` and the
+/// trail never see these values.
+pub struct CalmMarkers {
+    /// Ids present in the newest frame, sorted by id.
+    live: Vec<CalmEntry>,
+    next: Vec<CalmEntry>,
+    /// Drawn ids that vanished and are holding / fading (unordered).
+    held: Vec<CalmEntry>,
+    /// Scratch: this frame's ids not yet known.
+    fresh: Vec<CompactPartial>,
+    /// (hop, sample_rate, fft_size) of the newest frame.
+    meta: Option<(u64, f32, u32)>,
+    calm_s: f32,
+}
+
+impl Default for CalmMarkers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CalmMarkers {
+    pub fn new() -> Self {
+        Self {
+            live: Vec::with_capacity(MAX_TRACKS),
+            next: Vec::with_capacity(MAX_TRACKS),
+            held: Vec::with_capacity(MAX_TRACKS),
+            fresh: Vec::with_capacity(MAX_TRACKS),
+            meta: None,
+            calm_s: 0.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.live.clear();
+        self.held.clear();
+        self.meta = None;
+    }
+
+    /// Sample rate of the newest frame, `None` when empty.
+    pub fn sample_rate(&self) -> Option<f32> {
+        self.meta.map(|m| m.1)
+    }
+
+    /// The hop of the newest frame (for Born/Dying ramp lookups).
+    pub fn hop(&self) -> Option<u64> {
+        self.meta.map(|m| m.0)
+    }
+
+    /// Steps every track by one hop. `calm_s` is `calm_seconds(..)`; `threshold_db` is the
+    /// tracker's base threshold for this frame (see `frame_threshold_db`). Partials with a
+    /// non-positive or non-finite frequency or a non-finite level are skipped.
+    pub fn push(&mut self, f: &OverlayFrame, calm_s: f32, threshold_db: f32) {
+        let continues = self
+            .meta
+            .is_some_and(|(hop, sr, fft)| sr == f.sample_rate && fft == f.fft_size && f.hop == hop.wrapping_add(1));
+        if !continues {
+            self.live.clear();
+            self.held.clear();
+        }
+        self.meta = Some((f.hop, f.sample_rate, f.fft_size));
+        let calm_s = if calm_s.is_finite() { calm_s.max(1e-3) } else { 0.0625 };
+        self.calm_s = calm_s;
+        let dt = (f.fft_size / 4).max(1) as f32 / f.sample_rate.max(1.0);
+        let fc_min = 3.0 / (std::f32::consts::TAU * calm_s);
+        let a_d = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * th::PARTIAL_CALM_DCUTOFF_HZ * dt));
+
+        // Held entries age; the expired ones go.
+        for e in self.held.iter_mut() {
+            e.held_s += dt;
+        }
+        self.held.retain(|e| e.held_s < 2.0 * calm_s);
+
+        // Update ids we already track; collect the rest.
+        for e in self.live.iter_mut() {
+            e.seen = false;
+        }
+        self.fresh.clear();
+        for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
+            if !(p.freq_hz > 0.0 && p.freq_hz.is_finite() && p.amp_db.is_finite()) {
+                continue;
+            }
+            match self.live.binary_search_by_key(&p.id, |e| e.partial.id) {
+                Ok(i) => {
+                    let e = &mut self.live[i];
+                    if e.seen {
+                        continue; // duplicate id in one frame
+                    }
+                    e.seen = true;
+                    one_euro_step(&mut e.x[0], &mut e.dx[0], p.freq_hz.log2(), dt, a_d, fc_min, th::PARTIAL_CALM_BETA_OCT);
+                    one_euro_step(&mut e.x[1], &mut e.dx[1], p.amp_db, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_DB);
+                    e.evidence += dt * calm_weight(p.amp_db - threshold_db);
+                    if e.evidence >= calm_s {
+                        e.drawn = true;
+                    }
+                    e.partial = CompactPartial { id: p.id, ..*p };
+                }
+                Err(_) => {
+                    if self.fresh.len() < MAX_TRACKS {
+                        self.fresh.push(*p);
+                    }
+                }
+            }
+        }
+
+        // Ids that vanished: drawn ones start holding, undrawn ones go at once.
+        self.next.clear();
+        for e in self.live.iter() {
+            if e.seen {
+                self.next.push(*e);
+            } else if e.drawn && self.held.len() < MAX_TRACKS {
+                let mut h = *e;
+                h.held_s = dt;
+                self.held.push(h);
+            }
+        }
+
+        // New ids: take over the nearest held marker within range, else start fresh.
+        for p in self.fresh.iter() {
+            let lf = p.freq_hz.log2();
+            let mut best: Option<(usize, f32)> = None;
+            for (i, h) in self.held.iter().enumerate() {
+                let cents = (h.x[0] - lf).abs() * 1200.0;
+                if cents <= th::PARTIAL_CALM_TAKEOVER_CENTS && best.map_or(true, |(_, c)| cents < c) {
+                    best = Some((i, cents));
+                }
+            }
+            if self.next.len() >= MAX_TRACKS {
+                break;
+            }
+            let e = match best {
+                Some((i, _)) => {
+                    let mut h = self.held.swap_remove(i);
+                    h.partial = *p;
+                    h.held_s = 0.0;
+                    h.seen = true;
+                    h
+                }
+                None => {
+                    let w = calm_weight(p.amp_db - threshold_db);
+                    let evidence = dt * w;
+                    CalmEntry {
+                        partial: *p,
+                        x: [lf, p.amp_db],
+                        dx: [0.0, 0.0],
+                        evidence,
+                        drawn: evidence >= calm_s,
+                        held_s: 0.0,
+                        seen: true,
+                    }
+                }
+            };
+            self.next.push(e);
+        }
+        self.next.sort_unstable_by_key(|e| e.partial.id);
+        std::mem::swap(&mut self.live, &mut self.next);
+    }
+
+    /// The markers to draw: live ones with enough evidence (alpha 1), then held ones
+    /// (alpha 1 while `held < calm`, then fading linearly to 0 over another `calm`).
+    pub fn visible(&self) -> impl Iterator<Item = DrawnMarker> + '_ {
+        let calm_s = self.calm_s;
+        let make = move |e: &CalmEntry, alpha: f32| DrawnMarker {
+            partial: CompactPartial { freq_hz: e.x[0].exp2(), amp_db: e.x[1], ..e.partial },
+            alpha,
+        };
+        let live = self.live.iter().filter(|e| e.drawn).map(move |e| make(e, 1.0));
+        let held = self.held.iter().filter_map(move |e| {
+            let alpha = if e.held_s < calm_s { 1.0 } else { 1.0 - (e.held_s - calm_s) / calm_s };
+            (alpha > 0.0).then(|| make(e, alpha.min(1.0)))
+        });
+        live.chain(held)
+    }
+}
+
 // ─── Hover ───────────────────────────────────────────────────────────────────
 
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];

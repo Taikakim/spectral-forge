@@ -254,6 +254,22 @@ pub const PARTIAL_HIT_RADIUS:    f32 = 10.0;
 pub const PARTIAL_SMOOTH_TAU_S:  f32 = 0.08;
 /// A track's marker is drawn only once the track is at least this old, seconds. UI spec §10.1 / §10.6.
 pub const PARTIAL_MIN_AGE_S:     f32 = 0.1;
+/// Calm filter: cutoff of the derivative low-pass in the 1-euro filter, Hz. Design §4.2.
+pub const PARTIAL_CALM_DCUTOFF_HZ: f32 = 1.0;
+/// Calm filter: 1-euro speed coefficient for log2-frequency (cutoff Hz gained per octave/s).
+/// Tuned 8.0: a sweep over 2..12 left jitter RMS flat (1.22-1.24 cents); 8 more than halves
+/// the glide lag of a plain one-pole at fc_min with margin (0.070 vs 0.203 oct; 2 fails).
+pub const PARTIAL_CALM_BETA_OCT: f32 = 8.0;
+/// Calm filter: 1-euro speed coefficient for amplitude (cutoff Hz gained per dB/s).
+/// Kept at 0.05: a 20 dB jump gives about 6 Hz extra cutoff, comparable to fc_min (~7.6 Hz
+/// at 1/32, 120 BPM). No test constrains it.
+pub const PARTIAL_CALM_BETA_DB: f32 = 0.05;
+/// Calm evidence weight of a partial at or below the tracker threshold (1.0 at `+PARTIAL_CALM_W_FULL_DB`).
+pub const PARTIAL_CALM_W_MIN: f32 = 0.25;
+/// Calm evidence: dB above the tracker threshold at which a partial earns full weight.
+pub const PARTIAL_CALM_W_FULL_DB: f32 = 20.0;
+/// Calm take-over: a new id within this many cents of a held marker inherits it.
+pub const PARTIAL_CALM_TAKEOVER_CENTS: f32 = 50.0;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
 pub const PARTIAL_L_MIN:         f32 = 0.45;
 /// OKLCH lightness at the loudest level. UI spec §10.3 / §10.6.

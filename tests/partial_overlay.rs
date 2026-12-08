@@ -734,3 +734,267 @@ mod calm_setting {
         assert_eq!(h.host_bpm.load(), 133.0);
     }
 }
+
+mod calm_filter {
+    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
+    use spectral_forge::editor::partial_overlay::{calm_seconds, frame_threshold_db, CalmMarkers, DrawnMarker};
+    use spectral_forge::editor::theme;
+
+    const SR: f32 = 48_000.0;
+    const N: u32 = 2048;
+    const THR: f32 = -60.0;
+
+    fn hop_s() -> f32 {
+        (N / 4) as f32 / SR
+    }
+
+    fn t() -> f32 {
+        calm_seconds(32, 120.0)
+    }
+
+    fn frame_fmt(hop: u64, sr: f32, fft: u32, tracks: &[(u32, f32, f32)]) -> OverlayFrame {
+        let mut f = OverlayFrame::EMPTY;
+        f.hop = hop;
+        f.sample_rate = sr;
+        f.fft_size = fft;
+        f.count = tracks.len() as u16;
+        for (i, &(id, freq_hz, amp_db)) in tracks.iter().enumerate() {
+            f.tracks[i] = CompactPartial { id, freq_hz, amp_db, state: PartialState::Active };
+        }
+        f
+    }
+
+    /// Feeds hops 1, 2, ... at the standard format.
+    struct Rig {
+        cm: CalmMarkers,
+        hop: u64,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self { cm: CalmMarkers::new(), hop: 0 }
+        }
+        fn push(&mut self, tracks: &[(u32, f32, f32)]) {
+            self.hop += 1;
+            self.cm.push(&frame_fmt(self.hop, SR, N, tracks), t(), THR);
+        }
+        fn get(&self, id: u32) -> Option<DrawnMarker> {
+            self.cm.visible().find(|m| m.partial.id == id)
+        }
+    }
+
+    fn cents(a: f32, b: f32) -> f32 {
+        1200.0 * (a / b).log2()
+    }
+
+    fn hops_for(seconds: f32) -> usize {
+        (seconds / hop_s()).ceil() as usize
+    }
+
+    /// Deterministic uniform value in [-1, 1].
+    struct Lcg(u32);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        }
+    }
+
+    #[test]
+    fn step_settles_within_t() {
+        let mut r = Rig::new();
+        for _ in 0..30 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        assert!(r.get(1).is_some(), "steady track is drawn");
+        for _ in 0..(hops_for(t()) + 1) {
+            r.push(&[(1, 880.0, -20.0)]);
+        }
+        let f = r.get(1).unwrap().partial.freq_hz;
+        let err_oct = (880f32.log2() - f.log2()).abs();
+        assert!(err_oct <= 0.05, "error {err_oct} octaves, freq {f}");
+    }
+
+    #[test]
+    fn steady_jitter_is_calmed() {
+        let mut r = Rig::new();
+        let mut rng = Lcg(12345);
+        let mut sq = 0.0f64;
+        let mut n = 0;
+        for i in 0..200 {
+            let c = 5.0 * rng.next();
+            r.push(&[(1, 440.0 * 2f32.powf(c / 1200.0), -20.0)]);
+            if i >= 30 {
+                let d = cents(r.get(1).unwrap().partial.freq_hz, 440.0) as f64;
+                sq += d * d;
+                n += 1;
+            }
+        }
+        let rms = (sq / n as f64).sqrt();
+        eprintln!("jitter rms {rms:.3} cents");
+        assert!(rms <= 1.5, "rms {rms} cents");
+    }
+
+    #[test]
+    fn fast_glide_adapts() {
+        let mut r = Rig::new();
+        for _ in 0..30 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        let fc_min = 3.0 / (std::f32::consts::TAU * t());
+        let a = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * fc_min * hop_s()));
+        let mut plain = 440f32.log2();
+        let (mut lag_adapt, mut lag_plain) = (0.0f32, 0.0f32);
+        let glide_hops = hops_for(0.1);
+        for k in 1..=glide_hops {
+            let ts = (k as f32 * hop_s()).min(0.1);
+            let raw = 440f32.log2() + ts / 0.1;
+            r.push(&[(1, raw.exp2(), -20.0)]);
+            plain += a * (raw - plain);
+            lag_adapt = lag_adapt.max(raw - r.get(1).unwrap().partial.freq_hz.log2());
+            lag_plain = lag_plain.max(raw - plain);
+        }
+        eprintln!("glide max lag adaptive {lag_adapt:.4} oct, plain {lag_plain:.4} oct");
+        assert!(lag_adapt <= 0.5 * lag_plain, "adaptive {lag_adapt} vs plain {lag_plain}");
+        for _ in 0..hops_for(2.0 * t()) {
+            r.push(&[(1, 880.0, -20.0)]);
+        }
+        let c = cents(r.get(1).unwrap().partial.freq_hz, 880.0).abs();
+        assert!(c <= 20.0, "{c} cents off 880 Hz");
+    }
+
+    #[test]
+    fn loud_appears_before_faint() {
+        let mut r = Rig::new();
+        let (loud, faint) = (THR + 25.0, THR + 1.0);
+        let first_loud = hops_for(t());
+        let mut loud_at = None;
+        let mut faint_at = None;
+        for n in 1..=80 {
+            r.push(&[(1, 300.0, loud), (2, 700.0, faint)]);
+            if loud_at.is_none() && r.get(1).is_some() {
+                loud_at = Some(n);
+            }
+            if faint_at.is_none() && r.get(2).is_some() {
+                faint_at = Some(n);
+            }
+        }
+        assert_eq!(loud_at, Some(first_loud), "loud drawn at the first hop with n*hop >= T");
+        let faint_at = faint_at.expect("faint is drawn eventually");
+        assert!(faint_at as f32 * hop_s() >= 3.5 * t(), "faint at hop {faint_at}");
+    }
+
+    #[test]
+    fn held_marker_fades_then_goes() {
+        let mut r = Rig::new();
+        for _ in 0..30 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        assert!(r.get(1).is_some());
+        let mut saw_fade = false;
+        for k in 1..=hops_for(2.0 * t()) + 3 {
+            r.push(&[]);
+            let held = k as f32 * hop_s();
+            let m = r.get(1);
+            if held < t() - 1e-4 {
+                assert_eq!(m.expect("holding").alpha, 1.0, "k {k}");
+            } else if held > t() + 1e-4 && held < 2.0 * t() - 1e-4 {
+                let a = m.expect("fading").alpha;
+                assert!(a > 0.0 && a < 1.0, "k {k} alpha {a}");
+                assert!((a - (1.0 - (held - t()) / t())).abs() < 1e-3, "k {k} alpha {a}");
+                saw_fade = true;
+            } else if held > 2.0 * t() + 1e-4 {
+                assert!(m.is_none(), "k {k} still visible");
+            }
+        }
+        assert!(saw_fade);
+        // A never-drawn id vanishes immediately.
+        let mut r = Rig::new();
+        r.push(&[(1, 440.0, -20.0)]);
+        assert!(r.get(1).is_none());
+        r.push(&[]);
+        assert_eq!(r.cm.visible().count(), 0);
+        for _ in 0..4 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        r.push(&[]);
+        assert_eq!(r.cm.visible().count(), 0, "undrawn entry gone at once");
+    }
+
+    #[test]
+    fn takeover_inherits_without_blink() {
+        for (freq2, taken) in [(445.0f32, true), (470.0, false)] {
+            let mut r = Rig::new();
+            for _ in 0..30 {
+                r.push(&[(1, 440.0, -20.0)]);
+            }
+            let last = r.get(1).unwrap().partial.freq_hz;
+            r.push(&[(2, freq2, -20.0)]);
+            let m2 = r.get(2);
+            if taken {
+                let m = m2.expect("taken over, drawn the same hop");
+                assert_eq!(m.alpha, 1.0);
+                assert_eq!(m.partial.id, 2);
+                assert!(cents(m.partial.freq_hz, last).abs() < 1.0, "{} vs {last}", m.partial.freq_hz);
+                assert!(r.get(1).is_none(), "old id is gone");
+                assert_eq!(r.cm.visible().count(), 1);
+            } else {
+                assert!(m2.is_none(), "fresh, undrawn entry");
+                assert_eq!(r.get(1).expect("id 1 still holding").alpha, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn format_change_clears() {
+        let mk = |sr: f32, fft: u32, gap: u64| {
+            let mut cm = CalmMarkers::new();
+            let mut hop = 0;
+            for _ in 0..30 {
+                hop += 1;
+                cm.push(&frame_fmt(hop, SR, N, &[(1, 440.0, -20.0)]), t(), THR);
+            }
+            hop += 1;
+            cm.push(&frame_fmt(hop, SR, N, &[]), t(), THR);
+            assert_eq!(cm.visible().count(), 1, "held entry before the change");
+            hop += gap;
+            cm.push(&frame_fmt(hop, sr, fft, &[(7, 440.0, -20.0)]), t(), THR);
+            cm
+        };
+        assert_eq!(mk(SR, 4096, 1).visible().count(), 0, "fft size change");
+        assert_eq!(mk(44_100.0, N, 1).visible().count(), 0, "sample rate change");
+        assert_eq!(mk(SR, N, 5).visible().count(), 0, "hop gap");
+        assert_eq!(mk(44_100.0, N, 1).sample_rate(), Some(44_100.0));
+    }
+
+    #[test]
+    fn silence_fades_everything() {
+        let mut r = Rig::new();
+        let ids: Vec<(u32, f32, f32)> =
+            (0..20).map(|i| (i as u32 + 1, 200.0 * 1.15f32.powi(i), -20.0)).collect();
+        for _ in 0..30 {
+            r.push(&ids);
+        }
+        assert_eq!(r.cm.visible().count(), 20);
+        let end = hops_for(2.0 * t() + hop_s()) + 1;
+        for k in 1..=end {
+            r.push(&[]);
+            for m in r.cm.visible() {
+                assert!(m.partial.freq_hz.is_finite() && m.partial.amp_db.is_finite(), "NaN at {k}");
+                assert!(m.alpha.is_finite() && m.alpha > 0.0 && m.alpha <= 1.0, "alpha {} at {k}", m.alpha);
+            }
+        }
+        assert_eq!(r.cm.visible().count(), 0);
+        assert_eq!(r.cm.hop(), Some(r.hop));
+    }
+
+    #[test]
+    fn frame_threshold_is_relative_to_the_max_with_a_floor() {
+        let f = frame_fmt(1, SR, N, &[(1, 100.0, -30.0), (2, 200.0, -50.0)]);
+        assert_eq!(frame_threshold_db(&f, -40.0), -70.0);
+        let f = frame_fmt(1, SR, N, &[(1, 100.0, -90.0)]);
+        assert_eq!(frame_threshold_db(&f, -40.0), -96.0);
+        assert_eq!(frame_threshold_db(&frame_fmt(1, SR, N, &[]), -40.0), -96.0);
+        let _ = theme::PARTIAL_CALM_W_MIN;
+    }
+}
