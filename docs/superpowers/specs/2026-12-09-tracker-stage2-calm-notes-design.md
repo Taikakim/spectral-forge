@@ -173,6 +173,7 @@ peak by chance in a dense spectrum. A one-off chance control (same test with the
 displaced +24 % so the band cannot see the track's own partial; not committed) gives 45.3 % /
 59.9 % / 79.3 % at N = 1024 / 2048 / 4096, so the excess over chance is about 28.6 / 17.4 / 3.4 pp:
 clear at small N, vanishing at N = 4096. The rule is met either way at N = 2048.
+The R3' table above was produced with the fixed gate (`gate_sigma = 0` semantics: the uncertainty gate did not exist yet); with `gate_sigma = 3` the loud gate-miss share at N = 2048 is 78.4 % (4126 of 5266).
 
 **Task 7 Step B (uncertainty gate) landed**, `gate_sigma = 3.0`. Per-track gate =
 `max(gate_rel * pred, gate_sigma * sigma)`, sigma = Kalman predicted-frequency std, the sigma term

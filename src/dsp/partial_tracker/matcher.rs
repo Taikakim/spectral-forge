@@ -12,6 +12,10 @@
 //! `WINDOW_SLACK` and every candidate is still checked with the exact original test, so no
 //! float-edge candidate is lost and none is wrongly admitted.
 //!
+//! Per-track extra gates (Kalman uncertainty): tracks whose gate exceeds `gate_rel · pred` form a
+//! second, frequency-sorted tier with its own relative window; best-candidate selection is the
+//! same `(d, index)` rule across both tiers.
+//!
 //! All scratch is preallocated in `new`; `assign` never allocates.
 
 use super::types::MAX_TRACKS;
@@ -22,10 +26,79 @@ pub const NO_PEAK: u32 = u32::MAX;
 /// Relative widening of the gate window (covers f32 rounding in the bound and gate tests).
 const WINDOW_SLACK: f32 = 1.0e-6;
 
+/// Bits dropped from an `f32` to form a monotone frequency key (exponent plus 6 mantissa
+/// bits: about 1.1 % per key, finer than the gate).
+const KEY_SHIFT: u32 = 17;
+/// Largest key range the lookup table covers (32 octaves); wider sets use binary search.
+const TABLE_KEYS: usize = 2048;
+
+/// Lookup table from a frequency key to the first index of a pred-sorted list whose key is
+/// at least that key. It replaces the per-peak binary search by one load plus a scan of at
+/// most one key's worth of entries; the scan's own bound and the exact gate test keep the
+/// result identical.
+struct KeyIndex {
+    table: Vec<u16>,
+    kmin: u32,
+    kmax: u32,
+    ok: bool,
+}
+
+impl KeyIndex {
+    fn new() -> Self {
+        Self { table: Vec::with_capacity(TABLE_KEYS), kmin: 0, kmax: 0, ok: false }
+    }
+
+    /// `pred_at(i)` must be positive, finite and ascending in `i`. Never allocates.
+    fn build(&mut self, n: usize, pred_at: impl Fn(usize) -> f32) {
+        self.table.clear();
+        self.ok = false;
+        if n == 0 || n > u16::MAX as usize {
+            return;
+        }
+        let key = |i: usize| pred_at(i).to_bits() >> KEY_SHIFT;
+        let (kmin, kmax) = (key(0), key(n - 1));
+        if kmax < kmin || (kmax - kmin) as usize >= TABLE_KEYS {
+            return;
+        }
+        let mut idx = 0usize;
+        for k in kmin..=kmax {
+            while idx < n && key(idx) < k {
+                idx += 1;
+            }
+            self.table.push(idx as u16);
+        }
+        (self.kmin, self.kmax, self.ok) = (kmin, kmax, true);
+    }
+
+    /// An index `s` such that every entry before `s` has pred `< lo`; `None` when the table
+    /// cannot answer (not built, or NaN `lo`) and the caller must binary-search.
+    fn start(&self, lo: f32, n: usize) -> Option<usize> {
+        if !self.ok || lo.is_nan() {
+            return None;
+        }
+        if lo <= 0.0 {
+            return Some(0);
+        }
+        let k = lo.to_bits() >> KEY_SHIFT;
+        Some(if k < self.kmin {
+            0
+        } else if k > self.kmax {
+            n
+        } else {
+            self.table[(k - self.kmin) as usize] as usize
+        })
+    }
+}
+
 /// Reusable scratch for the windowed greedy matcher.
 pub struct GreedyMatcher {
     /// Eligible tracks as `(pred, track index)`, sorted by `(pred, index)`.
     cand: Vec<(f32, u32)>,
+    /// Tracks whose extra gate exceeds the relative one, as `(pred, track index, gate Hz)`,
+    /// sorted like `cand`.
+    wide: Vec<(f32, u32, f32)>,
+    cand_idx: KeyIndex,
+    wide_idx: KeyIndex,
 }
 
 impl Default for GreedyMatcher {
@@ -37,7 +110,11 @@ impl Default for GreedyMatcher {
 impl GreedyMatcher {
     /// Allocates scratch for `MAX_TRACKS` tracks; call off the audio thread.
     pub fn new() -> Self {
-        Self { cand: Vec::with_capacity(MAX_TRACKS) }
+        Self {
+            cand: Vec::with_capacity(MAX_TRACKS), wide: Vec::with_capacity(MAX_TRACKS),
+            cand_idx: KeyIndex::new(),
+            wide_idx: KeyIndex::new(),
+        }
     }
 
     /// Greedy assignment.
@@ -64,8 +141,9 @@ impl GreedyMatcher {
 
     /// Like `assign`, with a per-track gate in Hz of `max(gate_rel · pred, extra_gate_hz[ti])`.
     /// `extra_gate_hz` may be empty (or shorter than the tracks); missing, non-positive and
-    /// non-finite entries count as 0, which is exactly the fixed relative gate. The search
-    /// window uses the widest per-track relative gate; the exact per-track test runs inside it.
+    /// non-finite entries count as 0, which is exactly the fixed relative gate. Tracks with a
+    /// wider gate go to a side list searched by its own (widest relative gate) window, so the main
+    /// fixed-`gate_rel` window stays narrow; every candidate gets the exact per-track test.
     pub fn assign_gated(
         &mut self,
         peak_freqs: &[f32],
@@ -109,19 +187,35 @@ impl GreedyMatcher {
             // Negative or NaN gate: `d ≤ g·pred` can never hold (d ≥ 0, pred > 0).
             return;
         }
-        // Widest per-track relative gate (the window bound). Stays exactly `g` when no track
-        // has an extra gate above its relative one, so the window is the stage-1 window.
-        let extra = |ti: u32| {
+        // Two tiers. Tracks whose extra gate exceeds `g·pred` ("wide") move, in order, to the
+        // side list `(pred, index, gate_hz)`; the rest stay in `cand` and are searched with the
+        // fixed-`g` window, so one wide track never widens the scan for every peak.
+        self.wide.clear();
+        let mut keep = 0;
+        let mut wide_rel = 0.0f32;
+        for i in 0..c.len() {
+            let (p, ti) = c[i];
             let e = extra_gate_hz.get(ti as usize).copied().unwrap_or(0.0);
-            if e > 0.0 && e.is_finite() { e } else { 0.0 }
-        };
-        let mut g_win = g;
-        for &(p, ti) in c.iter() {
-            let e = extra(ti);
-            if e > g * p {
-                g_win = g_win.max(e / p);
+            if e > g * p && e.is_finite() {
+                self.wide.push((p, ti, e));
+                wide_rel = wide_rel.max(e / p);
+            } else {
+                c[keep] = (p, ti);
+                keep += 1;
             }
         }
+        c.truncate(keep);
+        // Window multipliers: the reciprocals are computed once per hop instead of two
+        // divisions per peak; 2 × WINDOW_SLACK covers the extra rounding, and the exact test
+        // below decides membership either way.
+        let lo_mul = (1.0 / (1.0 + g)) * (1.0 - 2.0 * WINDOW_SLACK);
+        let hi_mul = if g < 1.0 { (1.0 / (1.0 - g)) * (1.0 + 2.0 * WINDOW_SLACK) } else { 0.0 };
+        let wlo_mul = (1.0 / (1.0 + wide_rel)) * (1.0 - 2.0 * WINDOW_SLACK);
+        let whi_mul = if wide_rel < 1.0 { (1.0 / (1.0 - wide_rel)) * (1.0 + 2.0 * WINDOW_SLACK) } else { 0.0 };
+        let w = &self.wide;
+        self.cand_idx.build(c.len(), |i| c[i].0);
+        self.wide_idx.build(w.len(), |i| w[i].0);
+        let (cand_idx, wide_idx) = (&self.cand_idx, &self.wide_idx);
         for (pi, &fp) in peak_freqs.iter().enumerate() {
             if !fp.is_finite() {
                 // Infinite/NaN d never passes the original gate test.
@@ -130,13 +224,11 @@ impl GreedyMatcher {
             // pred window admitted by |fp − pred| ≤ g·pred, widened by WINDOW_SLACK. Rounding
             // near the upper edge is amplified by 1/(1−g), so above g = 0.5 the window is left
             // open upward (still exact, just slower; the dev control limits g to ≤ 0.1).
-            let lo = fp / (1.0 + g_win) * (1.0 - WINDOW_SLACK);
-            let hi = if g_win <= 0.5 {
-                fp / (1.0 - g_win) * (1.0 + WINDOW_SLACK)
-            } else {
-                f32::INFINITY
-            };
-            let start = c.partition_point(|&(p, _)| p < lo);
+            let lo = fp * lo_mul;
+            let hi = if g <= 0.5 { fp * hi_mul } else { f32::INFINITY };
+            let start = cand_idx
+                .start(lo, c.len())
+                .unwrap_or_else(|| c.partition_point(|&(p, _)| p < lo));
             let mut best: Option<(u32, f32)> = None;
             for &(p, ti) in &c[start..] {
                 if p > hi {
@@ -146,11 +238,34 @@ impl GreedyMatcher {
                     continue;
                 }
                 let d = (fp - p).abs();
-                let gate = (g * p).max(extra(ti));
-                if d <= gate
+                if d <= g * p
                     && best.map_or(true, |(bt, bd)| d < bd || (d == bd && ti < bt))
                 {
                     best = Some((ti, d));
+                }
+            }
+            // Wide tracks: relative window `pred ∈ [fp/(1+r), fp/(1−r)]` with r the widest wide
+            // relative gate (slack-widened; open upward above 0.5), then the exact per-track
+            // test. Ties still go to the lowest index.
+            if !w.is_empty() {
+                let wlo = fp * wlo_mul;
+                let whi = if wide_rel <= 0.5 { fp * whi_mul } else { f32::INFINITY };
+                let wstart = wide_idx
+                    .start(wlo, w.len())
+                    .unwrap_or_else(|| w.partition_point(|&(p, _, _)| p < wlo));
+                for &(p, ti, e) in &w[wstart..] {
+                    if p > whi {
+                        break;
+                    }
+                    if assign[ti as usize] != NO_PEAK {
+                        continue;
+                    }
+                    let d = (fp - p).abs();
+                    if d <= (g * p).max(e)
+                        && best.map_or(true, |(bt, bd)| d < bd || (d == bd && ti < bt))
+                    {
+                        best = Some((ti, d));
+                    }
                 }
             }
             if let Some((ti, _)) = best {

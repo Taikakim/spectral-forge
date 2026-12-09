@@ -131,11 +131,13 @@ fn p99_hop_time() {
         "{:<22} {:>5} {:>7} {:>8} {:>8} {:>9} {:>11} {:>12} {:>9}",
         "signal", "N", "frames", "p50 us", "p99 us", "max us", "tracks max", "tracks mean", "p99 cpu%"
     );
-    // (label, N, gate applies?)  The gate applies to the sines case with the most tracks per N.
+    // (label, N, gate applies?)  The gate applies to the worst row per N: noise+tone (every
+    // track slot busy with churning, coasting tracks, the widest uncertainty gates) and the sines
+    // case with the most tracks (N != 512, where the sines rows are cheap).
     let mut gate_failures = Vec::new();
     for &n in &[512usize, 2048, 8192] {
         let mut cases: Vec<(String, Vec<f32>, bool)> = Vec::new();
-        cases.push(("noise+tone".into(), noise_tone(n), false));
+        cases.push(("noise+tone".into(), noise_tone(n), true));
         let (sig, count) = sines(n, 4.0, 256);
         cases.push((format!("sines-{count} (4-bin)"), sig, n != 512));
         if n == 2048 {

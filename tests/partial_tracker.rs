@@ -1548,16 +1548,12 @@ fn per_track_gate_matcher_equals_reference() {
     assert!(widened > 1000, "the extra gates must change some assignments ({widened})");
 }
 
-#[test]
-fn uncertainty_gate_off_matches_stage1() {
-    // gate_sigma = 0 hands the matcher no extra gate (the stage-1 fixed gate, proven against
-    // the reference above); a negligible sigma exercises the uncertainty path with a gate far
-    // below the relative one and must give bit-identical output.
-    let (sr, n) = (48_000.0f32, 2048usize);
+
+fn golden_signal(sr: f32, n: usize) -> Vec<f32> {
     let len = (n / 4) * 150 + n;
     let a = 0.1 * 3.0f32.sqrt();
     let mut s = 777u32;
-    let sig: Vec<f32> = (0..len)
+    (0..len)
         .map(|i| {
             s ^= s << 13;
             s ^= s >> 17;
@@ -1567,19 +1563,78 @@ fn uncertainty_gate_off_matches_stage1() {
                 + (std::f32::consts::TAU * (1000.0 + 30.0 * (t * 20.0).sin()) * t).sin()
                 + 0.3 * (std::f32::consts::TAU * 2500.0 * t).sin()
         })
-        .collect();
-    let off = TrackerConfig { gate_sigma: 0.0, ..TrackerConfig::default() };
-    let tiny = TrackerConfig { gate_sigma: 1.0e-6, ..TrackerConfig::default() };
-    let (a_out, _) = track(&sig, n, sr, &off);
-    let (b_out, _) = track(&sig, n, sr, &tiny);
-    assert_eq!(a_out.len(), b_out.len());
-    let mut total = 0usize;
-    for (h, (x, y)) in a_out.iter().zip(&b_out).enumerate() {
-        assert_eq!(x.len(), y.len(), "hop {h}");
-        for (p, q) in x.iter().zip(y) {
-            assert_eq!((p.id, p.freq_hz.to_bits(), p.amp.to_bits()), (q.id, q.freq_hz.to_bits(), q.amp.to_bits()), "hop {h}");
-            total += 1;
+        .collect()
+}
+
+/// FNV-1a over (hop, id, freq bits, amp bits, state) of every output partial.
+fn golden_hash(cfg: &TrackerConfig) -> (u64, usize) {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let frames = common::stft_frames(&golden_signal(sr, n), n);
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let (mut h, mut count) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+    let mut mix = |v: u64| {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for (hop, fr) in frames.iter().enumerate() {
+        for p in tr.process_hop(fr, cfg) {
+            mix(hop as u64);
+            mix(p.id as u64);
+            mix(p.freq_hz.to_bits() as u64);
+            mix(p.amp.to_bits() as u64);
+            mix(p.state as u64);
+            count += 1;
         }
     }
-    assert!(total > 1000, "signal must produce partials ({total})");
+    (h, count)
+}
+
+#[test]
+fn uncertainty_gate_off_matches_stage1() {
+    // Golden snapshot taken from the stage-1 tracker (commit 84d9799, before `gate_sigma`
+    // existed) on `golden_signal`: with `gate_sigma = 0` the output must be bit-identical.
+    let off = TrackerConfig { gate_sigma: 0.0, ..TrackerConfig::default() };
+    let (h, count) = golden_hash(&off);
+    assert_eq!((h, count), (0x0fcd_dd34_28bf_15b1, 38141), "hash {h:#018x}, {count} partials");
+    // The uncertainty gate is live in the default config and does change the output here.
+    let (h3, _) = golden_hash(&TrackerConfig::default());
+    assert_ne!(h3, h, "gate_sigma = 3 should differ from the fixed gate on this signal");
+}
+
+#[test]
+fn matcher_wide_dynamic_range_equals_reference() {
+    // Predictions spanning 24 decades exceed the lookup table's key range and take the
+    // binary-search fallback; narrow sets use the table. Both must equal the reference, with
+    // and without per-track extra gates, including non-finite and non-positive peaks.
+    let mut rng = XorShift64(0xABCD_1234_5678_9EF1);
+    let mut m = GreedyMatcher::new();
+    let mut assign = vec![0u32; 128];
+    for case in 0..1500 {
+        let (lo_exp, hi_exp) = if case % 2 == 0 { (-12.0f32, 12.0f32) } else { (2.0, 4.0) };
+        let gate = 0.01 + 0.1 * rng.unit();
+        let nt = rng.below(129);
+        let preds: Vec<f32> =
+            (0..nt).map(|_| 10f32.powf(lo_exp + (hi_exp - lo_exp) * rng.unit())).collect();
+        let elig: Vec<bool> = (0..nt).map(|_| rng.unit() > 0.1).collect();
+        let extra: Vec<f32> = preds
+            .iter()
+            .map(|&p| if rng.unit() < 0.5 { 0.0 } else { p * gate * 5.0 * rng.unit() })
+            .collect();
+        let peaks: Vec<f32> = (0..rng.below(150))
+            .map(|_| match rng.below(12) {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => -5.0,
+                3 => 0.0,
+                _ if nt > 0 => preds[rng.below(nt)] * (1.0 + gate * (3.0 * rng.unit() - 1.5)),
+                _ => 100.0,
+            })
+            .collect();
+        let want = greedy_reference_gated(&peaks, &preds, &elig, gate, &extra);
+        m.assign_gated(&peaks, &preds, &elig, gate, &extra, &mut assign[..nt]);
+        assert_eq!(&assign[..nt], &want[..], "case {case}");
+    }
 }
