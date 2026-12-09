@@ -2324,3 +2324,208 @@ mod aurora_bars {
         assert_eq!(first.2, second.2, "same bars when nothing changed");
     }
 }
+
+// ---- Note aurora Task 8: bar hover (§5.3) ----
+
+mod bar_hover {
+    use nih_plug_egui::egui::{self, pos2, Rect};
+    use spectral_forge::dsp::note_tracker::memory::MEMORY_BINS;
+    use spectral_forge::dsp::note_tracker::NoteMemory;
+    use spectral_forge::dsp::partial_tracker::{CompactNote, OverlayNoteFrame, OverlaySource, PartialState};
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, collect_note_markers, format_bar_hover, hit_test_bar,
+        note_frame_threshold_db, paint_partial_overlay, AuroraBar, OverlayGui, PartialsOverlaySettings,
+    };
+    use spectral_forge::params::StereoLink;
+
+    const SR: f32 = 48_000.0;
+    const DB_MIN: f32 = -100.0;
+    const DB_MAX: f32 = 0.0;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0))
+    }
+
+    fn bar(midi: i32, x: f32, y: f32, half_len: f32) -> AuroraBar {
+        AuroraBar {
+            midi,
+            x,
+            y_centre: y,
+            half_len,
+            strength: 0.62,
+            brightness: 1.0,
+            live_cents: None,
+            hue_deg: 0.0,
+            level_db: -20.0,
+        }
+    }
+
+    #[test]
+    fn format_bar_hover_with_and_without_cents() {
+        assert_eq!(format_bar_hover(57, Some(4.0), 0.62), "A3 · +4 c · strength 0.62");
+        assert_eq!(format_bar_hover(57, None, 0.62), "A3 · strength 0.62");
+        assert_eq!(format_bar_hover(60, Some(-12.4), 1.0), "C4 · -12 c · strength 1.00");
+        assert_eq!(format_bar_hover(61, Some(-0.2), 0.05), "C#4 · +0 c · strength 0.05");
+        assert_eq!(format_bar_hover(23, None, 0.5), "B0 · strength 0.50");
+    }
+
+    #[test]
+    fn bar_hit_anywhere_along_the_column() {
+        let b = [bar(57, 100.0, 200.0, 80.0)];
+        let r = rect();
+        // Top quarter of the column, inside the core.
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 60.0), &b, r, 6.0), Some(0));
+        assert_eq!(hit_test_bar(pos2(103.0, 200.0 + 70.0), &b, r, 6.0), Some(0));
+        // Within core + margin sideways, but past it misses.
+        assert_eq!(hit_test_bar(pos2(100.0 + 10.0, 200.0), &b, r, 6.0), Some(0));
+        assert_eq!(hit_test_bar(pos2(100.0 + 12.0, 200.0), &b, r, 6.0), None);
+        // 30 px beside: miss. Beyond the length: miss.
+        assert_eq!(hit_test_bar(pos2(130.0, 200.0), &b, r, 6.0), None);
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 81.0), &b, r, 6.0), None);
+        // Outside the rect: miss.
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0), &b, Rect::from_min_max(pos2(300.0, 0.0), pos2(800.0, 400.0)), 6.0), None);
+        // Several: the nearest by |dx|.
+        let two = [bar(57, 100.0, 200.0, 80.0), bar(58, 108.0, 200.0, 80.0)];
+        assert_eq!(hit_test_bar(pos2(105.0, 200.0), &two, r, 6.0), Some(1));
+        assert_eq!(hit_test_bar(pos2(101.0, 200.0), &two, r, 6.0), Some(0));
+    }
+
+    fn note(id: u32, f0: f32, level: f32) -> CompactNote {
+        CompactNote { id, f0_hz: f0, level_db: level, state: PartialState::Active, ..CompactNote::EMPTY }
+    }
+
+    fn note_frame(hop: u64, notes: &[CompactNote]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = 2048;
+        f.source = OverlaySource::Main0 as u8;
+        f.count = notes.len() as u16;
+        for (i, n) in notes.iter().enumerate() {
+            f.notes[i] = *n;
+        }
+        *f
+    }
+
+    /// A GUI with one live note (A3, 220 Hz, -50 dB) in its note Calm and a strong memory of it.
+    fn gui_with_note(r: Rect) -> OverlayGui {
+        let mut gui = OverlayGui::new();
+        for hop in 1..=30 {
+            let f = note_frame(hop, &[note(1, 220.0, -50.0)]);
+            gui.note_calm.push_notes(&f, calm_seconds(32, 120.0), note_frame_threshold_db(&f, -60.0));
+        }
+        let mut mem = NoteMemory::new();
+        for _ in 0..200 {
+            mem.add(220.0, -50.0, 1.0, 1.0, 0.05);
+        }
+        gui.layers.memory = mem;
+        let _ = r;
+        gui
+    }
+
+    fn paint(gui: &mut OverlayGui, r: Rect, view: u8, show_bars: bool) {
+        let s = PartialsOverlaySettings { enabled: true, view, show_bars, ..Default::default() };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_partial_overlay(
+                &painter, r, &gui.trail, &gui.calm, &gui.note_trail, &gui.note_calm, &mut gui.layers, None, &s, DB_MIN, DB_MAX,
+            );
+        });
+    }
+
+    fn drawn_bar(gui: &OverlayGui) -> AuroraBar {
+        assert_eq!(gui.layers.bar_scratch.len(), 1);
+        gui.layers.bar_scratch[0]
+    }
+
+    #[test]
+    fn bar_hover_names_the_note() {
+        let r = rect();
+        let mut gui = gui_with_note(r);
+        paint(&mut gui, r, 1, true);
+        let b = drawn_bar(&gui);
+        assert!(b.half_len > 60.0, "a long bar: {}", b.half_len);
+        // Well above the outline (outside its 10 px radius) but inside the column: the bar.
+        let on_bar = pos2(b.x, b.y_centre - b.half_len * 0.75);
+        let t = gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 1).expect("bar hover");
+        assert!(t.starts_with("A3 · +0 c · strength "), "{t}");
+        assert!(t.ends_with(&format!("{:.2}", b.strength)), "{t}");
+        // Beside the column: nothing.
+        assert!(gui.hovered_text(r, pos2(b.x + 30.0, on_bar.y), DB_MIN, DB_MAX, 1.0, 1).is_none());
+    }
+
+    #[test]
+    fn outline_wins_over_bar() {
+        let r = rect();
+        let mut gui = gui_with_note(r);
+        paint(&mut gui, r, 1, true);
+        // On the note's outline, which sits on the bar: the note text wins.
+        let mut markers = Vec::new();
+        collect_note_markers(r, &gui.note_calm, DB_MIN, DB_MAX, 1.0, &mut markers);
+        let t = gui.hovered_text(r, markers[0].0, DB_MIN, DB_MAX, 1.0, 1).expect("note hover");
+        assert!(t.contains(" Hz · ") && t.contains(" harmonics · id 1 · "), "{t}");
+        assert!(!t.contains("strength"), "{t}");
+    }
+
+    #[test]
+    fn bar_hover_off_when_bars_off() {
+        let r = rect();
+        let mut gui = gui_with_note(r);
+        paint(&mut gui, r, 1, true);
+        let b = drawn_bar(&gui);
+        let on_bar = pos2(b.x, b.y_centre - b.half_len * 0.75);
+        assert!(gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 1).is_some());
+        // The next frame draws no bars: the old buffer must not answer.
+        paint(&mut gui, r, 1, false);
+        assert!(gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 1).is_none(), "bars off");
+        // Back on, then the Partials view: neither answers from a stale buffer.
+        paint(&mut gui, r, 1, true);
+        assert!(gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 1).is_some());
+        paint(&mut gui, r, 0, true);
+        assert!(gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 0).is_none(), "Partials view");
+        assert!(gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 1).is_none(), "no stale bars after a Partials frame");
+    }
+
+    #[test]
+    fn bar_hover_ignored_over_controls() {
+        // A tall rect so the bar's column reaches the controls row near the top.
+        let r = Rect::from_min_max(pos2(0.0, -400.0), pos2(800.0, 400.0));
+        let mut gui = gui_with_note(r);
+        paint(&mut gui, r, 1, true);
+        let b = drawn_bar(&gui);
+        // Controls row with its right edge 60 px right of the bar's x.
+        let curve_rect = Rect::from_min_max(pos2(b.x + 60.0 - 800.0, 0.0), pos2(b.x + 60.0, 400.0));
+        let mut s = PartialsOverlaySettings { enabled: true, view: 1, ..Default::default() };
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                gui.controls_ui(ctx, curve_rect, &mut s, StereoLink::Linked, 1.0);
+            });
+        }
+        let row = ctx.memory(|m| m.area_rect(egui::Id::new("partials_overlay_row"))).expect("row area");
+        let cursor = pos2(b.x, row.center().y);
+        assert!(row.contains(cursor), "the cursor is on the row: {row:?}");
+        assert!(cursor.y > b.y_centre - b.half_len && cursor.y < b.y_centre + b.half_len, "and on the bar");
+        assert!(gui.hovered_text(r, cursor, DB_MIN, DB_MAX, 1.0, 1).is_none(), "controls win");
+        // The same spot on a GUI without controls is a bar hit, so the test is not vacuous.
+        let mut plain = gui_with_note(r);
+        paint(&mut plain, r, 1, true);
+        assert!(plain.hovered_text(r, cursor, DB_MIN, DB_MAX, 1.0, 1).is_some());
+    }
+
+    #[test]
+    fn bar_hover_does_not_regrow_the_buffer() {
+        let r = rect();
+        let mut gui = gui_with_note(r);
+        paint(&mut gui, r, 1, true);
+        let b = drawn_bar(&gui);
+        let (cap, ptr) = (gui.layers.bar_scratch.capacity(), gui.layers.bar_scratch.as_ptr());
+        let on_bar = pos2(b.x, b.y_centre - b.half_len * 0.75);
+        for _ in 0..3 {
+            let _ = gui.hovered_text(r, on_bar, DB_MIN, DB_MAX, 1.0, 1);
+        }
+        assert_eq!((cap, ptr), (gui.layers.bar_scratch.capacity(), gui.layers.bar_scratch.as_ptr()));
+        assert!(cap >= MEMORY_BINS);
+    }
+}

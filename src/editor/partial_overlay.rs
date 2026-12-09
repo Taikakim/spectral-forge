@@ -1058,6 +1058,40 @@ pub fn hit_test_note(cursor: Pos2, markers: &[(Pos2, CompactNote)], radius: f32)
     best.map(|(_, n)| n)
 }
 
+/// One-line aurora bar hover text (design §5.6): `"{note}{oct} · {cents:+} c · strength {s:.2}"`
+/// (`"{note}{oct} · strength {s:.2}"` without a live note). Note name from `NOTE_NAMES` (sharps),
+/// octave `midi / 12 - 1`, cents rounded to whole cents, ASCII minus.
+pub fn format_bar_hover(midi: i32, live_cents: Option<f32>, strength: f32) -> String {
+    let name = NOTE_NAMES[midi.rem_euclid(12) as usize];
+    let oct = midi.div_euclid(12) - 1;
+    match live_cents {
+        Some(c) if c.is_finite() => format!("{name}{oct} · {:+} c · strength {strength:.2}", c.round() as i32),
+        _ => format!("{name}{oct} · strength {strength:.2}"),
+    }
+}
+
+/// The bar under `cursor`, if any: the bar whose rectangle `[x ± (core + hit_margin)] ×
+/// [y_centre ± half_len]` contains the cursor (`core` = `PARTIAL_BAR_CORE_PX`, so the hit column
+/// is the bar's full-opacity core plus a margin, over its whole length). The cursor must also be
+/// inside `rect`. The nearest bar by horizontal distance wins when several qualify. Returns the
+/// index into `bars`. Design §5.6.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn hit_test_bar(cursor: Pos2, bars: &[AuroraBar], rect: Rect, hit_margin: f32) -> Option<usize> {
+    if !rect.contains(cursor) {
+        return None;
+    }
+    let half_w = th::PARTIAL_BAR_CORE_PX + hit_margin;
+    let mut best: Option<(f32, usize)> = None;
+    for (i, b) in bars.iter().enumerate() {
+        let dx = (cursor.x - b.x).abs();
+        if dx <= half_w && (cursor.y - b.y_centre).abs() <= b.half_len && best.map_or(true, |(bd, _)| dx < bd) {
+            best = Some((dx, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 // ─── Painting ────────────────────────────────────────────────────────────────
 
 /// Paints the overlay for `settings.view`: Partials (0) or Notes (1). The other view's buffers
@@ -1088,6 +1122,8 @@ pub fn paint_partial_overlay(
     if settings.view == 1 {
         paint_notes_view(painter, rect, note_trail, note_calm, layers, cursor, settings, db_min, db_max);
     } else {
+        // The bar hover reads `bar_scratch`: it must hold only bars drawn this frame.
+        layers.bar_scratch.clear();
         paint_partials_view(painter, rect, trail, markers, settings, db_min, db_max);
     }
 }
@@ -1403,6 +1439,9 @@ fn paint_notes_view(
         let NotesLayers { memory, bar_scratch, .. } = layers;
         collect_aurora_bars(rect, memory, calm, db_min, db_max, scale, bar_scratch);
         paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, None);
+    } else {
+        // No bars this frame: the bar hover must not read last frame's.
+        layers.bar_scratch.clear();
     }
     let prim = collect_note_primitives(rect, trail, calm, db_min, db_max, scale);
     let style = TrailStyle::new(rect, scale);
@@ -1991,13 +2030,38 @@ impl OverlayGui {
         hit_test_note(cursor, &self.note_markers, th::scaled(radius, scale))
     }
 
+    /// Hover text of the aurora bar under `cursor` in the Notes view (`format_bar_hover`), or
+    /// `None` over the controls row / Tune panel. Reads the bars the frame's paint left in
+    /// `layers.bar_scratch` (which the paint empties whenever it draws no bars, so a frame
+    /// with bars off or the Partials view never answers from an old buffer); collects nothing.
+    /// Design §5.6.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn hovered_bar(&self, rect: Rect, cursor: Pos2, scale: f32) -> Option<String> {
+        if self.over_controls(cursor) {
+            return None;
+        }
+        // `hit_test_bar` adds the 1x core itself; scale core + margin together.
+        let core = th::PARTIAL_BAR_CORE_PX;
+        let margin = th::scaled(core + th::PARTIAL_BAR_HIT_MARGIN_PX, scale) - core;
+        let bars = &self.layers.bar_scratch;
+        hit_test_bar(cursor, bars, rect, margin).map(|i| {
+            let b = &bars[i];
+            format_bar_hover(b.midi, b.live_cents, b.strength)
+        })
+    }
+
     /// Hover text for `view` (0 = Partials, 1 = Notes): `format_partial_hover` of the marker
-    /// under the cursor, or `format_note_hover` of the note under it. UI spec §10.4, §10.8.
+    /// under the cursor, or in the Notes view `format_note_hover` of the note under it, else
+    /// `format_bar_hover` of the aurora bar under it (priority: outline, then bar; the chord
+    /// label slots between). UI spec §10.4, §10.8.
     ///
     /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
     pub fn hovered_text(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32, view: u8) -> Option<String> {
         if view == 1 {
-            self.hovered_note(rect, cursor, db_min, db_max, scale).map(|n| format_note_hover(&n))
+            self.hovered_note(rect, cursor, db_min, db_max, scale)
+                .map(|n| format_note_hover(&n))
+                .or_else(|| self.hovered_bar(rect, cursor, scale))
         } else {
             self.hovered_marker(rect, cursor, db_min, db_max, scale).map(|p| format_partial_hover(&p))
         }

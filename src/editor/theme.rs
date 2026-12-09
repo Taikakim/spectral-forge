@@ -287,6 +287,8 @@ pub const PARTIAL_BAR_L1: f32 = 0.34;
 pub const PARTIAL_BAR_CORE_PX: f32 = 5.0;
 /// Width (1x px) of the soft horizontal falloff on each side of an aurora bar's core.
 pub const PARTIAL_BAR_FALLOFF_PX: f32 = 12.0;
+/// Aurora bar hover: how far (1x px) beyond the full-opacity core the hit column reaches on each side.
+pub const PARTIAL_BAR_HIT_MARGIN_PX: f32 = 6.0;
 /// Aurora bar brightness at strength 0 (1.0 at strength 1).
 pub const PARTIAL_BAR_BRIGHT_MIN: f32 = 0.25;
 /// Alpha multiplier of an aurora bar whose pitch class is dimmed.
