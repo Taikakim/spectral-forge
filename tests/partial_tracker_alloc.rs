@@ -8,7 +8,7 @@
 
 mod common;
 
-use spectral_forge::dsp::partial_tracker::{PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{MatcherKind, PartialTracker, TrackerConfig};
 
 #[cfg(not(debug_assertions))]
 mod counting {
@@ -67,6 +67,16 @@ fn allocs_in<F: FnOnce()>(f: F) -> usize {
 
 #[test]
 fn process_hop_does_not_allocate() {
+    hops_do_not_allocate(TrackerConfig::default());
+}
+
+/// The Hungarian matcher (union-find, component lists, cost matrix) runs on the same path.
+#[test]
+fn process_hop_hungarian_does_not_allocate() {
+    hops_do_not_allocate(TrackerConfig { matcher: MatcherKind::Hungarian, ..TrackerConfig::default() });
+}
+
+fn hops_do_not_allocate(cfg: TrackerConfig) {
     let (sr, n) = (48_000.0f32, 2048usize);
     let len = (n / 4) * 203 + n;
     // Noise (−20 dBFS RMS) plus a 0 dBFS 1 kHz sine, as in noise_chatter_bounded.
@@ -83,7 +93,6 @@ fn process_hop_does_not_allocate() {
         .collect();
     let frames = common::stft_frames(&sig, n);
     assert!(frames.len() >= 200);
-    let cfg = TrackerConfig::default();
     let mut tr = PartialTracker::new();
     tr.reset(sr, n);
     let mut total = 0usize;

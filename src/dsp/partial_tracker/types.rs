@@ -77,6 +77,17 @@ pub enum ScTrackMode {
     Stereo,
 }
 
+/// Peak-to-track assignment algorithm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatcherKind {
+    /// Loudest peak first claims the nearest track in its gate (stage 1).
+    #[default]
+    Greedy,
+    /// Optimal assignment per connected component of the gate graph, greedy above
+    /// `HUNGARIAN_COMPONENT_CAP` (see `hungarian.rs`).
+    Hungarian,
+}
+
 /// Tracker tunables (dev controls, not automatable plugin params).
 #[derive(Clone, Copy, Debug)]
 pub struct TrackerConfig {
@@ -103,6 +114,8 @@ pub struct TrackerConfig {
     pub fade_hops: u32,
     /// Sidechain tracking mode (ignored by the main-input trackers).
     pub sc_mode: ScTrackMode,
+    /// Peak-to-track assignment algorithm.
+    pub matcher: MatcherKind,
 }
 
 impl Default for TrackerConfig {
@@ -118,6 +131,7 @@ impl Default for TrackerConfig {
             coast_hops: 2,
             fade_hops: 2,
             sc_mode: ScTrackMode::Mono,
+            matcher: MatcherKind::Greedy,
         }
     }
 }

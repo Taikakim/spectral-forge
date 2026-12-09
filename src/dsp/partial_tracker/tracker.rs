@@ -6,9 +6,11 @@
 //! Per hop, in order:
 //! 1. amplitudes (`|X|·4/N`), peak detection at the death threshold;
 //! 2. Kalman prediction of every live track;
-//! 3. greedy matching (`matcher::GreedyMatcher`): peaks in descending amplitude each
-//!    claim the nearest unclaimed track within its gate `|f_peak − f̂| ≤ max(gate_rel·f̂,
-//!    gate_sigma·σ)`, σ = Kalman predicted-frequency std (`gate_sigma = 0`: fixed relative gate);
+//! 3. matching (`cfg.matcher`). Greedy (`matcher::GreedyMatcher`): peaks in descending
+//!    amplitude each claim the nearest unclaimed track within its gate `|f_peak − f̂| ≤
+//!    max(gate_rel·f̂, gate_sigma·σ)`, σ = Kalman predicted-frequency std (`gate_sigma = 0`:
+//!    fixed relative gate). Hungarian (`hungarian::HungarianMatcher`): optimal assignment per
+//!    connected component of the same gate graph, greedy above the component cap;
 //! 4. matched tracks update with the midpoint-time IF shifted to frame time
 //!    (parabolic peak frequency when the in-window sweep exceeds 1 bin);
 //! 5. unmatched tracks coast on the prediction, then die;
@@ -20,10 +22,11 @@
 use num_complex::Complex;
 
 use super::freq_est::{estimate_freq_bins, parabolic_peak};
+use super::hungarian::HungarianMatcher;
 use super::kalman::Kalman2;
 use super::matcher::{GreedyMatcher, NO_PEAK};
 use super::types::{
-    CoastCause, EndReason, Partial, PartialState, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS,
+    CoastCause, EndReason, MatcherKind, Partial, PartialState, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS,
 };
 use crate::dsp::modules::PeakInfo;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
@@ -105,7 +108,15 @@ pub struct PartialTracker {
     /// Per-track uncertainty gate in Hz (0 = none), valid during a hop.
     track_gate: Vec<f32>,
     track_assign: Vec<u32>,
+    /// Hungarian cost inputs (filled only when `cfg.matcher` is `Hungarian`): last raw track
+    /// amplitude and peak amplitude in `order`, both in dB.
+    track_amp_db: Vec<f32>,
+    order_amp_db: Vec<f32>,
+    /// Positions in `order` of the peaks in ascending frequency (`meas` order): the
+    /// Hungarian matcher's sort hint.
+    peak_by_freq: Vec<u32>,
     matcher: GreedyMatcher,
+    hungarian: HungarianMatcher,
     out: Vec<Partial>,
     /// Tracks that entered `Dying` in the last `process_hop`, with the cause.
     ended: Vec<(u32, EndReason)>,
@@ -145,7 +156,11 @@ impl PartialTracker {
             track_elig: vec![false; MAX_TRACKS],
             track_gate: vec![0.0; MAX_TRACKS],
             track_assign: vec![NO_PEAK; MAX_TRACKS],
+            track_amp_db: vec![0.0; MAX_TRACKS],
+            order_amp_db: vec![0.0; MAX_PEAKS],
+            peak_by_freq: vec![0; MAX_PEAKS],
             matcher: GreedyMatcher::new(),
+            hungarian: HungarianMatcher::new(),
             out: Vec::with_capacity(MAX_TRACKS),
             ended: Vec::with_capacity(MAX_TRACKS),
             coast_starts: Vec::with_capacity(MAX_TRACKS),
@@ -247,7 +262,7 @@ impl PartialTracker {
             t.slope_hist[t.age as usize % SLOPE_HOLD_HOPS] = t.kf.slope().abs();
         }
 
-        // ── 3. Greedy matching, loudest peak first ─────────────────────────
+        // ── 3. Matching (greedy or Hungarian), loudest peak first ──────────
         for oi in 0..n_peaks {
             self.order_freq[oi] = self.meas[self.order[oi] as usize].freq;
         }
@@ -262,14 +277,37 @@ impl PartialTracker {
                 0.0
             };
         }
-        self.matcher.assign_gated(
-            &self.order_freq[..n_peaks],
-            &self.track_pred[..nt],
-            &self.track_elig[..nt],
-            cfg.gate_rel,
-            &self.track_gate[..nt],
-            &mut self.track_assign[..nt],
-        );
+        match cfg.matcher {
+            MatcherKind::Greedy => self.matcher.assign_gated(
+                &self.order_freq[..n_peaks],
+                &self.track_pred[..nt],
+                &self.track_elig[..nt],
+                cfg.gate_rel,
+                &self.track_gate[..nt],
+                &mut self.track_assign[..nt],
+            ),
+            MatcherKind::Hungarian => {
+                for oi in 0..n_peaks {
+                    let k = self.order[oi] as usize;
+                    self.order_amp_db[oi] = amp_db(self.meas[k].amp);
+                    self.peak_by_freq[k] = oi as u32;
+                }
+                for (ti, t) in self.tracks.iter().enumerate() {
+                    self.track_amp_db[ti] = amp_db(t.amp);
+                }
+                self.hungarian.assign_gated(
+                    &self.order_freq[..n_peaks],
+                    &self.order_amp_db[..n_peaks],
+                    &self.peak_by_freq[..n_peaks],
+                    &self.track_pred[..nt],
+                    &self.track_amp_db[..nt],
+                    &self.track_elig[..nt],
+                    cfg.gate_rel,
+                    &self.track_gate[..nt],
+                    &mut self.track_assign[..nt],
+                );
+            }
+        }
         for (ti, t) in self.tracks.iter_mut().enumerate() {
             let oi = self.track_assign[ti];
             if oi != NO_PEAK {
@@ -459,6 +497,11 @@ fn gate_miss(peaks: &[PeakMeas], pred: f32, gate: f32, death_lin: f32) -> bool {
 fn enter(t: &mut Track, s: PartialState) {
     t.state = s;
     t.state_hops = 1;
+}
+
+/// Linear amplitude to dB, guarded against zero.
+fn amp_db(a: f32) -> f32 {
+    20.0 * a.max(1e-12).log10()
 }
 
 fn db_to_lin(db: f32) -> f32 {
