@@ -1,0 +1,256 @@
+# Note aurora, steadier markers and harmony readout — design
+
+**Status:** DRAFT 2026-12-09, awaiting Kim's approval. · **Date:** 2026-12-09
+**Builds on:** [`2026-12-09-tracker-stage2-calm-notes-design.md`](2026-12-09-tracker-stage2-calm-notes-design.md)
+(implemented; Calm and the Notes view are its deliverables). Display behaviour lands in the UI spec
+[`2026-04-23-ui-parameter-spec-design.md`](2026-04-23-ui-parameter-spec-design.md) §10 (new §10.9, with
+amendments to §10.2, §10.3 and §10.8) when this is approved; that spec stays authoritative.
+**Patents:** see §8 of the stage-2 design. This design stays inside it: analysis and display only.
+
+## 1. Intent and why
+
+Kim tried stage 2 in Bitwig (2026-12-09). Calm is calmer, but:
+
+- the markers are still **impossible to track with the mouse**, and they **stutter a bit**;
+- the real goal is to see **at one glance which notes are present**, without playing catch with small
+  moving dots. "Most users are interested in the notes present, which dictate how the harmonic
+  modules process the sound."
+
+So the overlay gains a calm, glanceable **memory of recent notes**: soft vertical bars at the
+detected pitches that grow brighter and longer the more a pitch has sounded lately (so the scale and
+harmony show through), a fixed note-name line, and an optional key / chord readout. The dots,
+trails and hover stay; the new layers are options.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+
+1. **Steadier markers.** A median over the last few hops of each marker's frequency before the Calm
+   glide, so a one-hop wrong value does not move the marker.
+2. **Aurora bars (Notes view).** One vertical bar per note, at the note's semitone, centred on the
+   note's dot level and extending up and down. Same width as the dot, soft horizontal falloff,
+   softly rounded ends. Length and brightness follow loudness and certainty, and **accumulate**:
+   a pitch that sounded again recently adds to the bar's length and brightness; it then decays.
+   Bars have a fade-out lifetime and relight on reactivation. The whole bar is a hover target and
+   names the note.
+3. **Fade, don't vanish.** A note's dot and outline fade towards the background over about 2 s
+   instead of disappearing, and relight when the pitch returns.
+4. **Fixed note-name line** along the bottom edge of the curve area: one tick per semitone, labels
+   on every C and on every lit note. Positions never move.
+5. **Harmony readout** (option): stationary text at the bottom left of the curve area with the
+   estimated key and mode, and a **chord row** under the note-name line listing up to three chord
+   readings, best first; hovering a reading joins its notes to it.
+6. **Every new layer is switchable** (bars, note names, readout). The trail strip stays, drawn
+   lighter.
+
+**Non-goals**
+
+- No change on the audio thread, the overlay ring, `ctx` or the tracker. Harmonic modules do not
+  read any of this yet (see §6).
+- No wind dispersal on the bars' upper half (Kim's idea, parked: §7).
+- No note boxes, no editing, no separation or resynthesis (stage-2 design §8).
+- No mode names beyond major / minor (Dorian etc. share a pitch set with a major key; parked).
+- Bars are Notes-view only. The Partials view keeps its dots, trails and hover as now.
+
+**Anti-goals** (a failure even if it works)
+
+- Bars that crawl, flicker or jump: they are the stable layer.
+- A busy picture that hides the curves and nodes the user is editing.
+- A readout that states a key or chord it is not sure of: unsure shows "—".
+- Anything that looks like a piano-roll editor.
+
+## 3. Constraints
+
+- **GUI side only.** All new logic runs in the editor from the note frames the overlay already
+  receives; nothing is added to the audio thread, `OverlayItem`, `ModuleContext` or the bridge.
+- **Real-time rules untouched.** No allocation on the audio thread; GUI-side per-frame work is
+  bounded and uses fixed-size state (no unbounded growth).
+- **Authoritative spec.** UI spec §10 governs display. This design amends it (§5.6); the build
+  updates the spec in the same change. If the spec and this design disagree on a detail the builder
+  cannot settle, stop and ask Kim.
+- **Theme constants** go in `src/editor/theme.rs` only.
+- **Compatibility.** New persisted settings fields have serde defaults, so old saves load. A saved
+  value out of range loads as the default for that field only.
+- **Paint order.** The overlay is painted after the spectrum and before the curves and nodes
+  (`src/editor_ui.rs`, "2b. Partial overlay"). Bars are drawn first within that slot, then trail,
+  dots, outlines, note line, readout. So bars sit over the spectrum and **under the curves, nodes,
+  trail and dots**. This is the reading of "drawn under everything" (my call: Kim to confirm).
+- No Fable model use for building or reviewing this (CLAUDE.md).
+
+## 4. Approaches considered
+
+1. **Display-only, GUI-side memory (chosen).** A pure struct (no egui) holds the pitch memory and
+   the harmony estimates and is fed from the note frames in the editor, beside `CalmMarkers`.
+   No audio-thread risk, no ring or state change. The memory starts empty when the editor opens
+   and refills within seconds; modules cannot use it yet. Because it is a pure struct it can move to
+   the audio side later.
+2. **Memory on the audio side** (`ctx.harmony`, shared by the display and the Harmonic module).
+   One source of truth, but audio-thread work, a new ring field, and a data shape designed before
+   the Harmonic module's design exists. Rejected for now.
+3. **Bars from the current frame only** (tracers without memory). Simplest, but the memory is what
+   makes scale and harmony visible, which is the point. Rejected.
+
+Kim left the how to the builder after approach 1 was recommended; the choice is recorded here as my
+call.
+
+## 5. The design
+
+**Settled during the builder check (my calls):**
+- **Memory lifetime.** A hop gap (transport stop, seek, loop, a stalled GUI) does **not** clear the
+  memory: it ages by the elapsed time of the gap (`gap_hops * hop_dt`, with the gap size capped at
+  one `tau_key`). A sample-rate, FFT-size or overlay-source change clears it. A Partials/Notes
+  switch or turning the overlay off keeps it and ages it by wall-clock time while it is not fed.
+  This keeps "what was played lately" across a looped section.
+- **Bar and note-line colour** always use the **pitch-class hue**, whatever the dot hue mode is
+  (ID or Pitch). A bar belongs to a semitone, not to a note id, so an id colour would change on
+  every retrigger. The dots keep their own hue mode.
+- **"The dot"** for the bar's centre and width is the note's **f0 outline** (position at f0 and note
+  level, `PARTIAL_NOTE_MARKER_RADIUS`), not a member dot and not the loudest member.
+
+### 5.1 Median before Calm
+
+`CalmCore` keeps, per entry, a small ring of the last `PARTIAL_CALM_MEDIAN_HOPS = 7` input values of
+`log2(freq_hz)` (about 75 ms at 44.1 kHz / FFT 2048). The median of the filled part of the ring (all
+of it once full, fewer samples while filling, a single sample passes unchanged) replaces the raw
+value as the input of `one_euro_step`. It applies to both views (the core is shared), adds about 3
+hops of latency, and a take-over carries the ring with the entry. Levels are not median-filtered.
+Existing Calm tests are updated where the delay matters.
+
+### 5.2 Pitch memory (pure logic, no egui)
+
+A new file `src/dsp/note_tracker/memory.rs` (pure; used GUI-side now) defines `NoteMemory`:
+
+- **Bins:** one per semitone, MIDI 16 … 135 (covers 20 Hz … about 20 kHz); fixed array, no
+  allocation. Each bin holds `acc` (accumulated evidence, decays), `level_db` and `conf` (last
+  seen), `last_seen_s`.
+- **Update per hop** (dt = hop seconds) for every note that Calm currently draws and that is live:
+  `acc[bin] += dt * w`, with `w` from the note's confidence and its level above the display
+  threshold (same shape as `calm_weight`); `level_db` / `conf` refreshed. Bin = nearest semitone to
+  the **median-filtered** f0.
+- **Decay:** every bin, every hop: `acc *= exp(-dt / tau_bars)`, `tau_bars` default **6 s** (a tunable
+  constant). Strength `s = 1 - exp(-acc / acc_ref)`, so repeated notes saturate rather than grow
+  forever.
+- Cleared on a hop gap or a sample-rate / FFT change, as Calm is. Display only.
+
+### 5.3 Aurora bars
+
+For each bin with `s > s_min`:
+
+- **x:** the semitone's centre on the frequency axis; the dot shows the true pitch and the trail
+  shows drift (my call).
+- **y centre:** the live note's dot y (its level); for a bin with no live note, the bin's last level.
+- **Half-length:** `H * (L0 + L1 * s) * (0.5 + 0.5 * conf)`, capped at the curve area; so loud,
+  certain and often-played pitches are long. Ends are soft: opacity falls with a smooth curve
+  (smoothstep-like) to zero at the tips, with no hard edge.
+- **Width:** the dot's diameter as the core, with a soft horizontal falloff (Gaussian-like, about
+  2.5 dot radii to zero).
+- **Brightness:** `0.25 + 0.75 * s`, in the note's colour (hue mode as for the dots).
+- **Lifetime:** a note that stops no longer adds, and `acc` decays, so the bar shortens and dims by
+  itself over a few `tau_bars`; a pitch that returns adds again and relights (no extra state).
+- Drawing: one `egui::Mesh` per bar (a small grid with per-vertex alpha), not per-pixel rects.
+- **Hover:** the whole bar rectangle plus the existing hit margin is a target; it shows the note
+  name (e.g. `A3`), the cents offset of the live note if any, and the bar strength. Dot and outline
+  hits keep priority; a bar tooltip shows only when no dot or outline is hit.
+
+### 5.4 Fading dots
+
+In the Notes view a vanished note's outline and member dots fade to the background over
+`PARTIAL_NOTE_FADE_S = 2.0 s` (linear alpha) instead of the Calm hold + fade, and relight when a
+note appears within the existing take-over range (50 cents), ramping back up over about 150 ms
+instead of popping. The Partials view keeps its current Calm hold and fade, so a dense partial
+display does not clutter (my call).
+
+### 5.5 Note-name line and trail
+
+- A line at the bottom edge of the curve area, inside it, height `PARTIAL_NOTE_LINE_PX` (about 16,
+  scaled): a tick per semitone (taller on C), a label on every C and a coloured block with the note
+  name (no octave) on every note with a drawn bar, brightness following `s`. Fixed positions; only
+  brightness and colour change.
+- The trail strip keeps its 22 % of the curve area and sits directly above the line (its bottom edge
+  moves up by the line height when the line is on). It is drawn with no background fill and with
+  opacity falling with age, so the old end almost disappears into the curves (my call).
+
+### 5.6 Harmony readout and UI spec amendments
+
+`NoteMemory` also holds a **pitch-class histogram** with a longer decay (`tau_key` default 20 s),
+fed the same way. Estimates, recomputed at most a few times a second:
+
+- **Key:** correlate the histogram with the 24 Krumhansl-Kessler major and minor profiles; report
+  `Tonic major|minor` with a confidence (best minus second best, normalised). Below a confidence
+  floor, or with fewer than a minimum amount of evidence, show "—".
+- **Chords (ranked readings, not one answer).** Input: the pitch classes of notes whose bar
+  strength is above a small threshold (so an arpeggio still reads as a chord, and a note that just
+  stopped does not vanish at once). Score every candidate (triads: maj, min, dim, aug, sus2, sus4;
+  sevenths: maj7, m7, 7; a short fixed template table, no extensions beyond that) by: chord tones
+  present, chord tones missing, sounding notes the chord does not explain, and whether the root is
+  the lowest note (slash chord `Am/C` otherwise). Keep the top **three** above a score floor, best
+  first. Fewer than two distinct pitch classes shows "—". The ranked list changes only after it has
+  been stable for about 300 ms, so the text does not flicker. Same note set can legitimately give
+  several readings (C E G A = `C6` and `Am7/C`); that is expected, not an error.
+- **Chord row.** A fixed row directly under the note-name line (height `PARTIAL_CHORD_ROW_PX`,
+  about 16, scaled), inside the curve area. The three readings sit in **fixed slots** from the left
+  (they never follow their notes); the best is brightest, the others fainter. Hovering a reading
+  highlights it and lights the note-line blocks of its member notes, joined to the name by thin
+  arcs in the notes' colours; notes the reading does not explain get a dashed grey ring and no
+  arc. Nothing is drawn between readings when nothing is hovered (calm by default). Mockup:
+  `.superpowers/brainstorm/*/content/chord-rows.html`.
+- The key text is drawn at the bottom left of the curve area above the note line, small, with a
+  faint backing. The key text, the chord row and the arcs are all behind the one `show_harmony`
+  switch, off by default.
+
+Amendments the build makes to the UI spec: §10.2 (strip height with the note line, lighter drawing),
+§10.3 (colour of bars follows the dot colour mode), §10.8 (fading note dots, bars as the first layer
+of the Notes view), new §10.9 (bars, note line, readout, hover, theme constants). §10.5 gains the
+switches below.
+
+### 5.7 Switches and persistence
+
+`PartialsOverlaySettings` gains `show_bars: bool` (default **true**), `show_note_line: bool`
+(default **true**), `show_harmony: bool` (default **false**). They live in a "Layers" group in the
+Tune panel, not in the controls row (my call: the row is already wide). Missing fields load as the
+defaults. The bars and the readout draw only in the Notes view; the note line draws in the Notes
+view only too (the Partials view has no notes).
+
+## 6. Later, not now
+
+- Harmonic modules reading the same memory: move `NoteMemory` to the audio side and expose it on
+  `ctx` once that module's design exists (the pure struct is built for this).
+- Mode names (Dorian and so on), per-pitch click-to-pin of a bar, tinting out-of-key notes.
+
+## 7. Noted for later: wind
+
+Kim's idea, kept out of this build to stay clean: the **upper half** of each bar disperses
+sideways like smoke (widening, leaning, a few wisps). The mockup in
+`.superpowers/brainstorm/*/content/aurora-look-v2.html` shows a version. It is display only and
+can be added as one more option without touching the memory.
+
+## 8. Tests the build must have
+
+- `NoteMemory`: accumulation adds and saturates; decay halves as the time constant says; a pitch
+  that returns relights; clears on a hop gap and on an FFT change; the semitone bin of a
+  quarter-tone-detuned note is the nearest one.
+- Chord readings: a note set C E G A gives both `C6` and `Am7/C` among the top three; ranking puts
+  the reading with the root in the bass first; an extra non-chord note lowers a reading but does not
+  remove it; the arc / unexplained-note sets for a hovered reading are correct.
+- Memory lifetime: a hop gap ages the memory by the gap instead of clearing it; an FFT-size change
+  clears it.
+- Key estimate: a C major scale gives C major, an A natural-minor scale gives A minor, noise or an
+  empty history gives "—". Chord: Am, C, G7 triads/sevenths from note sets, slash bass, fewer than two
+  pitch classes gives "—", the dwell time holds the previous text.
+- Median: a single-hop outlier does not move the glide; a real step passes after about 3 hops; a
+  take-over keeps the ring.
+- Primitive collection (like `collect_note_primitives`): bar x/y/length for a known note, no bar
+  below `s_min`, bars clipped to the rect, hover precedence (dot over bar), note-line geometry
+  and fixed label positions.
+- Persistence: an old saved overlay struct loads with the new fields at their defaults.
+- No-allocation assertions are not needed (GUI), but `NoteMemory` uses fixed arrays; a test pins
+  that its size does not depend on the input.
+
+## 9. What is left to the builder
+
+Exact constants (`L0`, `L1`, `s_min`, `acc_ref`, widths, colours, lightness), the mesh layout of a
+bar, the Krumhansl-Kessler profile values, the chord template table, the confidence floors, the
+exact Tune-panel layout of the Layers group, and where the memory is fed (beside the existing
+`push_notes`). The builder decides these within §5 and records the final values in the UI spec and
+`theme.rs`. A Bitwig checklist for Kim is added to
+`docs/superpowers/2026-12-09-stage2-bitwig-checklist.md` or a new file next to it.
