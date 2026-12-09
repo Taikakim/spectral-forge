@@ -2851,3 +2851,483 @@ mod note_line {
         assert!(a.0 >= 120 && a.2 >= 120);
     }
 }
+
+// ---- Note aurora Task 10: chord label and hover effects (§5.6) ----
+
+mod chord_label {
+    use nih_plug_egui::egui::{self, pos2, Rect, Shape};
+    use spectral_forge::dsp::note_tracker::harmony::{ChordReading, ChordReadings, Quality};
+    use spectral_forge::dsp::note_tracker::memory::freq_of_midi;
+    use spectral_forge::dsp::note_tracker::NoteMemory;
+    use spectral_forge::dsp::partial_tracker::{CompactNote, OverlayNoteFrame, OverlaySource, PartialState};
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, chord_hover_tones, collect_chord_label, collect_missing_blocks, collect_note_line,
+        collect_note_markers, format_chord_hover, freq_to_x, hit_test_chord_label, note_frame_threshold_db,
+        note_line_layout, paint_partial_overlay, ChordLabel, CalmMarkers, NoteBlock, NoteTrail, NotesLayers, OverlayGui,
+        PartialsOverlaySettings, TrailHistory,
+    };
+    use spectral_forge::editor::theme as th;
+    use spectral_forge::params::StereoLink;
+
+    const SR: f32 = 48_000.0;
+    const DB_MIN: f32 = -100.0;
+    const DB_MAX: f32 = 0.0;
+    const A2: f32 = 110.0;
+    const A3: f32 = 220.0;
+    const C4: f32 = 261.6256;
+    const E4: f32 = 329.6276;
+    const D5: f32 = 587.3295;
+    const E2: f32 = 82.4069;
+    const B2: f32 = 123.4708;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 420.0))
+    }
+
+    fn reading(root_pc: u8, quality: Quality) -> ChordReading {
+        ChordReading { root_pc, quality, bass_pc: None, score: 1.0 }
+    }
+
+    fn shown(readings: &[ChordReading]) -> ChordReadings {
+        let mut r = ChordReadings::default();
+        for (i, c) in readings.iter().enumerate().take(3) {
+            r.list[i] = Some(*c);
+        }
+        r
+    }
+
+    fn mem_with(freqs: &[f32]) -> NoteMemory {
+        let mut m = NoteMemory::new();
+        m.begin_hop(1, SR, 2048);
+        for &f in freqs {
+            for _ in 0..200 {
+                m.add(f, -20.0, 1.0, 1.0, 0.05);
+            }
+        }
+        m
+    }
+
+    fn layers_with(freqs: &[f32], chord: &[ChordReading]) -> NotesLayers {
+        let mut l = NotesLayers::new();
+        l.memory = mem_with(freqs);
+        l.chord = shown(chord);
+        l
+    }
+
+    fn layout() -> spectral_forge::editor::partial_overlay::NoteLineLayout {
+        note_line_layout(rect(), 1.0, true, true)
+    }
+
+    fn label(layers: &NotesLayers) -> Option<ChordLabel> {
+        collect_chord_label(&layout(), layers, rect(), SR, 1.0)
+    }
+
+    fn x_of(midi: i32) -> f32 {
+        freq_to_x(freq_of_midi(midi), rect(), SR / 2.0).unwrap()
+    }
+
+    fn settings() -> PartialsOverlaySettings {
+        PartialsOverlaySettings {
+            enabled: true,
+            view: 1,
+            show_bars: true,
+            show_note_line: true,
+            show_harmony: true,
+            ..Default::default()
+        }
+    }
+
+    fn paint_at(layers: &mut NotesLayers, cursor: Option<egui::Pos2>, s: PartialsOverlaySettings) -> Vec<Shape> {
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let notes = (NoteTrail::new(), CalmMarkers::new());
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_partial_overlay(&painter, rect(), &empty.0, &empty.1, &notes.0, &notes.1, layers, cursor, &s, DB_MIN, DB_MAX);
+        });
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    #[test]
+    fn label_sits_under_lowest_root() {
+        let am7 = reading(9, Quality::Min7);
+        let both = layers_with(&[A2, A3, C4, E4], &[am7]);
+        let l = label(&both).expect("label");
+        assert_eq!(l.root_midi, 45);
+        assert_eq!(l.pos.x, freq_to_x(110.0, rect(), SR / 2.0).unwrap());
+        assert_eq!(l.text, "m7");
+        assert!(layout().chord_row.contains(l.pos), "{:?}", l.pos);
+        assert!(l.hit.contains(l.pos));
+        assert_eq!(l.reading, am7);
+        let upper = layers_with(&[A3, C4, E4], &[am7]);
+        let l = label(&upper).expect("label");
+        assert_eq!(l.root_midi, 57);
+        assert_eq!(l.pos.x, x_of(57));
+    }
+
+    #[test]
+    fn major_triad_label_text_is_empty_but_has_a_hit_rect() {
+        let layers = layers_with(&[C4, E4, 391.9954], &[reading(0, Quality::Maj)]);
+        let l = label(&layers).expect("label");
+        assert_eq!(l.text, "");
+        assert_eq!(l.root_midi, 60);
+        let (mut b, mut t) = (Vec::new(), Vec::new());
+        collect_note_line(&layout(), &layers.memory, rect(), SR, &mut b, &mut t);
+        let root_block = b.iter().find(|b| b.midi == 60).expect("root block");
+        assert!(l.hit.contains_rect(root_block.rect), "{:?} vs {:?}", l.hit, root_block.rect);
+        assert!(l.hit.width() > 0.0 && l.hit.height() > 0.0);
+        // The hit reaches down into the chord row, so the label itself is hoverable.
+        assert!(l.hit.intersects(layout().chord_row));
+        assert!(hit_test_chord_label(l.pos, &l));
+        assert!(!hit_test_chord_label(pos2(l.pos.x + 100.0, l.pos.y), &l));
+    }
+
+    #[test]
+    fn label_none_when_off_or_no_chord_or_root_not_sounding() {
+        let am = reading(9, Quality::Min);
+        let ok = layers_with(&[A3, C4, E4], &[am]);
+        assert!(label(&ok).is_some());
+        // Harmony off: the layout has no chord row.
+        let off = note_line_layout(rect(), 1.0, true, false);
+        assert!(collect_chord_label(&off, &ok, rect(), SR, 1.0).is_none());
+        // No shown chord.
+        let none = layers_with(&[A3, C4, E4], &[]);
+        assert!(label(&none).is_none());
+        // The root does not sound (only C and E).
+        let no_root = layers_with(&[C4, E4], &[am]);
+        assert!(label(&no_root).is_none());
+        // An empty memory.
+        let empty = layers_with(&[], &[am]);
+        assert!(label(&empty).is_none());
+    }
+
+    /// (peak vertex alpha, centre x) per bar mesh.
+    fn bar_alphas(shapes: &[Shape]) -> Vec<(f32, f32)> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) => {
+                    let a = m.vertices.iter().map(|v| v.color.a()).max()? as f32;
+                    let x = m.vertices.iter().map(|v| v.pos.x).sum::<f32>() / m.vertices.len() as f32;
+                    Some((a, x))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn block_fill_alpha(shapes: &[Shape], x: f32) -> Option<u8> {
+        shapes.iter().find_map(|s| match s {
+            Shape::Rect(r) if (r.rect.center().x - x).abs() < 0.5 && r.fill.a() > 0 => Some(r.fill.a()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn dim_set_marks_non_chord_tones() {
+        let am7 = reading(9, Quality::Min7);
+        let mut layers = layers_with(&[A3, C4, E4, D5], &[am7]);
+        let l = label(&layers).unwrap();
+        let tones = chord_hover_tones(&l);
+        for pc in [9, 0, 4, 7] {
+            assert!(tones[pc], "chord tone {pc}");
+        }
+        assert!(!tones[2], "D is not an Am7 tone");
+        let calm = paint_at(&mut layers, None, settings());
+        let hov = paint_at(&mut layers, Some(l.pos), settings());
+        let (a0, a1) = (bar_alphas(&calm), bar_alphas(&hov));
+        assert_eq!(a0.len(), 4);
+        assert_eq!(a1.len(), 4);
+        for ((pa, x), (ha, hx)) in a0.iter().zip(&a1) {
+            assert!((x - hx).abs() < 1e-3);
+            let is_d = (x - x_of(74)).abs() < 1.0;
+            let ratio = ha / pa;
+            if is_d {
+                assert!((ratio - th::PARTIAL_BAR_DIM).abs() < 0.03, "D bar ratio {ratio}");
+            } else {
+                assert!((ratio - 1.0).abs() < 0.01, "chord tone bar ratio {ratio} at x {x}");
+            }
+        }
+        // The note-line blocks: only D's is dimmed.
+        for (midi, dimmed) in [(57, false), (60, false), (64, false), (74, true)] {
+            let before = block_fill_alpha(&calm, x_of(midi)).expect("block off");
+            let after = block_fill_alpha(&hov, x_of(midi)).expect("block on");
+            let ratio = after as f32 / before as f32;
+            let want = if dimmed { th::PARTIAL_BAR_DIM } else { 1.0 };
+            assert!((ratio - want).abs() < 0.03, "midi {midi}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn dim_also_reaches_outlines_and_member_dots() {
+        // Notes A3 (a chord tone) and D5 (not): dots and outlines of D5 are dimmed.
+        let am7 = reading(9, Quality::Min7);
+        let mut notes = Vec::new();
+        for (id, f) in [(1u32, A3), (2, D5)] {
+            let mut n = CompactNote { id, f0_hz: f, level_db: -40.0, state: PartialState::Active, ..CompactNote::EMPTY };
+            n.members[0] = (f, -40.0);
+            notes.push(n);
+        }
+        let mut nt = NoteTrail::new();
+        let mut nc = CalmMarkers::new();
+        for hop in 1..=40u64 {
+            let mut f = Box::new(OverlayNoteFrame::EMPTY);
+            f.hop = hop;
+            f.sample_rate = SR;
+            f.fft_size = 2048;
+            f.source = OverlaySource::Main0 as u8;
+            f.count = notes.len() as u16;
+            for (i, n) in notes.iter().enumerate() {
+                f.notes[i] = *n;
+            }
+            nt.push(&f);
+            nc.push_notes(&f, calm_seconds(32, 120.0), note_frame_threshold_db(&f, -60.0));
+        }
+        let mut layers = layers_with(&[A3, D5], &[am7]);
+        let l = label(&layers).unwrap();
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let run = |layers: &mut NotesLayers, cursor| {
+            let s = PartialsOverlaySettings { show_bars: false, ..settings() };
+            let ctx = egui::Context::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_partial_overlay(&painter, rect(), &empty.0, &empty.1, &nt, &nc, layers, cursor, &s, DB_MIN, DB_MAX);
+            });
+            out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>()
+        };
+        let calm = run(&mut layers, None);
+        let hov = run(&mut layers, Some(l.pos));
+        let circles = |shapes: &[Shape]| -> Vec<(f32, u8)> {
+            shapes
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Circle(c) => Some((c.center.x, if c.fill.a() > 0 { c.fill.a() } else { c.stroke.color.a() })),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (c0, c1) = (circles(&calm), circles(&hov));
+        assert_eq!(c0.len(), c1.len());
+        assert!(c0.len() >= 4, "two outlines and two dots: {}", c0.len());
+        for ((x, a0), (_, a1)) in c0.iter().zip(&c1) {
+            let is_d = (x - x_of(74)).abs() < 3.0;
+            let ratio = *a1 as f32 / *a0 as f32;
+            let want = if is_d { th::PARTIAL_BAR_DIM } else { 1.0 };
+            assert!((ratio - want).abs() < 0.06, "x {x}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn missing_tone_block_for_em_without_g() {
+        let em = reading(4, Quality::Min);
+        let mut layers = layers_with(&[E2, B2], &[em]);
+        let mut out: Vec<NoteBlock> = Vec::new();
+        let sounding = [40, 47];
+        collect_missing_blocks(&layout(), rect(), SR, &em, &sounding, &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].midi, 43, "G2");
+        assert_eq!(out[0].name, "G");
+        assert!((out[0].rect.center().x - x_of(43)).abs() < 1e-3);
+        assert!(layout().line.contains_rect(out[0].rect));
+        // Painted: new line segments only in the note line, none in the curve area.
+        let l = label(&layers).unwrap();
+        let s = PartialsOverlaySettings { show_bars: false, ..settings() };
+        let calm = paint_at(&mut layers, None, s);
+        let hov = paint_at(&mut layers, Some(l.pos), s);
+        let fresh: Vec<&Shape> = hov.iter().filter(|s| !calm.contains(s)).collect();
+        let segs: Vec<&Shape> = fresh.iter().copied().filter(|s| matches!(s, Shape::LineSegment { .. })).collect();
+        assert!(!segs.is_empty(), "dashed outline segments");
+        let lay = layout();
+        for s in &fresh {
+            assert!(s.visual_bounding_rect().top() >= lay.line.top() - 1.0, "nothing new above the note line: {:?}", s.visual_bounding_rect());
+        }
+        for s in &segs {
+            let r = s.visual_bounding_rect();
+            assert!(lay.line.expand(1.0).contains_rect(r), "{r:?}");
+            assert!(r.center().x > out[0].rect.left() - 1.0 && r.center().x < out[0].rect.right() + 1.0);
+        }
+        // The G's name is painted inside the block.
+        assert!(hov.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == "G" && out[0].rect.contains(t.pos + t.galley.size() * 0.5))));
+        // Nothing missing when every tone sounds: Em with E G B.
+        let mut full = layers_with(&[E2, 97.9989, B2], &[em]);
+        let l2 = label(&full).unwrap();
+        let calm2 = paint_at(&mut full, None, s);
+        let hov2 = paint_at(&mut full, Some(l2.pos), s);
+        assert!(!hov2.iter().filter(|s| !calm2.contains(s)).any(|s| matches!(s, Shape::LineSegment { .. })));
+    }
+
+    #[test]
+    fn no_hover_no_dim_no_dashed() {
+        let mut layers = layers_with(&[E2, B2, D5], &[reading(4, Quality::Min)]);
+        let a = paint_at(&mut layers, None, settings());
+        let far = paint_at(&mut layers, Some(pos2(100.0, 60.0)), settings());
+        assert_eq!(a, far, "a cursor away from the label changes nothing");
+        let l = label(&layers).unwrap();
+        let on = paint_at(&mut layers, Some(l.pos), settings());
+        assert_ne!(a, on);
+        // Without the Harmony layer no label, no hover effect, even with the cursor there.
+        let off = PartialsOverlaySettings { show_harmony: false, ..settings() };
+        let off_a = paint_at(&mut layers, None, off);
+        let off_b = paint_at(&mut layers, Some(l.pos), off);
+        assert_eq!(off_a, off_b);
+    }
+
+    #[test]
+    fn format_chord_hover_lists_alternatives() {
+        let am7 = ChordReading { bass_pc: Some(0), ..reading(9, Quality::Min7) };
+        let c = reading(0, Quality::Maj);
+        let am = reading(9, Quality::Min);
+        let t = format_chord_hover(&shown(&[am7, c, am]));
+        assert!(t.starts_with("Am7"), "{t}");
+        assert_eq!(t, "Am7/C · also reads as C, Am");
+        assert!(t.contains("also reads as"));
+        let one = format_chord_hover(&shown(&[am7, c]));
+        assert_eq!(one, "Am7/C · also reads as C");
+        let alone = format_chord_hover(&shown(&[am7]));
+        assert_eq!(alone, "Am7/C");
+        assert!(!alone.contains("also reads as"));
+    }
+
+    fn note_frame(hop: u64, n: CompactNote) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = 2048;
+        f.source = OverlaySource::Main0 as u8;
+        f.count = 1;
+        f.notes[0] = n;
+        *f
+    }
+
+    /// A GUI with a strong memory of A3 at `level` dB, shown chord Am, and (with `live`) a live
+    /// A3 note in its note Calm at that level.
+    fn gui_with(level: f32, live: bool) -> OverlayGui {
+        let mut gui = OverlayGui::new();
+        if live {
+            for hop in 1..=30 {
+                let n = CompactNote { id: 1, f0_hz: A3, level_db: level, state: PartialState::Active, ..CompactNote::EMPTY };
+                let f = note_frame(hop, n);
+                gui.note_calm.push_notes(&f, calm_seconds(32, 120.0), note_frame_threshold_db(&f, -110.0));
+            }
+        }
+        let mut mem = NoteMemory::new();
+        mem.begin_hop(1, SR, 2048);
+        for _ in 0..200 {
+            mem.add(A3, level, 1.0, 1.0, 0.05);
+        }
+        gui.layers.memory = mem;
+        gui.layers.chord = shown(&[reading(9, Quality::Min)]);
+        gui
+    }
+
+    fn gui_paint(gui: &mut OverlayGui, cursor: Option<egui::Pos2>) -> Vec<Shape> {
+        let s = settings();
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            gui.paint(&painter, rect(), cursor, &s, DB_MIN, DB_MAX);
+        });
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn text_at(gui: &mut OverlayGui, cursor: egui::Pos2) -> Option<String> {
+        gui.hovered_text(rect(), cursor, DB_MIN, DB_MAX, 1.0, 1)
+    }
+
+    #[test]
+    fn hover_priority_outline_then_label_then_bar() {
+        // Label alone (no bar column over it, no outline).
+        let mut gui = gui_with(-30.0, false);
+        let _ = gui_paint(&mut gui, None);
+        let l = gui.layers.chord_label.expect("the paint keeps the label for the hover");
+        let t = text_at(&mut gui, l.pos).expect("label hover");
+        assert_eq!(t, "Am");
+        assert!(text_at(&mut gui, pos2(l.pos.x + 80.0, l.pos.y)).is_none());
+
+        // A quiet note: its bar column reaches down over the label's root block. Label beats bar.
+        let mut gui = gui_with(-80.0, false);
+        let _ = gui_paint(&mut gui, None);
+        let l = gui.layers.chord_label.unwrap();
+        let b = gui.layers.bar_scratch[0];
+        let in_block = pos2(l.pos.x, layout().line.bottom() - 3.0);
+        assert!(l.hit.contains(in_block));
+        assert!((in_block.y - b.y_centre).abs() <= b.half_len && (in_block.x - b.x).abs() <= 5.0, "bar covers the block: {b:?}");
+        assert_eq!(text_at(&mut gui, in_block).as_deref(), Some("Am"), "label over bar");
+        // Above the line the same bar column answers with the bar text.
+        let above = pos2(b.x, layout().line.top() - 6.0);
+        assert!(!l.hit.contains(above));
+        assert!(text_at(&mut gui, above).expect("bar").starts_with("A3 · "));
+
+        // A live note whose outline sits inside the label's hit rect: the outline wins.
+        let mut found = None;
+        let mut level = -100.0f32;
+        while level < -60.0 {
+            let mut g = gui_with(level, true);
+            let _ = gui_paint(&mut g, None);
+            let mut markers = Vec::new();
+            collect_note_markers(rect(), &g.note_calm, DB_MIN, DB_MAX, 1.0, &mut markers);
+            if let (Some(m), Some(l)) = (markers.first(), g.layers.chord_label) {
+                if l.hit.contains(m.0) {
+                    found = Some((g, m.0));
+                    break;
+                }
+            }
+            level += 0.5;
+        }
+        let (mut g, pos) = found.expect("a level that puts the outline in the label hit");
+        let t = text_at(&mut g, pos).expect("hover");
+        assert!(t.contains(" harmonics · id 1 · "), "outline text wins: {t}");
+    }
+
+    #[test]
+    fn label_ignored_over_controls() {
+        let mut probe = gui_with(-30.0, false);
+        let _ = gui_paint(&mut probe, None);
+        let l = probe.layers.chord_label.unwrap();
+        let cursor = l.pos;
+        // The controls row, placed so that it covers the label.
+        let mut gui = gui_with(-30.0, false);
+        let mut s = settings();
+        let ctx = egui::Context::default();
+        let mut top = 0.0;
+        let mut row = Rect::NOTHING;
+        for pass in 0..2 {
+            let curve_rect = Rect::from_min_max(pos2(cursor.x + 60.0 - 800.0, top), pos2(cursor.x + 60.0, top + 400.0));
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    gui.controls_ui(ctx, curve_rect, &mut s, StereoLink::Linked, 1.0);
+                });
+            }
+            row = ctx.memory(|m| m.area_rect(egui::Id::new("partials_overlay_row"))).expect("row area");
+            if pass == 0 {
+                top += cursor.y - row.center().y;
+            }
+        }
+        assert!(row.contains(cursor), "the cursor is on the row: {row:?} vs {cursor:?}");
+        let calm = gui_paint(&mut gui, None);
+        let over = gui_paint(&mut gui, Some(cursor));
+        assert_eq!(calm, over, "no hover effect over the controls");
+        assert!(text_at(&mut gui, cursor).is_none(), "controls win");
+        // The same spot on a GUI without controls is a label hit, so the test is not vacuous.
+        let mut plain = gui_with(-30.0, false);
+        let a = gui_paint(&mut plain, None);
+        let b = gui_paint(&mut plain, Some(cursor));
+        assert_ne!(a, b);
+        assert_eq!(text_at(&mut plain, cursor).as_deref(), Some("Am"));
+    }
+
+    #[test]
+    fn partials_view_keeps_no_label() {
+        let mut gui = gui_with(-30.0, false);
+        let _ = gui_paint(&mut gui, None);
+        assert!(gui.layers.chord_label.is_some());
+        let s = PartialsOverlaySettings { view: 0, ..settings() };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            gui.paint(&painter, rect(), None, &s, DB_MIN, DB_MAX);
+        });
+        assert!(gui.layers.chord_label.is_none());
+        assert!(gui.hovered_text(rect(), pos2(100.0, 100.0), DB_MIN, DB_MAX, 1.0, 0).is_none());
+    }
+}

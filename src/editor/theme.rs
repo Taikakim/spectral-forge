@@ -291,7 +291,8 @@ pub const PARTIAL_BAR_FALLOFF_PX: f32 = 12.0;
 pub const PARTIAL_BAR_HIT_MARGIN_PX: f32 = 6.0;
 /// Aurora bar brightness at strength 0 (1.0 at strength 1).
 pub const PARTIAL_BAR_BRIGHT_MIN: f32 = 0.25;
-/// Alpha multiplier of an aurora bar whose pitch class is dimmed.
+/// Alpha multiplier of everything of a pitch class the hovered chord does not explain: aurora
+/// bars, note-line blocks, note outlines and member dots.
 pub const PARTIAL_BAR_DIM: f32 = 0.25;
 /// Notes view note-name line: height (1x px) of the fixed line at the bottom of the curve area
 /// (semitone ticks, `C{oct}` labels, the names of the sounding notes).
@@ -311,6 +312,14 @@ pub const PARTIAL_NOTE_BLOCK_L: f32 = 0.55;
 pub const PARTIAL_NOTE_BLOCK_C: f32 = 0.12;
 /// Note-name line: colour of the name text inside a block.
 pub const PARTIAL_NOTE_BLOCK_TEXT: Color32 = Color32::from_rgb(0xEE, 0xEE, 0xEE);
+/// Chord label: OKLCH lightness of the abbreviated quality text under the root block.
+pub const PARTIAL_CHORD_TEXT_L: f32 = 0.78;
+/// Chord label: OKLCH chroma of the abbreviated quality text.
+pub const PARTIAL_CHORD_TEXT_C: f32 = 0.12;
+/// Chord label: faint backing drawn behind the label while it is hovered.
+pub const PARTIAL_CHORD_BACKING: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
+/// Chord label hover: stroke alpha (0..1) of the dashed outline of a missing chord tone.
+pub const PARTIAL_MISSING_ALPHA: f32 = 0.85;
 /// Notes view trail: alpha multiplier of the oldest end of the strip (1.0 at the newest end).
 pub const PARTIAL_TRAIL_AGE_MIN_ALPHA: f32 = 0.25;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.

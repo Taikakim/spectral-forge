@@ -513,10 +513,8 @@ pub fn create_editor(
                     let ov_saved = ov_settings;
                     overlay_gui.update(&overlay, &mut ov_settings, params.stereo_link.value());
                     if ov_settings.enabled {
-                        crate::editor::partial_overlay::paint_partial_overlay(
-                            ui.painter(), curve_rect, &overlay_gui.trail, &overlay_gui.calm,
-                            &overlay_gui.note_trail, &overlay_gui.note_calm,
-                            &mut overlay_gui.layers, ui.input(|i| i.pointer.hover_pos()),
+                        overlay_gui.paint(
+                            ui.painter(), curve_rect, ui.input(|i| i.pointer.hover_pos()),
                             &ov_settings, db_min, db_max,
                         );
                     }

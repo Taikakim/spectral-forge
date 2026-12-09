@@ -14,7 +14,7 @@ use super::partial_colors::{oklch_to_color32, partial_color, HueMode};
 use super::spectrum_display::db_y;
 use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
-use crate::dsp::note_tracker::harmony::CHORD_MIN_STRENGTH;
+use crate::dsp::note_tracker::harmony::{missing_tones, ChordReading, CHORD_MIN_STRENGTH};
 use crate::dsp::note_tracker::memory::{freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN};
 use crate::dsp::note_tracker::{
     estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, NoteMemory, MAX_NOTES,
@@ -1102,7 +1102,8 @@ pub fn hit_test_bar(cursor: Pos2, bars: &[AuroraBar], rect: Rect, hit_margin: f3
 /// one outline per drawn note and a dot per member partial of each live note (§10.8), over the
 /// aurora bars of the pitch memory in `layers` (when `settings.show_bars`; `layers.bar_scratch` is
 /// the reusable bar buffer). `cursor` is the
-/// pointer position (for the hover highlight of later layers). Draws no background, border or
+/// pointer position (the chord label's hover effects, Harmony layer; `OverlayGui::paint` drops
+/// a cursor that is over the controls). Draws no background, border or
 /// axis. UI spec §10.1-§10.3, §10.8.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
@@ -1122,8 +1123,10 @@ pub fn paint_partial_overlay(
     if settings.view == 1 {
         paint_notes_view(painter, rect, note_trail, note_calm, layers, cursor, settings, db_min, db_max);
     } else {
-        // The bar hover reads `bar_scratch`: it must hold only bars drawn this frame.
+        // The bar and chord label hovers read `bar_scratch` / `chord_label`: they must hold
+        // only what was drawn this frame.
         layers.bar_scratch.clear();
+        layers.chord_label = None;
         paint_partials_view(painter, rect, trail, markers, settings, db_min, db_max);
     }
 }
@@ -1485,6 +1488,14 @@ pub struct NoteBlock {
 /// the memory's C's run from C1 (midi 24) to C10 (midi 132)).
 const C_LABELS: [&str; 11] = ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"];
 
+/// The name block of a note at semitone x `x`: `2 * PARTIAL_NOTE_BLOCK_HALF_PX` wide, from just
+/// below the C-tick length to the bottom of the note-name line.
+fn note_block_rect(layout: &NoteLineLayout, x: f32, scale: f32) -> Rect {
+    let half = th::scaled(th::PARTIAL_NOTE_BLOCK_HALF_PX, scale);
+    let top = layout.line.top() + th::scaled(th::PARTIAL_NOTE_TICK_C_PX, scale);
+    Rect::from_min_max(pos2(x - half, top), pos2(x + half, layout.line.bottom()))
+}
+
 /// Fills `out_ticks` with one `(x, is_c)` per semitone whose frequency is on the axis (the same
 /// `freq_to_x` mapping as the aurora bars; fixed whatever the notes) and `out_blocks` with one
 /// name block per semitone of `memory` whose strength exceeds `PARTIAL_BAR_S_MIN`, in ascending
@@ -1507,8 +1518,6 @@ pub fn collect_note_line(
         return;
     }
     let scale = layout.line.height() / th::PARTIAL_NOTE_LINE_PX;
-    let half = th::scaled(th::PARTIAL_NOTE_BLOCK_HALF_PX, scale);
-    let block_top = layout.line.top() + th::scaled(th::PARTIAL_NOTE_TICK_C_PX, scale);
     let axis_max = axis_max_hz(sample_rate);
     for midi in MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX {
         let freq = freq_of_midi(midi);
@@ -1518,7 +1527,7 @@ pub fn collect_note_line(
         if strength > th::PARTIAL_BAR_S_MIN {
             out_blocks.push(NoteBlock {
                 midi,
-                rect: Rect::from_min_max(pos2(x - half, block_top), pos2(x + half, layout.line.bottom())),
+                rect: note_block_rect(layout, x, scale),
                 hue_deg: HueMode::PitchClass.hue(0, freq),
                 strength,
                 name: NOTE_NAMES[midi.rem_euclid(12) as usize],
@@ -1554,11 +1563,22 @@ pub fn trail_age_factor(y: f32, strip_top: f32, strip_h: f32) -> f32 {
 
 /// Paints the note-name line from `collect_note_line` output: ticks (taller on C), a `C{oct}`
 /// label under every C tick, then a coloured block with the pitch-class name per sounding note
-/// (brightness `0.4 + 0.6 * strength`; a block hides a C label under it). Static strings only;
-/// the few text shapes (C labels plus names of blocks) are the only per-frame allocations.
+/// (brightness `0.4 + 0.6 * strength`; a block hides a C label under it). `dim` (indexed by
+/// `midi.rem_euclid(12)`) multiplies the alpha of the blocks of classes that are `false` by
+/// `PARTIAL_BAR_DIM`; `missing` are dashed outline blocks (no fill) drawn after the blocks, for
+/// the chord hover. Static strings only; the few text shapes (C labels plus names of blocks) are
+/// the only per-frame allocations (plus the dashes of the hover).
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
-fn paint_note_line(painter: &Painter, layout: &NoteLineLayout, blocks: &[NoteBlock], ticks: &[(f32, bool)], scale: f32) {
+fn paint_note_line(
+    painter: &Painter,
+    layout: &NoteLineLayout,
+    blocks: &[NoteBlock],
+    ticks: &[(f32, bool)],
+    scale: f32,
+    dim: Option<&[bool; 12]>,
+    missing: &[NoteBlock],
+) {
     if !(layout.line.height() > 0.0) {
         return;
     }
@@ -1582,15 +1602,168 @@ fn paint_note_line(painter: &Painter, layout: &NoteLineLayout, blocks: &[NoteBlo
     let rounding = th::scaled(2.0, scale);
     for b in blocks {
         let k = 0.4 + 0.6 * b.strength.clamp(0.0, 1.0);
-        let fill = oklch_to_color32(th::PARTIAL_NOTE_BLOCK_L * k, th::PARTIAL_NOTE_BLOCK_C * k, b.hue_deg, 1.0);
+        let f = if is_dimmed(dim, b.midi.rem_euclid(12) as usize) { th::PARTIAL_BAR_DIM } else { 1.0 };
+        let fill = oklch_to_color32(th::PARTIAL_NOTE_BLOCK_L * k, th::PARTIAL_NOTE_BLOCK_C * k, b.hue_deg, f);
         painter.rect_filled(b.rect, rounding, fill);
-        painter.text(b.rect.center(), egui::Align2::CENTER_CENTER, b.name, label_font.clone(), th::PARTIAL_NOTE_BLOCK_TEXT);
+        painter.text(b.rect.center(), egui::Align2::CENTER_CENTER, b.name, label_font.clone(), th::PARTIAL_NOTE_BLOCK_TEXT.gamma_multiply(f));
+    }
+    let stroke_w = th::scaled_stroke(1.0, scale);
+    let (on, off) = (th::scaled(th::PARTIAL_DASH_ON_PX, scale), th::scaled(th::PARTIAL_DASH_OFF_PX, scale));
+    for b in missing {
+        let col = oklch_to_color32(th::PARTIAL_CHORD_TEXT_L, th::PARTIAL_CHORD_TEXT_C, b.hue_deg, th::PARTIAL_MISSING_ALPHA);
+        let r = b.rect;
+        let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        painter.extend(egui::Shape::dashed_line(&path, Stroke::new(stroke_w, col), on, off));
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, b.name, label_font.clone(), col);
+    }
+}
+
+/// Whether pitch class `pc` is dimmed under the mask `dim` (`true` entries are the kept classes).
+#[inline]
+fn is_dimmed(dim: Option<&[bool; 12]>, pc: usize) -> bool {
+    dim.map_or(false, |d| !d[pc % 12])
+}
+
+/// Pitch class (C = 0) of the nearest semitone of `freq_hz`, `None` for a non-finite or
+/// non-positive frequency. Unlike `midi_of_freq` not limited to the memory's range.
+fn pitch_class_of_freq(freq_hz: f32) -> Option<usize> {
+    if !(freq_hz.is_finite() && freq_hz > 0.0) {
+        return None;
+    }
+    let midi = (69.0 + 12.0 * (freq_hz / 440.0).log2()).round();
+    midi.is_finite().then(|| (midi as i64).rem_euclid(12) as usize)
+}
+
+// ─── Chord label (Harmony layer) ─────────────────────────────────────────────
+
+/// The chord label of the Harmony layer: the abbreviated quality of the shown chord, centred
+/// under the root's name block of the note-name line (design §5.6).
+#[derive(Clone, Copy, Debug)]
+pub struct ChordLabel {
+    /// `Quality::suffix` of the shown chord (empty for a major triad).
+    pub text: &'static str,
+    /// Centre of the label in the chord row, at the root semitone's x.
+    pub pos: Pos2,
+    /// Hover target: the label's text rectangle united with the root's name block.
+    pub hit: Rect,
+    /// The semitone the label sits under: the lowest sounding one of the root's pitch class.
+    pub root_midi: i32,
+    /// The shown (best) reading.
+    pub reading: ChordReading,
+}
+
+/// The chord label for the best shown chord of `layers.chord`, or `None` when the layout has no
+/// chord row (Harmony layer off), no chord is shown, or the root has no sounding semitone
+/// (`strength > PARTIAL_BAR_S_MIN`) on the axis. The label sits under the **lowest** such
+/// semitone of the root's pitch class, centred on its note-line block (same x as the bar). The
+/// text rectangle is estimated from the character count (at least a block wide, so a major
+/// triad's empty label still has a hit target).
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_chord_label(layout: &NoteLineLayout, layers: &NotesLayers, rect: Rect, sample_rate: f32, scale: f32) -> Option<ChordLabel> {
+    if !(layout.chord_row.height() > 0.0) {
+        return None;
+    }
+    let reading = *layers.chord.best()?;
+    let root = (reading.root_pc % 12) as i32;
+    let axis_max = axis_max_hz(sample_rate);
+    let (root_midi, x) = (MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX)
+        .filter(|m| m.rem_euclid(12) == root && layers.memory.strength(*m) > th::PARTIAL_BAR_S_MIN)
+        .find_map(|m| freq_to_x(freq_of_midi(m), rect, axis_max).map(|x| (m, x)))?;
+    let text = reading.quality.suffix();
+    let half_block = th::scaled(th::PARTIAL_NOTE_BLOCK_HALF_PX, scale);
+    let glyph_w = 0.6 * th::scaled(th::FONT_SIZE_TINY, scale);
+    let half_w = (0.5 * glyph_w * text.chars().count() as f32).max(half_block);
+    let row = layout.chord_row;
+    let text_rect = Rect::from_min_max(pos2(x - half_w, row.top()), pos2(x + half_w, row.bottom()));
+    let hit = if layout.line.height() > 0.0 {
+        text_rect.union(note_block_rect(layout, x, scale))
+    } else {
+        text_rect
+    };
+    Some(ChordLabel { text, pos: pos2(x, row.center().y), hit, root_midi, reading })
+}
+
+/// Whether `cursor` is on the chord label (its `hit` rectangle). Separate from the bar hit test:
+/// the hover priority is note outline, then chord label, then aurora bar.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn hit_test_chord_label(cursor: Pos2, label: &ChordLabel) -> bool {
+    label.hit.contains(cursor)
+}
+
+/// The pitch classes (C = 0) the label's chord explains; every other sounding class is dimmed
+/// while the label is hovered. Doubles as the `dim` mask of the painters (`true` = kept).
+pub fn chord_hover_tones(label: &ChordLabel) -> [bool; 12] {
+    label.reading.tone_pcs()
+}
+
+/// Tooltip of the chord label: the best reading's full name (`Am7/C`), then
+/// `" · also reads as C, Am"` with the other readings' names (omitted when there are none).
+pub fn format_chord_hover(readings: &ChordReadings) -> String {
+    let mut s = readings.best().map(ChordReading::name).unwrap_or_default();
+    for (i, r) in readings.list.iter().skip(1).flatten().enumerate() {
+        s.push_str(if i == 0 { " · also reads as " } else { ", " });
+        s.push_str(&r.name());
+    }
+    s
+}
+
+/// Fills `out` (cleared first) with a dashed-outline block per chord tone of `reading` that is
+/// not sounding (`missing_tones` of `sounding_midis`), in the note-name line at the tone's
+/// semitone x. Tones off the axis, or all of them with the line hidden, are skipped. At most 12.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_missing_blocks(
+    layout: &NoteLineLayout,
+    rect: Rect,
+    sample_rate: f32,
+    reading: &ChordReading,
+    sounding_midis: &[i32],
+    out: &mut Vec<NoteBlock>,
+) {
+    out.clear();
+    if !(layout.line.height() > 0.0) {
+        return;
+    }
+    let scale = layout.line.height() / th::PARTIAL_NOTE_LINE_PX;
+    let axis_max = axis_max_hz(sample_rate);
+    for (pc, midi) in missing_tones(reading, sounding_midis) {
+        let freq = freq_of_midi(midi);
+        let Some(x) = freq_to_x(freq, rect, axis_max) else { continue };
+        out.push(NoteBlock {
+            midi,
+            rect: note_block_rect(layout, x, scale),
+            hue_deg: HueMode::PitchClass.hue(0, freq),
+            strength: 1.0,
+            name: NOTE_NAMES[pc as usize % 12],
+        });
+    }
+}
+
+/// Paints the chord label: its quality text (nothing for a major triad) in the root's pitch-class
+/// hue, centred in the chord row; with a faint backing while `hovered`.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_chord_label(painter: &Painter, layout: &NoteLineLayout, label: &ChordLabel, hovered: bool, scale: f32) {
+    if hovered {
+        painter.rect_filled(label.hit.intersect(layout.chord_row), th::scaled(2.0, scale), th::PARTIAL_CHORD_BACKING);
+    }
+    if !label.text.is_empty() {
+        let hue = HueMode::PitchClass.hue(0, freq_of_midi(label.root_midi));
+        let col = oklch_to_color32(th::PARTIAL_CHORD_TEXT_L, th::PARTIAL_CHORD_TEXT_C, hue, 1.0);
+        let font = egui::FontId::proportional(th::scaled(th::FONT_SIZE_TINY, scale));
+        painter.text(label.pos, egui::Align2::CENTER_CENTER, label.text, font, col);
     }
 }
 
 /// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, note outlines, then the
-/// note-name line, all in the
+/// note-name line and the chord label, all in the
 /// note's colour (hue by note id or by f0 pitch class, lightness / chroma from the note's level).
+/// While `cursor` is on the chord label (Harmony layer), the bars, name blocks, outlines and
+/// dots of pitch classes the chord does not explain are drawn at `PARTIAL_BAR_DIM` of their
+/// alpha and the chord tones that do not sound get a dashed outline block in the note-name line.
+/// The label found this frame is kept in `layers.chord_label` for the hover text.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 fn paint_notes_view(
@@ -1599,24 +1772,33 @@ fn paint_notes_view(
     trail: &NoteTrail,
     calm: &CalmMarkers,
     layers: &mut NotesLayers,
-    _cursor: Option<Pos2>,
+    cursor: Option<Pos2>,
     settings: &PartialsOverlaySettings,
     db_min: f32,
     db_max: f32,
 ) {
     let scale = painter.ctx().pixels_per_point();
     let hue = settings.hue();
+    let layout = note_line_layout(rect, scale, settings.show_note_line, settings.show_harmony);
+    // The chord label and, while it is hovered, the dim mask (true = chord tone, kept).
+    let sample_rate = calm.sample_rate().or_else(|| layers.memory.sample_rate());
+    layers.chord_label = match sample_rate {
+        Some(sr) if settings.show_harmony => collect_chord_label(&layout, layers, rect, sr, scale),
+        _ => None,
+    };
+    let hovered = layers.chord_label.filter(|l| cursor.is_some_and(|c| hit_test_chord_label(c, l)));
+    let dim_mask = hovered.map(|l| chord_hover_tones(&l));
+    let dim = dim_mask.as_ref();
     // Bars first: under the trail, the member dots and the outlines. The one call site.
     if settings.show_bars {
         let NotesLayers { memory, bar_scratch, .. } = layers;
         collect_aurora_bars(rect, memory, calm, db_min, db_max, scale, bar_scratch);
-        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, None);
+        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, dim);
     } else {
         // No bars this frame: the bar hover must not read last frame's.
         layers.bar_scratch.clear();
     }
     // The trail strip sits above the note-name line and the chord row, and fades with age.
-    let layout = note_line_layout(rect, scale, settings.show_note_line, settings.show_harmony);
     let prim = collect_note_primitives_in(rect, layout.trail_rect, trail, calm, db_min, db_max, scale);
     let style = TrailStyle::new(layout.trail_rect, scale);
     let strip_h = layout.trail_rect.height() * th::PARTIAL_TRAIL_FRAC;
@@ -1626,27 +1808,44 @@ fn paint_notes_view(
         paint_trail_segment(painter, &aged, hue, db_min, db_max, &style);
     }
     let dot_r = th::scaled(th::PARTIAL_MEMBER_DOT_RADIUS, scale);
+    let dim_of = |f0_hz: f32| {
+        if pitch_class_of_freq(f0_hz).is_some_and(|pc| is_dimmed(dim, pc)) {
+            th::PARTIAL_BAR_DIM
+        } else {
+            1.0
+        }
+    };
     for d in &prim.dots {
-        let col = partial_color(d.level_db, db_min, db_max, hue.hue(d.id, d.f0_hz), d.alpha);
+        let col = partial_color(d.level_db, db_min, db_max, hue.hue(d.id, d.f0_hz), d.alpha * dim_of(d.f0_hz));
         painter.circle_filled(d.pos, dot_r, col);
     }
     let radius = th::scaled(th::PARTIAL_NOTE_MARKER_RADIUS, scale);
     for o in &prim.outlines {
         let n = &o.note;
-        let col = partial_color(n.level_db, db_min, db_max, hue.hue(n.id, n.f0_hz), o.alpha);
+        let col = partial_color(n.level_db, db_min, db_max, hue.hue(n.id, n.f0_hz), o.alpha * dim_of(n.f0_hz));
         painter.circle_stroke(o.pos, radius, Stroke::new(style.width, col));
     }
-    // The note-name line last, painted once from here: fixed ticks and labels, then the names
-    // of the sounding notes (bars, trail, dots and outlines are all under it).
+    // The note-name line, painted once from here: fixed ticks and labels, then the names
+    // of the sounding notes (bars, trail, dots and outlines are all under it), then (hovered
+    // chord label) the dashed blocks of the missing chord tones.
     layers.block_scratch.clear();
     layers.tick_scratch.clear();
+    layers.missing_scratch.clear();
     if layout.line.height() > 0.0 {
-        if let Some(sr) = calm.sample_rate().or_else(|| layers.memory.sample_rate()) {
-            let NotesLayers { memory, block_scratch, tick_scratch, .. } = layers;
+        if let Some(sr) = sample_rate {
+            let NotesLayers { memory, block_scratch, tick_scratch, missing_scratch, midi_scratch, .. } = layers;
             collect_note_line(&layout, memory, rect, sr, block_scratch, tick_scratch);
+            if let Some(l) = hovered {
+                midi_scratch.clear();
+                midi_scratch.extend((MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX).filter(|&m| memory.strength(m) > th::PARTIAL_BAR_S_MIN));
+                collect_missing_blocks(&layout, rect, sr, &l.reading, midi_scratch, missing_scratch);
+            }
             resolve_block_overlaps(block_scratch);
-            paint_note_line(painter, &layout, block_scratch, tick_scratch, scale);
+            paint_note_line(painter, &layout, block_scratch, tick_scratch, scale, dim, missing_scratch);
         }
+    }
+    if let Some(l) = layers.chord_label {
+        paint_chord_label(painter, &layout, &l, hovered.is_some(), scale);
     }
 }
 
@@ -1871,6 +2070,13 @@ pub struct NotesLayers {
     /// Reusable buffers of the note-name line paint (capacity `MEMORY_BINS`).
     pub block_scratch: Vec<NoteBlock>,
     pub tick_scratch: Vec<(f32, bool)>,
+    /// The chord label of the last Notes view paint (`None` when none was drawn); the chord
+    /// label hover reads it, like the bar hover reads `bar_scratch`.
+    pub chord_label: Option<ChordLabel>,
+    /// Reusable buffers of the chord hover: dashed missing-tone blocks (at most 12) and the
+    /// sounding semitones fed to `missing_tones`.
+    pub missing_scratch: Vec<NoteBlock>,
+    pub midi_scratch: Vec<i32>,
 }
 
 impl Default for NotesLayers {
@@ -1889,6 +2095,9 @@ impl NotesLayers {
             bar_scratch: Vec::with_capacity(MEMORY_BINS),
             block_scratch: Vec::with_capacity(MEMORY_BINS),
             tick_scratch: Vec::with_capacity(MEMORY_BINS),
+            chord_label: None,
+            missing_scratch: Vec::with_capacity(12),
+            midi_scratch: Vec::with_capacity(MEMORY_BINS),
         }
     }
 
@@ -1897,6 +2106,7 @@ impl NotesLayers {
         self.stabilizer.reset();
         self.key = None;
         self.chord = ChordReadings::default();
+        self.chord_label = None;
     }
 }
 
@@ -2245,16 +2455,51 @@ impl OverlayGui {
         })
     }
 
+    /// Hover text of the chord label under `cursor` (`format_chord_hover` of the shown readings),
+    /// or `None` over the controls row / Tune panel. Reads the label the frame's paint left in
+    /// `layers.chord_label` (which the paint clears when it draws none); collects nothing.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn hovered_chord_label(&self, cursor: Pos2) -> Option<String> {
+        if self.over_controls(cursor) {
+            return None;
+        }
+        let label = self.layers.chord_label.as_ref()?;
+        hit_test_chord_label(cursor, label).then(|| format_chord_hover(&self.layers.chord))
+    }
+
+    /// Paints the overlay for `settings.view` (`paint_partial_overlay` on this GUI's state).
+    /// A `cursor` over the controls row or the open Tune panel counts as no cursor, so the
+    /// chord label hover effects do not show under the controls.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn paint(
+        &mut self,
+        painter: &Painter,
+        rect: Rect,
+        cursor: Option<Pos2>,
+        settings: &PartialsOverlaySettings,
+        db_min: f32,
+        db_max: f32,
+    ) {
+        let cursor = cursor.filter(|c| !self.over_controls(*c));
+        paint_partial_overlay(
+            painter, rect, &self.trail, &self.calm, &self.note_trail, &self.note_calm, &mut self.layers, cursor, settings,
+            db_min, db_max,
+        );
+    }
+
     /// Hover text for `view` (0 = Partials, 1 = Notes): `format_partial_hover` of the marker
     /// under the cursor, or in the Notes view `format_note_hover` of the note under it, else
-    /// `format_bar_hover` of the aurora bar under it (priority: outline, then bar; the chord
-    /// label slots between). UI spec §10.4, §10.8.
+    /// `format_chord_hover` of the chord label under it, else `format_bar_hover` of the aurora bar
+    /// under it (priority: outline, chord label, bar). UI spec §10.4, §10.8.
     ///
     /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
     pub fn hovered_text(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32, view: u8) -> Option<String> {
         if view == 1 {
             self.hovered_note(rect, cursor, db_min, db_max, scale)
                 .map(|n| format_note_hover(&n))
+                .or_else(|| self.hovered_chord_label(cursor))
                 .or_else(|| self.hovered_bar(rect, cursor, scale))
         } else {
             self.hovered_marker(rect, cursor, db_min, db_max, scale).map(|p| format_partial_hover(&p))
