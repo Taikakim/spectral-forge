@@ -38,8 +38,9 @@ trails and hover stay; the new layers are options.
 4. **Fixed note-name line** along the bottom edge of the curve area: one tick per semitone, labels
    on every C and on every lit note. Positions never move.
 5. **Harmony readout** (option): stationary text at the bottom left of the curve area with the
-   estimated key and mode, and a **chord row** under the note-name line listing up to three chord
-   readings, best first; hovering a reading dims the notes it does not explain and marks its missing chord tones.
+   estimated key and mode, and the current **chord** as its abbreviated quality (`m`, `m7`, `7`, ...)
+   under the chord's root in the note-name line; hovering it dims the notes it does not explain and
+   marks its missing chord tones.
 6. **Every new layer is switchable** (bars, note names, readout). The trail strip stays, drawn
    lighter.
 
@@ -178,31 +179,33 @@ fed the same way. Estimates, recomputed at most a few times a second:
 - **Key:** correlate the histogram with the 24 Krumhansl-Kessler major and minor profiles; report
   `Tonic major|minor` with a confidence (best minus second best, normalised). Below a confidence
   floor, or with fewer than a minimum amount of evidence, show "—".
-- **Chords (ranked readings, not one answer).** Input: the pitch classes of notes whose bar
+- **Chord (one reading shown, alternatives on hover).** Input: the pitch classes of notes whose bar
   strength is above a small threshold (so an arpeggio still reads as a chord, and a note that just
   stopped does not vanish at once). Score every candidate (triads: maj, min, dim, aug, sus2, sus4;
   sevenths: maj7, m7, 7; a short fixed template table, no extensions beyond that) by: chord tones
   present, chord tones missing, sounding notes the chord does not explain, and whether the root is
-  the lowest note (slash chord `Am/C` otherwise). Keep the top **three** above a score floor, best
-  first. Fewer than two distinct pitch classes shows "—". The ranked list changes only after it has
-  been stable for about 300 ms, so the text does not flicker. Same note set can legitimately give
-  several readings (C E G A = `C6` and `Am7/C`); that is expected, not an error.
-- **Chord row.** A fixed row directly under the note-name line (height `PARTIAL_CHORD_ROW_PX`,
-  about 16, scaled), inside the curve area. The three readings sit in **fixed slots** from the left
-  (they never follow their notes); the best is brightest, the others fainter. **No connecting
-  lines or arcs** (Kim: the lines run almost horizontally and read as one line). Hovering a reading
-  highlights it and does two things to the picture instead:
+  the lowest note. The best reading above a score floor is **the** chord; the others (up to two)
+  are kept only for the tooltip ("also reads as C6/A"). Fewer than two distinct pitch classes shows
+  nothing. The shown chord changes only after the same candidate has led for about 300 ms, so it
+  does not flicker. The same note set can legitimately give several readings (C E G A = `Am7/C`
+  and `C6`); that is expected. In practice one chord is present at a time, so one reading is shown.
+- **Chord label (Kim's idea: abbreviated names under each root).** In a row directly under the
+  note-name line (inside the curve area, height `PARTIAL_CHORD_ROW_PX`, about 14, scaled) the
+  chord's **abbreviated quality** (`m`, `m7`, `maj7`, `7`, `dim`, `aug`, `sus2`, `sus4`; nothing for
+  a major triad) is drawn centred under the note-line block of its **root**, at the root's fixed
+  semitone x; if the root sounds in several octaves, under the **lowest** one. The label moves only
+  when the chord changes. The bass note is not spelled out (the note line already shows the lowest
+  lit note); the tooltip gives the full name (`Am7`, `Am7/C`) and the alternative readings.
+  **No connecting lines.** Hovering the label (or the root block) highlights it and:
   1. **Dims what the reading does not explain:** the note-line blocks, bars and dots of sounding
-     notes that are not chord tones of that reading drop to a low opacity (about 25 %); the chord's
-     own notes stay at full strength.
+     notes that are not chord tones drop to about 25 % opacity; chord tones stay at full strength.
   2. **Shows the assumed missing chord tones:** each chord tone that is not sounding is drawn as a
-     **dashed outline block** in the note line (name inside, no fill) at the position nearest to the
-     sounding chord notes: inside their span if there is room, otherwise the nearest octave above
-     or below. No dashed shape is drawn in the curve area itself, only in the note line.
-  Nothing extra is drawn when nothing is hovered (calm by default). The mockup of the first idea
-  (`.superpowers/brainstorm/*/content/chord-rows.html`) is superseded by this: same rows, no arcs.
+     **dashed outline block** in the note line (name inside, no fill), at the position nearest to
+     the sounding chord notes (inside their span if there is room, otherwise the nearest octave
+     above or below). Nothing dashed is drawn in the curve area itself.
+  Nothing extra is drawn when nothing is hovered (calm by default).
 - The key text is drawn at the bottom left of the curve area above the note line, small, with a
-  faint backing. The key text, the chord row and its hover effects are all behind the one `show_harmony`
+  faint backing. The key text, the chord label and its hover effects are all behind the one `show_harmony`
   switch, off by default.
 
 Amendments the build makes to the UI spec: §10.2 (strip height with the note line, lighter drawing),
@@ -236,8 +239,7 @@ can be added as one more option without touching the memory.
 - `NoteMemory`: accumulation adds and saturates; decay halves as the time constant says; a pitch
   that returns relights; clears on a hop gap and on an FFT change; the semitone bin of a
   quarter-tone-detuned note is the nearest one.
-- Chord readings: a note set C E G A gives both `C6` and `Am7/C` among the top three; ranking puts
-  the reading with the root in the bass first; an extra non-chord note lowers a reading but does not
+- Chord: a note set A C E G gives `Am7` as the shown reading, with `C6` among the alternatives; ranking prefers the reading with the root in the bass; an extra non-chord note lowers a reading but does not
   remove it; the sets of dimmed notes and of missing chord tones for a hovered reading are correct, and a missing tone is placed at the octave nearest the sounding chord notes.
 - Memory lifetime: a hop gap ages the memory by the gap instead of clearing it; an FFT-size change
   clears it.
