@@ -2,8 +2,10 @@
 //! overlay is open, and the live tracker config built from GUI-written atomics.
 
 use super::types::{MatcherKind, Partial, PartialState, Pruning, ScTrackMode, TrackerConfig, MAX_TRACKS};
+use crate::dsp::note_tracker::{Note, MAX_NOTES, MAX_NOTE_HARMONICS};
 
-/// Frames the audio -> GUI ring holds. A full ring drops new frames (never blocks).
+/// Items (partial or note frames) the audio -> GUI ring holds. A full ring drops new items
+/// (never blocks). Every slot is as large as the biggest item (about 4.4 KiB).
 pub const OVERLAY_RING_FRAMES: usize = 512;
 
 /// The overlay counts as open for this long after the last heartbeat change.
@@ -57,6 +59,12 @@ impl Default for OverlayFrame {
     }
 }
 
+/// Linear amplitude -> dBFS, floored at -200 dB.
+#[inline]
+fn amp_to_db(amp: f32) -> f32 {
+    20.0 * amp.max(1e-10).log10()
+}
+
 /// Fills `out` from `p` (linear amplitude -> dBFS, floored at -200 dB). Copies at most
 /// `MAX_TRACKS` partials. Leaves `out.source` and `out.sc_mode` untouched (the caller stamps it). Never allocates.
 pub fn fill_overlay_frame(out: &mut OverlayFrame, hop: u64, sr: f32, fft_size: u32, p: &[Partial]) {
@@ -69,9 +77,203 @@ pub fn fill_overlay_frame(out: &mut OverlayFrame, hop: u64, sr: f32, fft_size: u
         *dst = CompactPartial {
             id: src.id,
             freq_hz: src.freq_hz,
-            amp_db: 20.0 * src.amp.max(1e-10).log10(),
+            amp_db: amp_to_db(src.amp),
             state: src.state,
         };
+    }
+}
+
+/// A member slot with no partial behind it: `(freq_hz, amp_db)` of `(0.0, -200.0)`. Written for
+/// harmonics the note does not have and for member ids that are no longer in the current
+/// partial slice (a coasting note keeps the ids it last used). Frequency 0 is the test for
+/// "absent" (real partials are above 0 Hz); the level is finite on purpose, so nothing the GUI
+/// computes from a frame can turn NaN.
+pub const NOTE_MEMBER_ABSENT: (f32, f32) = (0.0, -200.0);
+
+/// One note as the GUI needs it (about 280 bytes): the note's summary and, per harmonic, its
+/// member partial's frequency and level looked up in the partials of the same hop.
+#[derive(Clone, Copy, Debug)]
+pub struct CompactNote {
+    pub id: u32,
+    pub f0_hz: f32,
+    /// Power sum of the member partials, dBFS.
+    pub level_db: f32,
+    pub harmonic_count: u8,
+    pub state: PartialState,
+    /// 0..1, from the note tracker.
+    pub confidence: f32,
+    /// Index h-1 = harmonic h: `(freq_hz, amp_db)` of its member partial, or `NOTE_MEMBER_ABSENT`.
+    pub members: [(f32, f32); MAX_NOTE_HARMONICS],
+}
+
+impl CompactNote {
+    pub const EMPTY: Self = Self {
+        id: 0,
+        f0_hz: 0.0,
+        level_db: -200.0,
+        harmonic_count: 0,
+        state: PartialState::Dying,
+        confidence: 0.0,
+        members: [NOTE_MEMBER_ABSENT; MAX_NOTE_HARMONICS],
+    };
+}
+
+/// One hop of one note tracker, fixed size like `OverlayFrame` (about 4.4 KiB).
+#[derive(Clone, Copy)]
+pub struct OverlayNoteFrame {
+    pub hop: u64,
+    pub sample_rate: f32,
+    pub fft_size: u32,
+    /// Valid entries in `notes`.
+    pub count: u16,
+    /// `OverlaySource as u8`, as in `OverlayFrame`.
+    pub source: u8,
+    /// Sidechain tracking mode the block ran with, as in `OverlayFrame`.
+    pub sc_mode: u8,
+    pub notes: [CompactNote; MAX_NOTES],
+}
+
+impl OverlayNoteFrame {
+    pub const EMPTY: Self = Self {
+        hop: 0,
+        sample_rate: 48_000.0,
+        fft_size: 2048,
+        count: 0,
+        source: 0,
+        sc_mode: 0,
+        notes: [CompactNote::EMPTY; MAX_NOTES],
+    };
+}
+
+impl Default for OverlayNoteFrame {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Fills `out` from the note tracker's `notes` of one hop. Member frequency and level come from
+/// `partials`, the partial slice of the SAME hop (the one the notes were built from), looked up
+/// by id: `Note::members` holds `Partial::id + 1`, 0 = no member. A member id missing from
+/// `partials` (a coasting note's old partial) gets `NOTE_MEMBER_ABSENT`; nothing indexes out of
+/// range. At most `MAX_NOTES` notes are copied. Leaves `out.source` / `out.sc_mode` untouched.
+/// Never allocates. The member lookup is a linear scan (at most 32 members x `MAX_TRACKS`
+/// partials per note, a few thousand compares in practice) and only runs in the Notes view.
+pub fn fill_overlay_note_frame(
+    out: &mut OverlayNoteFrame,
+    hop: u64,
+    sr: f32,
+    fft_size: u32,
+    notes: &[Note],
+    partials: &[Partial],
+) {
+    let n = notes.len().min(MAX_NOTES);
+    out.hop = hop;
+    out.sample_rate = sr;
+    out.fft_size = fft_size;
+    out.count = n as u16;
+    for (dst, src) in out.notes.iter_mut().zip(&notes[..n]) {
+        dst.id = src.id;
+        dst.f0_hz = src.f0_hz;
+        dst.level_db = src.level_db;
+        dst.harmonic_count = src.harmonic_count;
+        dst.state = src.state;
+        dst.confidence = src.confidence;
+        for (m, &id1) in dst.members.iter_mut().zip(&src.members) {
+            *m = match id1.checked_sub(1).and_then(|id| partials.iter().find(|p| p.id == id)) {
+                Some(p) => (p.freq_hz, amp_to_db(p.amp)),
+                None => NOTE_MEMBER_ABSENT,
+            };
+        }
+    }
+}
+
+/// What the ring carries: one hop of partials (Partials view) or of notes (Notes view).
+#[derive(Clone, Copy)]
+pub enum OverlayItem {
+    Partials(OverlayFrame),
+    Notes(OverlayNoteFrame),
+}
+
+impl OverlayItem {
+    pub fn hop(&self) -> u64 {
+        match self {
+            Self::Partials(f) => f.hop,
+            Self::Notes(f) => f.hop,
+        }
+    }
+
+    pub fn source(&self) -> u8 {
+        match self {
+            Self::Partials(f) => f.source,
+            Self::Notes(f) => f.source,
+        }
+    }
+
+    pub fn sc_mode(&self) -> u8 {
+        match self {
+            Self::Partials(f) => f.sc_mode,
+            Self::Notes(f) => f.sc_mode,
+        }
+    }
+}
+
+/// Everything about a hop that is not the tracker output.
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayHopMeta {
+    pub hop: u64,
+    pub sample_rate: f32,
+    pub fft_size: u32,
+    /// `OverlaySource as u8`.
+    pub source: u8,
+    /// 0 = Mono, 1 = Stereo sidechain tracking.
+    pub sc_mode: u8,
+}
+
+/// Owns the two scratch frames the audio thread fills each overlay hop, so nothing is built on
+/// the stack or allocated per hop. One `publish` per hop pushes exactly one item: a `Notes`
+/// frame in the Notes view, else a `Partials` frame, never both.
+pub struct OverlayPublisher {
+    frame: Box<OverlayFrame>,
+    note_frame: Box<OverlayNoteFrame>,
+}
+
+impl Default for OverlayPublisher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayPublisher {
+    pub fn new() -> Self {
+        Self { frame: Box::new(OverlayFrame::EMPTY), note_frame: Box::new(OverlayNoteFrame::EMPTY) }
+    }
+
+    /// Fills the frame for this hop and pushes it. `partials` / `notes` are the tracker output
+    /// of the selected source for the same hop (`notes` is only read in the Notes view).
+    /// Returns false when the ring was full (the item is dropped; never blocks, never
+    /// allocates).
+    pub fn publish(
+        &mut self,
+        tx: &mut rtrb::Producer<OverlayItem>,
+        notes_view: bool,
+        meta: &OverlayHopMeta,
+        partials: &[Partial],
+        notes: &[Note],
+    ) -> bool {
+        let item = if notes_view {
+            let f = &mut *self.note_frame;
+            fill_overlay_note_frame(f, meta.hop, meta.sample_rate, meta.fft_size, notes, partials);
+            f.source = meta.source;
+            f.sc_mode = meta.sc_mode;
+            OverlayItem::Notes(*f)
+        } else {
+            let f = &mut *self.frame;
+            fill_overlay_frame(f, meta.hop, meta.sample_rate, meta.fft_size, partials);
+            f.source = meta.source;
+            f.sc_mode = meta.sc_mode;
+            OverlayItem::Partials(*f)
+        };
+        tx.push(item).is_ok()
     }
 }
 

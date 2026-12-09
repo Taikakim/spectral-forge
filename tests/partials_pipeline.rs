@@ -639,3 +639,121 @@ fn context_new_has_no_notes() {
     assert!(ctx.sc_notes.is_none());
     let _ = NoteConfig::default();
 }
+
+// ── Task 14: note frames on the overlay ring ───────────────────────────────
+
+use spectral_forge::bridge::SharedState;
+use spectral_forge::dsp::partial_tracker::{
+    fill_overlay_note_frame, OverlayHopMeta, OverlayItem, OverlayNoteFrame, OverlayPublisher,
+    OverlaySource, NOTE_MEMBER_ABSENT,
+};
+
+/// Drives the bank and the publisher the way `Pipeline::process` does for one main channel:
+/// partials, notes, then one `publish` per hop, with the view taken from `overlay_view`.
+fn publish_stack(sh: &mut SharedState, hops: usize) {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let frames = common::stft_frames(&stack_signal(220.0, 8, sr as f64, n * (hops + 8)), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    let mut clock = OverlayHopClock::default();
+    let mut publisher = OverlayPublisher::new();
+    bank.begin_block(true, false);
+    bank.begin_block_notes(true, false);
+    for f in frames.iter().take(hops) {
+        bank.process_main(0, f, &cfg);
+        bank.process_main_notes(0);
+        let hop = clock.next(0, bank.epoch());
+        let notes_view = sh.overlay_view.load(Ordering::Relaxed) == 1;
+        let meta = OverlayHopMeta {
+            hop,
+            sample_rate: sr,
+            fft_size: n as u32,
+            source: OverlaySource::Main0 as u8,
+            sc_mode: 0,
+        };
+        publisher.publish(&mut sh.overlay_tx, notes_view, &meta, bank.main_partials(0), bank.main_notes(0));
+    }
+}
+
+#[test]
+fn notes_view_receives_note_frames() {
+    let mut sh = SharedState::new(2048, 48_000.0);
+    sh.overlay_view.store(1, Ordering::Relaxed);
+    publish_stack(&mut sh, 30);
+    let mut rx = sh.overlay_rx.lock();
+    let mut items = Vec::new();
+    while let Ok(i) = rx.pop() {
+        items.push(i);
+    }
+    assert_eq!(items.len(), 30, "one item per hop, never both kinds");
+    assert!(items.iter().all(|i| matches!(i, OverlayItem::Notes(_))), "Notes view pushes only Notes");
+    let OverlayItem::Notes(last) = items.last().unwrap() else { unreachable!() };
+    assert_eq!(last.source, OverlaySource::Main0 as u8);
+    assert_eq!(last.count, 1);
+    let note = last.notes[0];
+    assert!((note.f0_hz / 220.0 - 1.0).abs() < 0.01, "{note:?}");
+    assert!(note.harmonic_count >= 3);
+    // Members carry the partials' frequency and level, harmonic h near h * f0.
+    let present = note.members.iter().filter(|m| m.0 > 0.0).count();
+    assert!(present >= 3, "{present} members found");
+    for (h, m) in note.members.iter().enumerate().filter(|(_, m)| m.0 > 0.0) {
+        assert!((m.0 / (note.f0_hz * (h + 1) as f32) - 1.0).abs() < 0.02, "harmonic {} at {} Hz", h + 1, m.0);
+        assert!(m.1.is_finite() && m.1 < 0.0);
+    }
+    // Hops are consecutive.
+    let hops: Vec<u64> = items.iter().map(|i| i.hop()).collect();
+    assert!(hops.windows(2).all(|w| w[1] == w[0] + 1));
+}
+
+#[test]
+fn partials_view_still_pushes_partial_frames() {
+    let mut sh = SharedState::new(2048, 48_000.0);
+    publish_stack(&mut sh, 12);
+    let mut rx = sh.overlay_rx.lock();
+    let mut n = 0;
+    while let Ok(i) = rx.pop() {
+        assert!(matches!(i, OverlayItem::Partials(_)));
+        n += 1;
+    }
+    assert_eq!(n, 12);
+}
+
+#[test]
+fn note_frame_absent_members_use_the_sentinel() {
+    // A coasting note keeps member ids that are no longer in the current partials.
+    let mk = |id: u32, f: f32, amp: f32| Partial {
+        id,
+        freq_hz: f,
+        amp,
+        slope_hz_s: 0.0,
+        age: 10,
+        state: PartialState::Active,
+        noisiness: 0.0,
+        low_k: 0,
+        high_k: 0,
+    };
+    let partials = [mk(4, 220.0, 0.1), mk(9, 440.0, 0.05)];
+    let mut note = Note::EMPTY;
+    note.id = 3;
+    note.f0_hz = 220.0;
+    note.members[0] = 4 + 1; // present
+    note.members[1] = 7 + 1; // vanished
+    note.members[2] = 9 + 1; // present
+    note.members[3] = u32::MAX; // out-of-range id must not panic
+    let mut out = Box::new(OverlayNoteFrame::EMPTY);
+    fill_overlay_note_frame(&mut out, 5, 48_000.0, 2048, &[note], &partials);
+    assert_eq!(out.count, 1);
+    let m = out.notes[0].members;
+    assert_eq!(m[0].0, 220.0);
+    assert!((m[0].1 - (-20.0)).abs() < 1e-3);
+    assert_eq!(m[1], NOTE_MEMBER_ABSENT);
+    assert_eq!(m[2].0, 440.0);
+    assert_eq!(m[3], NOTE_MEMBER_ABSENT);
+    assert_eq!(m[4], NOTE_MEMBER_ABSENT);
+    assert!(NOTE_MEMBER_ABSENT.0 == 0.0 && NOTE_MEMBER_ABSENT.1.is_finite());
+    // More notes than the frame holds are capped, not a panic.
+    let many = vec![note; 40];
+    fill_overlay_note_frame(&mut out, 6, 48_000.0, 2048, &many, &partials);
+    assert_eq!(out.count as usize, spectral_forge::dsp::note_tracker::MAX_NOTES);
+}

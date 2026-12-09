@@ -133,8 +133,8 @@ fn hops_do_not_allocate(cfg: TrackerConfig) {
 fn overlay_fill_and_push_do_not_allocate() {
     use spectral_forge::bridge::SharedState;
     use spectral_forge::dsp::partial_tracker::{
-        fill_overlay_frame, OverlayFrame, OverlaySource, Partial, PartialState, MAX_TRACKS,
-        OVERLAY_RING_FRAMES,
+        fill_overlay_frame, OverlayFrame, OverlayItem, OverlaySource, Partial, PartialState,
+        MAX_TRACKS, OVERLAY_RING_FRAMES,
     };
     let mut sh = SharedState::new(2048, 48_000.0);
     let partials: Vec<Partial> = (0..MAX_TRACKS as u32)
@@ -158,7 +158,7 @@ fn overlay_fill_and_push_do_not_allocate() {
             fill_overlay_frame(&mut frame, hop, 48_000.0, 2048, &partials);
             frame.source = OverlaySource::Main1 as u8;
             frame.sc_mode = 1;
-            if sh.overlay_tx.push(*frame).is_ok() {
+            if sh.overlay_tx.push(OverlayItem::Partials(*frame)).is_ok() {
                 pushed += 1;
             }
         }
@@ -167,7 +167,61 @@ fn overlay_fill_and_push_do_not_allocate() {
     assert_eq!(allocs, 0, "overlay publish allocated {allocs} times");
     let mut rx = sh.overlay_rx.lock();
     let f = rx.pop().unwrap();
-    assert_eq!((f.source, f.sc_mode), (OverlaySource::Main1 as u8, 1));
+    assert_eq!((f.source(), f.sc_mode()), (OverlaySource::Main1 as u8, 1));
+}
+
+/// The Notes-view publish (`fill_overlay_note_frame` + push through `OverlayPublisher`) must not
+/// allocate either, including with a full ring, absent members and more notes than fit.
+#[test]
+fn overlay_note_fill_and_push_do_not_allocate() {
+    use spectral_forge::bridge::SharedState;
+    use spectral_forge::dsp::note_tracker::{Note, MAX_NOTES, MAX_NOTE_HARMONICS};
+    use spectral_forge::dsp::partial_tracker::{
+        OverlayHopMeta, OverlayItem, OverlayPublisher, Partial, PartialState, MAX_TRACKS,
+        OVERLAY_RING_FRAMES,
+    };
+    let mut sh = SharedState::new(2048, 48_000.0);
+    let partials: Vec<Partial> = (0..MAX_TRACKS as u32)
+        .map(|id| Partial {
+            id,
+            freq_hz: 100.0 + id as f32,
+            amp: 0.01,
+            slope_hz_s: 0.0,
+            age: 1,
+            state: PartialState::Active,
+            noisiness: 0.0,
+            low_k: 0,
+            high_k: 0,
+        })
+        .collect();
+    // Members: ids spread over the partials, every third one absent from the current slice.
+    let notes: Vec<Note> = (0..MAX_NOTES as u32 + 4)
+        .map(|n| {
+            let mut note = Note::EMPTY;
+            note.id = n;
+            note.f0_hz = 100.0 + n as f32;
+            for h in 0..MAX_NOTE_HARMONICS {
+                note.members[h] = if h % 3 == 2 { 100_000 + h as u32 } else { (n * 8 + h as u32) % MAX_TRACKS as u32 + 1 };
+            }
+            note
+        })
+        .collect();
+    let mut publisher = OverlayPublisher::new();
+    let mut pushed = 0usize;
+    let allocs = allocs_in(|| {
+        for hop in 0..(OVERLAY_RING_FRAMES as u64 + 64) {
+            let meta = OverlayHopMeta { hop, sample_rate: 48_000.0, fft_size: 2048, source: 1, sc_mode: 1 };
+            if publisher.publish(&mut sh.overlay_tx, true, &meta, &partials, &notes) {
+                pushed += 1;
+            }
+        }
+    });
+    assert_eq!(pushed, OVERLAY_RING_FRAMES);
+    assert_eq!(allocs, 0, "note overlay publish allocated {allocs} times");
+    let mut rx = sh.overlay_rx.lock();
+    let it = rx.pop().unwrap();
+    assert!(matches!(it, OverlayItem::Notes(_)));
+    assert_eq!((it.source(), it.sc_mode()), (1, 1));
 }
 
 /// The pipeline's path with the notes gate open: the bank runs both main channels' partials and

@@ -14,8 +14,10 @@ use super::partial_colors::{partial_color, HueMode};
 use super::spectrum_display::db_y;
 use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
+use crate::dsp::note_tracker::MAX_NOTES;
 use crate::dsp::partial_tracker::{
-    CompactPartial, OverlayFrame, OverlaySource, PartialState, TrackerConfig, MAX_TRACKS,
+    CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
+    TrackerConfig, MAX_TRACKS,
 };
 use crate::params::StereoLink;
 
@@ -139,17 +141,88 @@ struct Run {
     len: u16,
 }
 
-const NO_RUNS: [Run; MAX_TRACKS] = [Run { idx: 0, len: 0 }; MAX_TRACKS];
+/// What `TrailRing` needs of a frame type: the format stamp and an id-sorted list of entries
+/// that each carry an id and a state (partials for `OverlayFrame`, notes for
+/// `OverlayNoteFrame`).
+pub trait TrailFrame: Copy {
+    const EMPTY: Self;
+    fn hop(&self) -> u64;
+    fn sample_rate(&self) -> f32;
+    fn fft_size(&self) -> u32;
+    /// Valid entries (already clamped to the array size).
+    fn entries(&self) -> usize;
+    /// Clamps the entry count and sorts the entries by id, so `entry_by_id` can bisect.
+    fn normalise(&mut self);
+    /// (id, state) of entry `i < entries()`.
+    fn entry(&self, i: usize) -> (u32, PartialState);
+    /// Index of the entry with this id (entries are sorted by id after `normalise`).
+    fn find_id(&self, id: u32) -> Option<usize>;
+}
 
-/// GUI-side ring of recent `OverlayFrame`s for the trail strip (UI spec §10.2).
+impl TrailFrame for OverlayFrame {
+    const EMPTY: Self = OverlayFrame::EMPTY;
+    fn hop(&self) -> u64 {
+        self.hop
+    }
+    fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+    fn fft_size(&self) -> u32 {
+        self.fft_size
+    }
+    fn entries(&self) -> usize {
+        (self.count as usize).min(MAX_TRACKS)
+    }
+    fn normalise(&mut self) {
+        let n = self.entries();
+        self.count = n as u16;
+        self.tracks[..n].sort_unstable_by_key(|p| p.id);
+    }
+    fn entry(&self, i: usize) -> (u32, PartialState) {
+        (self.tracks[i].id, self.tracks[i].state)
+    }
+    fn find_id(&self, id: u32) -> Option<usize> {
+        self.tracks[..self.entries()].binary_search_by_key(&id, |p| p.id).ok()
+    }
+}
+
+impl TrailFrame for OverlayNoteFrame {
+    const EMPTY: Self = OverlayNoteFrame::EMPTY;
+    fn hop(&self) -> u64 {
+        self.hop
+    }
+    fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+    fn fft_size(&self) -> u32 {
+        self.fft_size
+    }
+    fn entries(&self) -> usize {
+        (self.count as usize).min(MAX_NOTES)
+    }
+    fn normalise(&mut self) {
+        let n = self.entries();
+        self.count = n as u16;
+        self.notes[..n].sort_unstable_by_key(|p| p.id);
+    }
+    fn entry(&self, i: usize) -> (u32, PartialState) {
+        (self.notes[i].id, self.notes[i].state)
+    }
+    fn find_id(&self, id: u32) -> Option<usize> {
+        self.notes[..self.entries()].binary_search_by_key(&id, |p| p.id).ok()
+    }
+}
+
+/// GUI-side ring of recent overlay frames for the trail strip (UI spec §10.2). `N` is the
+/// frame's entry capacity (`MAX_TRACKS` for partial frames, `MAX_NOTES` for note frames).
 ///
 /// Storage is sized for the trail span at the current sample rate and FFT size and only
 /// grows when a format with more hops per span arrives (which clears the trail anyway).
-/// In steady state `push` never allocates. Each stored frame has its tracks sorted by id
+/// In steady state `push` never allocates. Each stored frame has its entries sorted by id
 /// so consecutive frames join in one linear pass.
-pub struct TrailHistory {
-    frames: Vec<OverlayFrame>,
-    runs: Vec<[Run; MAX_TRACKS]>,
+pub struct TrailRing<F: TrailFrame, const N: usize> {
+    frames: Vec<F>,
+    runs: Vec<[Run; N]>,
     /// Active ring size (`<= frames.len()`).
     cap: usize,
     /// Ring index of the oldest frame.
@@ -158,13 +231,18 @@ pub struct TrailHistory {
     span_s: f32,
 }
 
-impl Default for TrailHistory {
+/// The partial trail.
+pub type TrailHistory = TrailRing<OverlayFrame, MAX_TRACKS>;
+/// The note trail (Notes view): the same ring over `OverlayNoteFrame`s, one line per note.
+pub type NoteTrail = TrailRing<OverlayNoteFrame, MAX_NOTES>;
+
+impl<F: TrailFrame, const N: usize> Default for TrailRing<F, N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TrailHistory {
+impl<F: TrailFrame, const N: usize> TrailRing<F, N> {
     /// Span `theme::PARTIAL_TRAIL_SPAN_S`. Storage is allocated by the first `push`.
     pub fn new() -> Self {
         Self {
@@ -197,32 +275,32 @@ impl TrailHistory {
     }
 
     /// The newest frame.
-    pub fn latest(&self) -> Option<&OverlayFrame> {
+    pub fn latest(&self) -> Option<&F> {
         if self.len == 0 { None } else { Some(&self.frames[self.slot(self.len - 1)]) }
     }
 
     /// Frames no older than `span_s` relative to the newest, oldest first.
-    pub fn frames_within(&self, span_s: f32) -> impl Iterator<Item = &OverlayFrame> + '_ {
-        let latest = self.latest().map(|f| f.hop).unwrap_or(0);
+    pub fn frames_within(&self, span_s: f32) -> impl Iterator<Item = &F> + '_ {
+        let latest = self.latest().map(|f| f.hop()).unwrap_or(0);
         (0..self.len)
             .map(move |i| &self.frames[self.slot(i)])
-            .filter(move |f| age_s(f, latest) <= span_s)
+            .filter(move |f| age_s(*f, latest) <= span_s)
     }
 
     /// Appends one hop. Clears first when the FFT size or sample rate changed, or when the
     /// hop counter did not advance (frames from a different counter). Never allocates
     /// unless the trail is empty and the new format needs more storage.
-    pub fn push(&mut self, f: &OverlayFrame) {
+    pub fn push(&mut self, f: &F) {
         if let Some(last) = self.latest() {
-            if last.fft_size != f.fft_size || last.sample_rate != f.sample_rate || f.hop <= last.hop {
+            if last.fft_size() != f.fft_size() || last.sample_rate() != f.sample_rate() || f.hop() <= last.hop() {
                 self.clear();
             }
         }
         if self.len == 0 {
-            let need = frames_for_span(self.span_s, f.sample_rate, f.fft_size);
+            let need = frames_for_span(self.span_s, f.sample_rate(), f.fft_size());
             if self.frames.len() < need {
-                self.frames.resize(need, OverlayFrame::EMPTY);
-                self.runs.resize(need, NO_RUNS);
+                self.frames.resize(need, F::EMPTY);
+                self.runs.resize(need, [Run::default(); N]);
             }
             self.cap = need;
             self.head = 0;
@@ -237,11 +315,9 @@ impl TrailHistory {
             self.head = (self.head + 1) % self.cap;
             s
         };
-        let n = (f.count as usize).min(MAX_TRACKS);
         let dst = &mut self.frames[cur];
         *dst = *f;
-        dst.count = n as u16;
-        dst.tracks[..n].sort_unstable_by_key(|p| p.id);
+        dst.normalise();
         self.update_runs(prev, cur);
     }
 
@@ -251,8 +327,7 @@ impl TrailHistory {
     }
 
     fn find(&self, slot: usize, id: u32) -> Option<usize> {
-        let f = &self.frames[slot];
-        f.tracks[..f.count as usize].binary_search_by_key(&id, |p| p.id).ok()
+        self.frames[slot].find_id(id)
     }
 
     /// Born/Dying run bookkeeping for the alpha ramps (UI spec §10.2): continue runs from
@@ -262,15 +337,15 @@ impl TrailHistory {
         // A hop gap (frames dropped on a full ring, or a tracker reset) is not
         // "consecutive": runs restart. Runs open in the frame before the gap still end there
         // and are finalised below.
-        let consecutive = prev.filter(|&ps| self.frames[ps].hop + 1 == self.frames[cur].hop);
-        let n = self.frames[cur].count as usize;
+        let consecutive = prev.filter(|&ps| self.frames[ps].hop() + 1 == self.frames[cur].hop());
+        let n = self.frames[cur].entries();
         for i in 0..n {
-            let p = self.frames[cur].tracks[i];
+            let (id, state) = self.frames[cur].entry(i);
             let mut run = Run::default();
-            if is_ramp(p.state) {
+            if is_ramp(state) {
                 if let Some(ps) = consecutive {
-                    if let Some(j) = self.find(ps, p.id) {
-                        if self.frames[ps].tracks[j].state == p.state {
+                    if let Some(j) = self.find(ps, id) {
+                        if self.frames[ps].entry(j).1 == state {
                             run.idx = self.runs[ps][j].idx.saturating_add(1);
                         }
                     }
@@ -280,16 +355,16 @@ impl TrailHistory {
             self.runs[cur][i] = run;
         }
         let Some(ps) = prev else { return };
-        let pn = self.frames[ps].count as usize;
+        let pn = self.frames[ps].entries();
         for j in 0..pn {
-            let pp = self.frames[ps].tracks[j];
-            if !is_ramp(pp.state) {
+            let (pid, pstate) = self.frames[ps].entry(j);
+            if !is_ramp(pstate) {
                 continue;
             }
             let continues = consecutive.is_some()
                 && self
-                    .find(cur, pp.id)
-                    .map(|i| self.frames[cur].tracks[i].state == pp.state)
+                    .find(cur, pid)
+                    .map(|i| self.frames[cur].entry(i).1 == pstate)
                     .unwrap_or(false);
             if continues {
                 continue;
@@ -300,8 +375,8 @@ impl TrailHistory {
             for k in 0..=run_idx {
                 let Some(pos) = (self.len as isize - 2 - k as isize).try_into().ok() else { break };
                 let s = self.slot(pos);
-                match self.find(s, pp.id) {
-                    Some(t) if self.frames[s].tracks[t].state == pp.state => self.runs[s][t].len = final_len,
+                match self.find(s, pid) {
+                    Some(t) if self.frames[s].entry(t).1 == pstate => self.runs[s][t].len = final_len,
                     _ => break,
                 }
             }
@@ -323,8 +398,8 @@ fn frames_for_span(span_s: f32, sr: f32, fft_size: u32) -> usize {
 
 /// Age of `f` in seconds relative to hop `latest_hop`: `(latest - hop) * (fft / 4) / sr`.
 #[inline]
-fn age_s(f: &OverlayFrame, latest_hop: u64) -> f32 {
-    latest_hop.saturating_sub(f.hop) as f32 * (f.fft_size / 4).max(1) as f32 / f.sample_rate.max(1.0)
+fn age_s<F: TrailFrame>(f: &F, latest_hop: u64) -> f32 {
+    latest_hop.saturating_sub(f.hop()) as f32 * (f.fft_size() / 4).max(1) as f32 / f.sample_rate().max(1.0)
 }
 
 /// Born ramps up and Dying ramps down linearly across the run, strictly inside (0, 1);
@@ -408,16 +483,48 @@ pub struct DrawnMarker {
     pub alpha: f32,
 }
 
+/// A note as drawn by `CalmMarkers::visible_notes`: the newest `CompactNote` (id, state,
+/// confidence, harmonic count and member partials of the newest hop) with `f0_hz` and
+/// `level_db` replaced by the smoothed values, and an opacity (1 while live or held, then
+/// fading to 0). Members are NOT smoothed or held: for a held note they are the last seen.
+#[derive(Clone, Copy, Debug)]
+pub struct DrawnNote {
+    pub note: CompactNote,
+    pub alpha: f32,
+}
+
 /// The tracker's base threshold for a frame: the loudest partial's level plus
 /// `rel_threshold_db`, floored at -100 dBFS + 4 dB. An empty frame gives -96 dBFS.
 pub fn frame_threshold_db(f: &OverlayFrame, rel_threshold_db: f32) -> f32 {
-    const FLOOR_DB: f32 = -100.0 + 4.0;
     let mut max_db = f32::NEG_INFINITY;
     for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
         if p.amp_db.is_finite() && p.amp_db > max_db {
             max_db = p.amp_db;
         }
     }
+    threshold_from_max(max_db, rel_threshold_db)
+}
+
+/// Calm's threshold for a note frame. A note frame carries only the member partials of its
+/// notes (non-member partials are not sent), so the loudest MEMBER level over all notes stands
+/// in for the loudest partial: same formula as `frame_threshold_db` (`max + rel_threshold_db`,
+/// floored at -96 dBFS; no members gives -96 dBFS). In tonal material the loudest partial
+/// belongs to a note, and a note's `level_db` (a power sum of its members) is at or above its
+/// loudest member, so notes get full or near-full evidence weight at the same threshold.
+pub fn note_frame_threshold_db(f: &OverlayNoteFrame, rel_threshold_db: f32) -> f32 {
+    let mut max_db = f32::NEG_INFINITY;
+    for n in &f.notes[..(f.count as usize).min(MAX_NOTES)] {
+        for &(freq, amp_db) in n.members.iter() {
+            if freq > 0.0 && amp_db.is_finite() && amp_db > max_db {
+                max_db = amp_db;
+            }
+        }
+    }
+    threshold_from_max(max_db, rel_threshold_db)
+}
+
+fn threshold_from_max(max_db: f32, rel_threshold_db: f32) -> f32 {
+    const FLOOR_DB: f32 = -100.0 + 4.0;
     if max_db == f32::NEG_INFINITY {
         return FLOOR_DB;
     }
@@ -425,11 +532,12 @@ pub fn frame_threshold_db(f: &OverlayFrame, rel_threshold_db: f32) -> f32 {
 }
 
 /// One track's calm state. `x` / `dx` are the 1-euro filter outputs and filtered
-/// derivatives for `[log2(freq_hz), amp_db]`.
+/// derivatives for `[log2(freq_hz), level_db]`.
 #[derive(Clone, Copy)]
-struct CalmEntry {
-    /// Newest id and state; `freq_hz` / `amp_db` are unused (see `x`).
-    partial: CompactPartial,
+struct CalmEntry<T: Copy> {
+    id: u32,
+    /// Newest item (id, state, ...); its frequency / level fields are unused (see `x`).
+    item: T,
     x: [f32; 2],
     dx: [f32; 2],
     /// Weighted seconds of evidence collected.
@@ -440,6 +548,16 @@ struct CalmEntry {
     held_s: f32,
     /// Scratch flag for the current push.
     seen: bool,
+}
+
+/// One input of a push: the id the filter is keyed by, the frequency and level it smooths,
+/// and the item kept as the newest.
+#[derive(Clone, Copy)]
+struct CalmInput<T: Copy> {
+    id: u32,
+    freq_hz: f32,
+    level_db: f32,
+    item: T,
 }
 
 /// One step of a 1-euro filter: derivative `dx = (raw - x)/dt` low-passed with `a_d`,
@@ -458,73 +576,65 @@ fn calm_weight(db_above: f32) -> f32 {
     th::PARTIAL_CALM_W_MIN + (1.0 - th::PARTIAL_CALM_W_MIN) * t
 }
 
-/// GUI-side adaptive display filter (design §4.2): a 1-euro glide per track id, evidence
-/// before a marker is shown, hold then fade when an id vanishes, and take-over of a held
-/// marker by a new id within `PARTIAL_CALM_TAKEOVER_CENTS`. A hop gap or a sample-rate /
-/// FFT-size change clears everything. Display only: the tracker, `ctx.partials` and the
-/// trail never see these values.
-pub struct CalmMarkers {
+/// The Calm filter proper, generic over the item kept per id (`CompactPartial` for partials,
+/// `CompactNote` for notes), so partials and notes run the very same evidence, glide, hold,
+/// fade and take-over maths. `cap` bounds every list (`MAX_TRACKS` / `MAX_NOTES`).
+struct CalmCore<T: Copy> {
     /// Ids present in the newest frame, sorted by id.
-    live: Vec<CalmEntry>,
-    next: Vec<CalmEntry>,
+    live: Vec<CalmEntry<T>>,
+    next: Vec<CalmEntry<T>>,
     /// Drawn ids that vanished and are holding / fading (unordered).
-    held: Vec<CalmEntry>,
+    held: Vec<CalmEntry<T>>,
     /// Scratch: this frame's ids not yet known.
-    fresh: Vec<CompactPartial>,
+    fresh: Vec<CalmInput<T>>,
     /// (hop, sample_rate, fft_size) of the newest frame.
     meta: Option<(u64, f32, u32)>,
     calm_s: f32,
+    cap: usize,
 }
 
-impl Default for CalmMarkers {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CalmMarkers {
-    pub fn new() -> Self {
+impl<T: Copy> CalmCore<T> {
+    fn new(cap: usize) -> Self {
         Self {
-            live: Vec::with_capacity(MAX_TRACKS),
-            next: Vec::with_capacity(MAX_TRACKS),
-            held: Vec::with_capacity(MAX_TRACKS),
-            fresh: Vec::with_capacity(MAX_TRACKS),
+            live: Vec::with_capacity(cap),
+            next: Vec::with_capacity(cap),
+            held: Vec::with_capacity(cap),
+            fresh: Vec::with_capacity(cap),
             meta: None,
             calm_s: 0.0,
+            cap,
         }
     }
 
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.live.clear();
         self.held.clear();
         self.meta = None;
     }
 
-    /// Sample rate of the newest frame, `None` when empty.
-    pub fn sample_rate(&self) -> Option<f32> {
-        self.meta.map(|m| m.1)
-    }
-
-    /// The hop of the newest frame (for Born/Dying ramp lookups).
-    pub fn hop(&self) -> Option<u64> {
-        self.meta.map(|m| m.0)
-    }
-
-    /// Steps every track by one hop. `calm_s` is `calm_seconds(..)`; `threshold_db` is the
-    /// tracker's base threshold for this frame (see `frame_threshold_db`). Partials with a
-    /// non-positive or non-finite frequency or a non-finite level are skipped.
-    pub fn push(&mut self, f: &OverlayFrame, calm_s: f32, threshold_db: f32) {
+    /// Steps every track by one hop. Inputs with a non-positive or non-finite frequency or a
+    /// non-finite level are skipped. Never allocates (lists are sized for `cap` entries and
+    /// bounded by it).
+    fn push(
+        &mut self,
+        hop: u64,
+        sample_rate: f32,
+        fft_size: u32,
+        calm_s: f32,
+        threshold_db: f32,
+        inputs: impl Iterator<Item = CalmInput<T>>,
+    ) {
         let continues = self
             .meta
-            .is_some_and(|(hop, sr, fft)| sr == f.sample_rate && fft == f.fft_size && f.hop == hop.wrapping_add(1));
+            .is_some_and(|(h, sr, fft)| sr == sample_rate && fft == fft_size && hop == h.wrapping_add(1));
         if !continues {
             self.live.clear();
             self.held.clear();
         }
-        self.meta = Some((f.hop, f.sample_rate, f.fft_size));
+        self.meta = Some((hop, sample_rate, fft_size));
         let calm_s = if calm_s.is_finite() { calm_s.max(1e-3) } else { 0.0625 };
         self.calm_s = calm_s;
-        let dt = (f.fft_size / 4).max(1) as f32 / f.sample_rate.max(1.0);
+        let dt = (fft_size / 4).max(1) as f32 / sample_rate.max(1.0);
         let fc_min = 3.0 / (std::f32::consts::TAU * calm_s);
         let a_d = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * th::PARTIAL_CALM_DCUTOFF_HZ * dt));
 
@@ -539,11 +649,11 @@ impl CalmMarkers {
             e.seen = false;
         }
         self.fresh.clear();
-        for p in &f.tracks[..(f.count as usize).min(MAX_TRACKS)] {
-            if !(p.freq_hz > 0.0 && p.freq_hz.is_finite() && p.amp_db.is_finite()) {
+        for p in inputs {
+            if !(p.freq_hz > 0.0 && p.freq_hz.is_finite() && p.level_db.is_finite()) {
                 continue;
             }
-            match self.live.binary_search_by_key(&p.id, |e| e.partial.id) {
+            match self.live.binary_search_by_key(&p.id, |e| e.id) {
                 Ok(i) => {
                     let e = &mut self.live[i];
                     if e.seen {
@@ -551,16 +661,16 @@ impl CalmMarkers {
                     }
                     e.seen = true;
                     one_euro_step(&mut e.x[0], &mut e.dx[0], p.freq_hz.log2(), dt, a_d, fc_min, th::PARTIAL_CALM_BETA_OCT);
-                    one_euro_step(&mut e.x[1], &mut e.dx[1], p.amp_db, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_DB);
-                    e.evidence += dt * calm_weight(p.amp_db - threshold_db);
+                    one_euro_step(&mut e.x[1], &mut e.dx[1], p.level_db, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_DB);
+                    e.evidence += dt * calm_weight(p.level_db - threshold_db);
                     if e.evidence >= calm_s {
                         e.drawn = true;
                     }
-                    e.partial = CompactPartial { id: p.id, ..*p };
+                    e.item = p.item;
                 }
                 Err(_) => {
-                    if self.fresh.len() < MAX_TRACKS {
-                        self.fresh.push(*p);
+                    if self.fresh.len() < self.cap {
+                        self.fresh.push(p);
                     }
                 }
             }
@@ -571,7 +681,7 @@ impl CalmMarkers {
         for e in self.live.iter() {
             if e.seen {
                 self.next.push(*e);
-            } else if e.drawn && self.held.len() < MAX_TRACKS {
+            } else if e.drawn && self.held.len() < self.cap {
                 let mut h = *e;
                 h.held_s = dt;
                 self.held.push(h);
@@ -588,23 +698,25 @@ impl CalmMarkers {
                     best = Some((i, cents));
                 }
             }
-            if self.next.len() >= MAX_TRACKS {
+            if self.next.len() >= self.cap {
                 break;
             }
             let e = match best {
                 Some((i, _)) => {
                     let mut h = self.held.swap_remove(i);
-                    h.partial = *p;
+                    h.id = p.id;
+                    h.item = p.item;
                     h.held_s = 0.0;
                     h.seen = true;
                     h
                 }
                 None => {
-                    let w = calm_weight(p.amp_db - threshold_db);
+                    let w = calm_weight(p.level_db - threshold_db);
                     let evidence = dt * w;
                     CalmEntry {
-                        partial: *p,
-                        x: [lf, p.amp_db],
+                        id: p.id,
+                        item: p.item,
+                        x: [lf, p.level_db],
                         dx: [0.0, 0.0],
                         evidence,
                         drawn: evidence >= calm_s,
@@ -615,24 +727,99 @@ impl CalmMarkers {
             };
             self.next.push(e);
         }
-        self.next.sort_unstable_by_key(|e| e.partial.id);
+        self.next.sort_unstable_by_key(|e| e.id);
         std::mem::swap(&mut self.live, &mut self.next);
+    }
+
+    /// The entries to draw with their alpha: live ones with enough evidence (alpha 1), then
+    /// held ones (alpha 1 while `held < calm`, then fading linearly to 0 over another `calm`).
+    fn visible(&self) -> impl Iterator<Item = (&CalmEntry<T>, f32)> + '_ {
+        let calm_s = self.calm_s;
+        let live = self.live.iter().filter(|e| e.drawn).map(|e| (e, 1.0));
+        let held = self.held.iter().filter_map(move |e| {
+            let alpha = if e.held_s < calm_s { 1.0 } else { 1.0 - (e.held_s - calm_s) / calm_s };
+            (alpha > 0.0).then(|| (e, alpha.min(1.0)))
+        });
+        live.chain(held)
+    }
+}
+
+/// GUI-side adaptive display filter (design §4.2): a 1-euro glide per track id, evidence
+/// before a marker is shown, hold then fade when an id vanishes, and take-over of a held
+/// marker by a new id within `PARTIAL_CALM_TAKEOVER_CENTS`. A hop gap or a sample-rate /
+/// FFT-size change clears everything. Display only: the tracker, `ctx.partials` and the
+/// trail never see these values.
+///
+/// One instance filters either partial frames (`push` / `visible`) or note frames
+/// (`push_notes` / `visible_notes`), keyed by partial id or note id; both run the same
+/// `CalmCore`. An instance is fed one kind at a time (the overlay clears it on a view switch).
+pub struct CalmMarkers {
+    partials: CalmCore<CompactPartial>,
+    notes: CalmCore<CompactNote>,
+}
+
+impl Default for CalmMarkers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CalmMarkers {
+    pub fn new() -> Self {
+        Self { partials: CalmCore::new(MAX_TRACKS), notes: CalmCore::new(MAX_NOTES) }
+    }
+
+    pub fn clear(&mut self) {
+        self.partials.clear();
+        self.notes.clear();
+    }
+
+    /// Sample rate of the newest frame, `None` when empty.
+    pub fn sample_rate(&self) -> Option<f32> {
+        self.partials.meta.or(self.notes.meta).map(|m| m.1)
+    }
+
+    /// The hop of the newest frame (for Born/Dying ramp lookups).
+    pub fn hop(&self) -> Option<u64> {
+        self.partials.meta.or(self.notes.meta).map(|m| m.0)
+    }
+
+    /// Steps every track by one hop. `calm_s` is `calm_seconds(..)`; `threshold_db` is the
+    /// tracker's base threshold for this frame (see `frame_threshold_db`). Partials with a
+    /// non-positive or non-finite frequency or a non-finite level are skipped.
+    pub fn push(&mut self, f: &OverlayFrame, calm_s: f32, threshold_db: f32) {
+        let n = (f.count as usize).min(MAX_TRACKS);
+        let inputs = f.tracks[..n]
+            .iter()
+            .map(|p| CalmInput { id: p.id, freq_hz: p.freq_hz, level_db: p.amp_db, item: *p });
+        self.partials.push(f.hop, f.sample_rate, f.fft_size, calm_s, threshold_db, inputs);
+    }
+
+    /// `push` for a note frame: keyed by note id, smoothing `f0_hz` and `level_db`. Same
+    /// filter as partials; `threshold_db` from `note_frame_threshold_db`.
+    pub fn push_notes(&mut self, f: &OverlayNoteFrame, calm_s: f32, threshold_db: f32) {
+        let n = (f.count as usize).min(MAX_NOTES);
+        let inputs = f.notes[..n]
+            .iter()
+            .map(|p| CalmInput { id: p.id, freq_hz: p.f0_hz, level_db: p.level_db, item: *p });
+        self.notes.push(f.hop, f.sample_rate, f.fft_size, calm_s, threshold_db, inputs);
     }
 
     /// The markers to draw: live ones with enough evidence (alpha 1), then held ones
     /// (alpha 1 while `held < calm`, then fading linearly to 0 over another `calm`).
     pub fn visible(&self) -> impl Iterator<Item = DrawnMarker> + '_ {
-        let calm_s = self.calm_s;
-        let make = move |e: &CalmEntry, alpha: f32| DrawnMarker {
-            partial: CompactPartial { freq_hz: e.x[0].exp2(), amp_db: e.x[1], ..e.partial },
+        self.partials.visible().map(|(e, alpha)| DrawnMarker {
+            partial: CompactPartial { freq_hz: e.x[0].exp2(), amp_db: e.x[1], ..e.item },
             alpha,
-        };
-        let live = self.live.iter().filter(|e| e.drawn).map(move |e| make(e, 1.0));
-        let held = self.held.iter().filter_map(move |e| {
-            let alpha = if e.held_s < calm_s { 1.0 } else { 1.0 - (e.held_s - calm_s) / calm_s };
-            (alpha > 0.0).then(|| make(e, alpha.min(1.0)))
-        });
-        live.chain(held)
+        })
+    }
+
+    /// `visible` for notes fed with `push_notes`.
+    pub fn visible_notes(&self) -> impl Iterator<Item = DrawnNote> + '_ {
+        self.notes.visible().map(|(e, alpha)| DrawnNote {
+            note: CompactNote { f0_hz: e.x[0].exp2(), level_db: e.x[1], ..e.item },
+            alpha,
+        })
     }
 }
 
@@ -906,6 +1093,13 @@ pub struct OverlayGui {
     pub trail: TrailHistory,
     /// Calm marker filter (UI spec §10.1); fed and cleared together with `trail`.
     pub calm: CalmMarkers,
+    /// Notes view: the note trail and note Calm (keyed by note id). Fed only by note frames;
+    /// cleared with `trail` / `calm` on every reset and on every view switch (a change of the
+    /// item kind coming off the ring). Task 15 draws them.
+    pub note_trail: NoteTrail,
+    pub note_calm: CalmMarkers,
+    /// Kind of the last item kept from the ring: 0 = partial frame, 1 = note frame.
+    last_kind: Option<u8>,
     markers: Vec<(Pos2, CompactPartial)>,
     /// Host tempo as of the last `update`, for the Calm label in the Tune panel.
     host_bpm: f32,
@@ -931,6 +1125,9 @@ impl OverlayGui {
         Self {
             trail: TrailHistory::new(),
             calm: CalmMarkers::new(),
+            note_trail: NoteTrail::new(),
+            note_calm: CalmMarkers::new(),
+            last_kind: None,
             markers: Vec::with_capacity(MAX_TRACKS),
             host_bpm: 0.0,
             was_enabled: false,
@@ -959,7 +1156,9 @@ impl OverlayGui {
     /// another source are dropped; on overlay open or a source change the trail is cleared
     /// and the ring drained without keeping anything (UI spec §10.2). A stereo-mode change
     /// counts as a source change (`Ch 1` becomes `M`). A saved `sc_mode` other than 0 / 1
-    /// is normalised to Mono, matching what the audio side does with it.
+    /// is normalised to Mono, matching what the audio side does with it. The ring carries
+    /// partial or note frames (the overlay view); when the kind of the kept items changes, the
+    /// partial and the note trail and Calm are all cleared before the new kind starts.
     pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
         s.sc_mode = (s.sc_mode == 1) as u8;
         s.matcher = (s.matcher == 1) as u8;
@@ -992,22 +1191,47 @@ impl OverlayGui {
         self.just_opened = false;
         self.last_key = Some(key);
         if reset {
-            self.trail.clear();
-            self.calm.clear();
+            self.clear_views();
+            self.last_kind = None;
         }
         h.overlay_heartbeat.fetch_add(1, Relaxed);
         let calm_s = calm_seconds(s.calm_div, self.host_bpm);
         if let Some(mut rx) = h.overlay_rx.try_lock() {
-            while let Ok(f) = rx.pop() {
+            while let Ok(item) = rx.pop() {
                 // Sidechain frames must also match the sidechain mode they were tracked in,
-                // so nothing from before a Mono/Stereo switch is drawn (UI spec §10.2).
-                let matches = f.source == key.0 && (!src.is_sidechain() || f.sc_mode == s.sc_mode);
-                if !reset && matches {
-                    self.trail.push(&f);
-                    self.calm.push(&f, calm_s, frame_threshold_db(&f, s.rel_threshold_db));
+                // so nothing from before a Mono/Stereo switch is drawn (UI spec §10.2). The
+                // same rule applies to partial and note frames.
+                let matches = item.source() == key.0 && (!src.is_sidechain() || item.sc_mode() == s.sc_mode);
+                if reset || !matches {
+                    continue;
+                }
+                // A view switch (the item kind changed) clears both views; the new kind
+                // starts from empty.
+                let kind = matches!(item, OverlayItem::Notes(_)) as u8;
+                if self.last_kind.is_some_and(|k| k != kind) {
+                    self.clear_views();
+                }
+                self.last_kind = Some(kind);
+                match item {
+                    OverlayItem::Partials(f) => {
+                        self.trail.push(&f);
+                        self.calm.push(&f, calm_s, frame_threshold_db(&f, s.rel_threshold_db));
+                    }
+                    OverlayItem::Notes(f) => {
+                        self.note_trail.push(&f);
+                        self.note_calm.push_notes(&f, calm_s, note_frame_threshold_db(&f, s.rel_threshold_db));
+                    }
                 }
             }
         }
+    }
+
+    /// Clears the partial and the note trail and Calm.
+    fn clear_views(&mut self) {
+        self.trail.clear();
+        self.calm.clear();
+        self.note_trail.clear();
+        self.note_calm.clear();
     }
 
     /// The marker under `cursor` (nearest within `PARTIAL_HIT_RADIUS`), or `None` when the

@@ -172,7 +172,7 @@ fn hue_mode_dispatch() {
 
 mod task8 {
     use nih_plug_egui::egui::{pos2, Pos2, Rect};
-    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
+    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, OverlayItem, PartialState};
     use spectral_forge::editor::partial_overlay::{
         effective_source, format_partial_hover, freq_to_x, hit_test_marker, TrailHistory,
     };
@@ -446,7 +446,7 @@ mod task8 {
         let mut gui = OverlayGui::new();
         let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::ScL as u8, sc_mode: 0, ..Default::default() };
         // Stale frame queued before the overlay opened: drained and dropped on open.
-        sh.overlay_tx.push(frame(0, 48_000.0, 2048, &[9])).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(frame(0, 48_000.0, 2048, &[9]))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         assert!(gui.trail.is_empty());
         let hb = h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
@@ -465,7 +465,7 @@ mod task8 {
             mk(4, OverlaySource::ScR, 0),   // other source: drop
             mk(5, OverlaySource::ScL, 0),   // keep
         ] {
-            sh.overlay_tx.push(f).ok().unwrap();
+            sh.overlay_tx.push(OverlayItem::Partials(f)).ok().unwrap();
         }
         gui.update(&h, &mut s, StereoLink::Linked);
         let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
@@ -474,11 +474,11 @@ mod task8 {
 
         // Switching to Stereo SC clears the trail and drops everything queued.
         s.sc_mode = 1;
-        sh.overlay_tx.push(mk(6, OverlaySource::ScL, 1)).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(mk(6, OverlaySource::ScL, 1))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         assert!(gui.trail.is_empty());
-        sh.overlay_tx.push(mk(7, OverlaySource::ScL, 0)).ok().unwrap(); // late Mono frame
-        sh.overlay_tx.push(mk(8, OverlaySource::ScL, 1)).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(mk(7, OverlaySource::ScL, 0))).ok().unwrap(); // late Mono frame
+        sh.overlay_tx.push(OverlayItem::Partials(mk(8, OverlaySource::ScL, 1))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
         assert_eq!(hops, vec![8]);
@@ -486,8 +486,8 @@ mod task8 {
         // Main sources ignore the sidechain mode stamp.
         s.source = OverlaySource::Main1 as u8;
         gui.update(&h, &mut s, StereoLink::Linked);
-        sh.overlay_tx.push(mk(9, OverlaySource::Main1, 0)).ok().unwrap();
-        sh.overlay_tx.push(mk(10, OverlaySource::Main1, 1)).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(mk(9, OverlaySource::Main1, 0))).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(mk(10, OverlaySource::Main1, 1))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         let hops: Vec<u64> = gui.trail.frames_within(2.5).map(|f| f.hop).collect();
         assert_eq!(hops, vec![9, 10]);
@@ -495,7 +495,7 @@ mod task8 {
         // Disabled: no heartbeat, nothing drained.
         s.enabled = false;
         let hb = h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed);
-        sh.overlay_tx.push(mk(11, OverlaySource::Main1, 0)).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(mk(11, OverlaySource::Main1, 0))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(h.overlay_heartbeat.load(std::sync::atomic::Ordering::Relaxed), hb);
         assert_eq!(h.overlay_rx.lock().slots(), 1);
@@ -518,7 +518,7 @@ mod task8 {
         let mut f = frame(1, 48_000.0, 2048, &[1]);
         f.source = OverlaySource::ScL as u8;
         f.sc_mode = 0;
-        sh.overlay_tx.push(f).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(f)).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.trail.len(), 1, "Mono sidechain frame hidden by a corrupt sc_mode");
     }
@@ -563,15 +563,15 @@ mod task8 {
         let mut s = PartialsOverlaySettings { enabled: true, source: OverlaySource::Main0 as u8, ..Default::default() };
         gui.update(&h, &mut s, StereoLink::Linked);
         for hop in 1..4 {
-            sh.overlay_tx.push(frame(hop, 48_000.0, 2048, &[1])).ok().unwrap();
+            sh.overlay_tx.push(OverlayItem::Partials(frame(hop, 48_000.0, 2048, &[1]))).ok().unwrap();
         }
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.trail.len(), 3);
         // Linked -> MidSide: "Ch 1" becomes "M"; the old trail and queued frames go.
-        sh.overlay_tx.push(frame(4, 48_000.0, 2048, &[1])).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(frame(4, 48_000.0, 2048, &[1]))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::MidSide);
         assert!(gui.trail.is_empty());
-        sh.overlay_tx.push(frame(5, 48_000.0, 2048, &[1])).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(frame(5, 48_000.0, 2048, &[1]))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::MidSide);
         assert_eq!(gui.trail.len(), 1);
     }
@@ -581,7 +581,7 @@ mod task8 {
 mod calm_wiring {
     use nih_plug_egui::egui::{pos2, Rect};
     use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
-    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, OverlaySource, PartialState};
+    use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, OverlayItem, OverlaySource, PartialState};
     use spectral_forge::editor::partial_overlay::{collect_markers, OverlayGui, PartialsOverlaySettings};
     use spectral_forge::params::StereoLink;
 
@@ -616,7 +616,7 @@ mod calm_wiring {
         let mut s = settings(32);
         gui.update(&h, &mut s, StereoLink::Linked);
         for hop in 1..=30 {
-            sh.overlay_tx.push(frame(hop, &[(1, 440.0, -20.0)])).ok().unwrap();
+            sh.overlay_tx.push(OverlayItem::Partials(frame(hop, &[(1, 440.0, -20.0)]))).ok().unwrap();
         }
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.calm.visible().count(), 1);
@@ -634,7 +634,7 @@ mod calm_wiring {
         let mut s = settings(32);
         gui.update(&h, &mut s, StereoLink::Linked);
         for hop in 1..=30 {
-            sh.overlay_tx.push(frame(hop, &[(1, 440.0, -20.0)])).ok().unwrap();
+            sh.overlay_tx.push(OverlayItem::Partials(frame(hop, &[(1, 440.0, -20.0)]))).ok().unwrap();
         }
         gui.update(&h, &mut s, StereoLink::Linked);
         let mut out = Vec::new();
@@ -644,8 +644,8 @@ mod calm_wiring {
         assert_eq!(gui.hovered_marker(rect(), pos, -100.0, 0.0, 1.0).map(|p| p.id), Some(1));
 
         // The track ends; it is held for the calm time (62 ms at the 120 BPM fallback).
-        sh.overlay_tx.push(frame(31, &[])).ok().unwrap();
-        sh.overlay_tx.push(frame(32, &[])).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(frame(31, &[]))).ok().unwrap();
+        sh.overlay_tx.push(OverlayItem::Partials(frame(32, &[]))).ok().unwrap();
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.calm.visible().count(), 1, "held");
         let hit = gui.hovered_marker(rect(), pos, -100.0, 0.0, 1.0);
@@ -653,7 +653,7 @@ mod calm_wiring {
 
         // Well past hold and fade it is gone and can no longer be hovered.
         for hop in 33..=60 {
-            sh.overlay_tx.push(frame(hop, &[])).ok().unwrap();
+            sh.overlay_tx.push(OverlayItem::Partials(frame(hop, &[]))).ok().unwrap();
         }
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.calm.visible().count(), 0);
@@ -670,7 +670,7 @@ mod calm_wiring {
             let mut s = settings(calm_div);
             gui.update(&h, &mut s, StereoLink::Linked);
             for hop in 1..=80 {
-                sh.overlay_tx.push(frame(hop, &[(1, 440.0, -20.0)])).ok().unwrap();
+                sh.overlay_tx.push(OverlayItem::Partials(frame(hop, &[(1, 440.0, -20.0)]))).ok().unwrap();
                 gui.update(&h, &mut s, StereoLink::Linked);
                 if gui.calm.visible().count() > 0 {
                     return Some(hop);
@@ -1022,5 +1022,203 @@ mod calm_filter {
         let f = frame_fmt(1, SR, N, &[(1, 100.0, -90.0)]);
         assert_eq!(frame_threshold_db(&f, -40.0), -96.0);
         assert_eq!(frame_threshold_db(&frame_fmt(1, SR, N, &[]), -40.0), -96.0);
+    }
+}
+
+// ---- Task 14: note frames in the GUI, view switch, stale sidechain frames, note Calm ----
+
+mod note_overlay {
+    use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+    use spectral_forge::dsp::partial_tracker::{
+        CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
+    };
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, note_frame_threshold_db, CalmMarkers, OverlayGui, PartialsOverlaySettings,
+    };
+    use spectral_forge::params::StereoLink;
+
+    const SR: f32 = 48_000.0;
+    const FFT: u32 = 2048;
+
+    fn note_frame(hop: u64, src: OverlaySource, sc: u8, notes: &[(u32, f32, f32)]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = FFT;
+        f.source = src as u8;
+        f.sc_mode = sc;
+        f.count = notes.len() as u16;
+        for (i, &(id, f0, lvl)) in notes.iter().enumerate() {
+            f.notes[i] = CompactNote { id, f0_hz: f0, level_db: lvl, state: PartialState::Active, ..CompactNote::EMPTY };
+        }
+        *f
+    }
+
+    fn partial_frame(hop: u64, src: OverlaySource) -> OverlayFrame {
+        let mut f = OverlayFrame::EMPTY;
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = FFT;
+        f.source = src as u8;
+        f.count = 1;
+        f.tracks[0] = CompactPartial { id: 1, freq_hz: 440.0, amp_db: -20.0, state: PartialState::Active };
+        f
+    }
+
+    fn settings(src: OverlaySource) -> PartialsOverlaySettings {
+        PartialsOverlaySettings { enabled: true, source: src as u8, ..Default::default() }
+    }
+
+    #[test]
+    fn view_switch_clears() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings(OverlaySource::Main0);
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..=30 {
+            sh.overlay_tx.push(OverlayItem::Partials(partial_frame(hop, OverlaySource::Main0))).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.trail.len(), 30);
+        assert_eq!(gui.calm.visible().count(), 1);
+        assert!(gui.note_trail.is_empty() && gui.note_calm.hop().is_none());
+
+        // First Notes item: the partial trail and Calm clear, the note ones start.
+        let nf = |hop| OverlayItem::Notes(note_frame(hop, OverlaySource::Main0, 0, &[(7, 220.0, -20.0)]));
+        sh.overlay_tx.push(nf(31)).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert!(gui.trail.is_empty());
+        assert_eq!(gui.calm.visible().count(), 0);
+        assert_eq!(gui.calm.hop(), None);
+        assert_eq!(gui.note_trail.len(), 1);
+        assert_eq!(gui.note_calm.hop(), Some(31));
+        for hop in 32..=60 {
+            sh.overlay_tx.push(nf(hop)).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.note_trail.len(), 30);
+        assert_eq!(gui.note_calm.visible_notes().count(), 1);
+
+        // And back: the note trail and Calm clear, the partial ones start.
+        sh.overlay_tx.push(OverlayItem::Partials(partial_frame(61, OverlaySource::Main0))).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert!(gui.note_trail.is_empty());
+        assert_eq!(gui.note_calm.visible_notes().count(), 0);
+        assert_eq!(gui.note_calm.hop(), None);
+        assert_eq!(gui.trail.len(), 1);
+        assert_eq!(gui.calm.hop(), Some(61));
+    }
+
+    #[test]
+    fn stale_sc_note_frames_dropped() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { sc_mode: 0, ..settings(OverlaySource::ScL) };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let mk = |hop: u64, src: OverlaySource, sc: u8| {
+            OverlayItem::Notes(note_frame(hop, src, sc, &[(1, 220.0, -20.0)]))
+        };
+        for it in [
+            mk(1, OverlaySource::ScL, 0),   // keep
+            mk(2, OverlaySource::ScL, 1),   // stale Stereo frame: drop
+            mk(3, OverlaySource::Main0, 0), // other source: drop
+            mk(4, OverlaySource::ScR, 0),   // other source: drop
+            mk(5, OverlaySource::ScL, 0),   // keep
+        ] {
+            sh.overlay_tx.push(it).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let hops: Vec<u64> = gui.note_trail.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(hops, vec![1, 5]);
+
+        // Switching to Stereo SC clears and drops what is queued; a late Mono frame is dropped.
+        s.sc_mode = 1;
+        sh.overlay_tx.push(mk(6, OverlaySource::ScL, 1)).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert!(gui.note_trail.is_empty());
+        assert_eq!(gui.note_calm.hop(), None);
+        sh.overlay_tx.push(mk(7, OverlaySource::ScL, 0)).ok().unwrap();
+        sh.overlay_tx.push(mk(8, OverlaySource::ScL, 1)).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let hops: Vec<u64> = gui.note_trail.frames_within(2.5).map(|f| f.hop).collect();
+        assert_eq!(hops, vec![8]);
+        assert_eq!(gui.note_calm.hop(), Some(8));
+    }
+
+    #[test]
+    fn note_trail_sorts_notes_by_id_and_follows_hop_gaps() {
+        use spectral_forge::editor::partial_overlay::NoteTrail;
+        let mut t = NoteTrail::new();
+        t.push(&note_frame(0, OverlaySource::Main0, 0, &[(9, 300.0, -20.0), (3, 200.0, -20.0)]));
+        let f = t.latest().unwrap();
+        assert_eq!((f.notes[0].id, f.notes[1].id), (3, 9));
+        // A hop that does not advance clears (frames from another counter).
+        t.push(&note_frame(0, OverlaySource::Main0, 0, &[(1, 200.0, -20.0)]));
+        assert_eq!(t.len(), 1);
+    }
+
+    fn calm_after(frames: &[Vec<(u32, f32, f32)>]) -> CalmMarkers {
+        let mut cm = CalmMarkers::new();
+        let calm_s = calm_seconds(32, 120.0);
+        for (i, notes) in frames.iter().enumerate() {
+            let f = note_frame(i as u64 + 1, OverlaySource::Main0, 0, notes);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        }
+        cm
+    }
+
+    #[test]
+    fn note_calm_needs_evidence_then_holds_and_fades() {
+        // Calm 62.5 ms = 6 hops of 10.7 ms: a note is drawn after about 6 hops, not before.
+        let one = |hop_count: usize| vec![vec![(5u32, 220.0f32, -20.0f32)]; hop_count];
+        assert_eq!(calm_after(&one(2)).visible_notes().count(), 0);
+        let cm = calm_after(&one(30));
+        let v: Vec<_> = cm.visible_notes().collect();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].note.id, 5);
+        assert!((v[0].note.f0_hz / 220.0 - 1.0).abs() < 1e-3);
+        assert_eq!(v[0].alpha, 1.0);
+        assert_eq!(cm.visible().count(), 0, "partial accessor unaffected");
+
+        // Vanishes: held at alpha 1, then fades out.
+        let mut frames = one(30);
+        frames.extend(vec![vec![]; 2]);
+        let cm = calm_after(&frames);
+        assert_eq!(cm.visible_notes().count(), 1);
+        frames.extend(vec![vec![]; 40]);
+        assert_eq!(calm_after(&frames).visible_notes().count(), 0);
+
+        // Take-over: a new id within 50 cents of a held note replaces it (no second marker).
+        let mut frames = one(30);
+        frames.extend(vec![vec![(6u32, 221.0f32, -20.0f32)]; 1]);
+        frames.insert(30, vec![]);
+        let cm = calm_after(&frames);
+        let v: Vec<_> = cm.visible_notes().collect();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].note.id, 6);
+    }
+
+    #[test]
+    fn note_calm_skips_bad_values_and_clears_on_format_change() {
+        let cm = calm_after(&vec![vec![(1u32, 0.0f32, -20.0f32), (2, f32::NAN, -20.0), (3, 220.0, f32::NAN)]; 30]);
+        assert_eq!(cm.visible_notes().count(), 0);
+        let mut cm = calm_after(&vec![vec![(1u32, 220.0f32, -20.0f32)]; 30]);
+        assert_eq!(cm.visible_notes().count(), 1);
+        let mut f = note_frame(31, OverlaySource::Main0, 0, &[(1, 220.0, -20.0)]);
+        f.fft_size = 4096;
+        cm.push_notes(&f, calm_seconds(32, 120.0), -80.0);
+        assert_eq!(cm.visible_notes().count(), 0, "a format change clears");
+    }
+
+    #[test]
+    fn note_threshold_from_loudest_member() {
+        let mut f = note_frame(1, OverlaySource::Main0, 0, &[(1, 220.0, -10.0)]);
+        assert_eq!(note_frame_threshold_db(&f, -40.0), -96.0, "no members: the floor");
+        f.notes[0].members[0] = (220.0, -30.0);
+        f.notes[0].members[1] = (440.0, -45.0);
+        assert_eq!(note_frame_threshold_db(&f, -40.0), -70.0);
+        assert_eq!(note_frame_threshold_db(&note_frame(1, OverlaySource::Main0, 0, &[]), -40.0), -96.0);
     }
 }

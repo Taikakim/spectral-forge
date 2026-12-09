@@ -20,8 +20,9 @@ pub use masking::{bark, mask_db, mask_power, MASK_NONE_DB};
 pub use matcher::{GreedyMatcher, NO_PEAK};
 pub use tracker::PartialTracker;
 pub use overlay_msg::{
-    fill_overlay_frame, overlay_alive, tracker_config_from_live, CompactPartial, OverlayFrame,
-    OverlayHopClock, OverlaySource, OVERLAY_RING_FRAMES,
+    fill_overlay_frame, fill_overlay_note_frame, overlay_alive, tracker_config_from_live, CompactNote,
+    CompactPartial, OverlayFrame, OverlayHopClock, OverlayHopMeta, OverlayItem, OverlayNoteFrame,
+    OverlayPublisher, OverlaySource, NOTE_MEMBER_ABSENT, OVERLAY_RING_FRAMES,
 };
 pub use sc_ring::{ScPartialRing, SC_RING_HOPS};
 pub use types::{CoastCause, EndReason, MatcherKind, Partial, PartialState, Pruning, ScTrackMode, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS};

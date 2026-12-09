@@ -772,7 +772,7 @@ fn sc_frame_falls_back_to_tracker_when_ring_empty() {
 mod overlay {
     use spectral_forge::bridge::SharedState;
     use spectral_forge::dsp::partial_tracker::{
-        fill_overlay_frame, overlay_alive, OverlayFrame, OverlaySource, Partial, PartialState,
+        fill_overlay_frame, overlay_alive, OverlayFrame, OverlayItem, OverlaySource, Partial, PartialState,
         ScTrackMode, MAX_TRACKS, OVERLAY_RING_FRAMES,
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -835,7 +835,7 @@ mod overlay {
         let frame = OverlayFrame::EMPTY;
         let mut accepted = 0;
         for _ in 0..600 {
-            if sh.overlay_tx.push(frame).is_ok() {
+            if sh.overlay_tx.push(OverlayItem::Partials(frame)).is_ok() {
                 accepted += 1;
             }
         }
@@ -851,11 +851,11 @@ mod overlay {
         for h in 0..5u64 {
             let mut f = OverlayFrame::EMPTY;
             f.hop = h;
-            sh.overlay_tx.push(f).ok().unwrap();
+            sh.overlay_tx.push(OverlayItem::Partials(f)).ok().unwrap();
         }
         let mut rx = sh.overlay_rx.lock();
         for h in 0..5u64 {
-            assert_eq!(rx.pop().unwrap().hop, h);
+            assert_eq!(rx.pop().unwrap().hop(), h);
         }
         assert!(rx.pop().is_err());
     }

@@ -159,8 +159,9 @@ pub struct Pipeline {
     /// (pushed or not) and skips one extra hop after any tracker reset, so the GUI sees a
     /// gap wherever track ids may have restarted.
     overlay_hop: crate::dsp::partial_tracker::OverlayHopClock,
-    /// Preallocated scratch for the frame pushed to the GUI ring (about 4 KiB).
-    overlay_frame: Box<crate::dsp::partial_tracker::OverlayFrame>,
+    /// Preallocated scratch frames (partials about 4 KiB, notes about 4.4 KiB) for the items
+    /// pushed to the GUI ring.
+    overlay_pub: crate::dsp::partial_tracker::OverlayPublisher,
     /// MIDI state mirrored from `lib.rs::process()`. Updated before each block,
     /// read inside the hop closure to populate ModuleContext.
     held_notes:         [bool; crate::dsp::midi::NUM_MIDI_NOTES],
@@ -302,7 +303,7 @@ impl Pipeline {
             overlay_last_seen: 0,
             overlay_idle_samples: u64::MAX,
             overlay_hop: crate::dsp::partial_tracker::OverlayHopClock::default(),
-            overlay_frame: Box::new(crate::dsp::partial_tracker::OverlayFrame::EMPTY),
+            overlay_pub: crate::dsp::partial_tracker::OverlayPublisher::new(),
             held_notes:         [false; crate::dsp::midi::NUM_MIDI_NOTES],
             held_pitch_classes: [false; crate::dsp::midi::NUM_PITCH_CLASSES],
             ring_transforms: [RingTransformState::default(); RING_KEY_COUNT],
@@ -1216,7 +1217,7 @@ impl Pipeline {
         let partial_bank_ref         = &mut self.partial_bank;
         let tracker_cfg_ref          = &self.tracker_cfg;
         let overlay_tx_ref           = &mut shared.overlay_tx;
-        let overlay_frame_ref        = &mut *self.overlay_frame;
+        let overlay_pub_ref          = &mut self.overlay_pub;
         let overlay_hop_ref          = &mut self.overlay_hop;
         let sample_rate              = self.sample_rate;
         let pending_hop_frames       = &mut self.pending_hop_frames;
@@ -1438,27 +1439,31 @@ impl Pipeline {
                     hop_ctx.notes = Some(partial_bank_ref.main_notes(ch));
                     hop_ctx.sc_notes = Some(partial_bank_ref.sc_notes_frame(sc_hop_idx[ch], ch));
                 }
-                // Overlay: one frame per main hop for the selected source only. A full ring
-                // drops the frame; the audio thread never waits for the GUI.
+                // Overlay: one item per main hop for the selected source only: note frames in
+                // the Notes view (`overlay_notes_view`, read once per block like the gate),
+                // partial frames otherwise. A full ring drops the item; the audio thread never
+                // waits for the GUI.
                 if overlay_active && ch == overlay_src.channel() {
-                    let src: &[crate::dsp::partial_tracker::Partial] = if overlay_src.is_sidechain() {
-                        partial_bank_ref.sc_frame(sc_hop_idx[ch], ch)
-                    } else {
-                        partial_bank_ref.main_partials(ch)
-                    };
-                    crate::dsp::partial_tracker::fill_overlay_frame(
-                        overlay_frame_ref,
-                        overlay_hop_now,
+                    let (src, src_notes): (&[crate::dsp::partial_tracker::Partial], &[crate::dsp::note_tracker::Note]) =
+                        if overlay_src.is_sidechain() {
+                            (
+                                partial_bank_ref.sc_frame(sc_hop_idx[ch], ch),
+                                partial_bank_ref.sc_notes_frame(sc_hop_idx[ch], ch),
+                            )
+                        } else {
+                            (partial_bank_ref.main_partials(ch), partial_bank_ref.main_notes(ch))
+                        };
+                    let meta = crate::dsp::partial_tracker::OverlayHopMeta {
+                        hop: overlay_hop_now,
                         sample_rate,
-                        fft_size as u32,
-                        src,
-                    );
-                    overlay_frame_ref.source = overlay_src as u8;
-                    overlay_frame_ref.sc_mode = match tracker_cfg_ref.sc_mode {
-                        crate::dsp::partial_tracker::ScTrackMode::Mono => 0,
-                        crate::dsp::partial_tracker::ScTrackMode::Stereo => 1,
+                        fft_size: fft_size as u32,
+                        source: overlay_src as u8,
+                        sc_mode: match tracker_cfg_ref.sc_mode {
+                            crate::dsp::partial_tracker::ScTrackMode::Mono => 0,
+                            crate::dsp::partial_tracker::ScTrackMode::Stereo => 1,
+                        },
                     };
-                    let _ = overlay_tx_ref.push(*overlay_frame_ref);
+                    let _ = overlay_pub_ref.publish(overlay_tx_ref, overlay_notes_view, &meta, src, src_notes);
                 }
                 sc_hop_idx[ch] += 1;
             }

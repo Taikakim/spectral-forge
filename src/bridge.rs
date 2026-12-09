@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize}};
-use crate::dsp::partial_tracker::{OverlayFrame, OVERLAY_RING_FRAMES};
+use crate::dsp::partial_tracker::{OverlayItem, OVERLAY_RING_FRAMES};
 use triple_buffer::{TripleBuffer, Input as TbInput, Output as TbOutput};
 use crate::dsp::modulation_ring::RingStateBank;
 
@@ -45,10 +45,10 @@ pub struct SharedState {
 
     pub sample_rate: Arc<AtomicF32>,
 
-    /// Partial-tracker overlay frames, audio -> GUI. SPSC and lossless until full (a full
+    /// Partial-tracker overlay items (partial or note frames, per the overlay view), audio -> GUI. SPSC and lossless until full (a full
     /// ring drops new frames). The GUI drains `overlay_rx` each frame it paints the overlay.
-    pub overlay_tx: rtrb::Producer<OverlayFrame>,
-    pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayFrame>>>,
+    pub overlay_tx: rtrb::Producer<OverlayItem>,
+    pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayItem>>>,
     /// The GUI increments this every frame it paints the overlay; the audio thread treats
     /// the overlay as open while it keeps changing (see `overlay_alive`).
     pub overlay_heartbeat: Arc<AtomicU64>,
@@ -81,7 +81,7 @@ pub struct SharedState {
 /// `gui_*` handles in `lib.rs`.
 #[derive(Clone)]
 pub struct OverlayGuiHandles {
-    pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayFrame>>>,
+    pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayItem>>>,
     pub overlay_heartbeat: Arc<AtomicU64>,
     pub overlay_source: Arc<AtomicU8>,
     pub overlay_view: Arc<AtomicU8>,
