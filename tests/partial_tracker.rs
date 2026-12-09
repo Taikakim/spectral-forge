@@ -2290,5 +2290,165 @@ fn smr_hysteresis() {
 #[test]
 fn threshold_pruning_is_default() {
     assert_eq!(TrackerConfig::default().pruning, Pruning::Threshold);
-    assert_eq!(spectral_forge::dsp::partial_tracker::tracker_config_from_live(-60.0, 0.03, 2, 0).pruning, Pruning::Threshold);
+    assert_eq!(spectral_forge::dsp::partial_tracker::tracker_config_from_live(-60.0, 0.03, 2, 0, 0, 0).pruning, Pruning::Threshold);
+}
+
+#[test]
+fn live_config_maps_matcher_and_pruning() {
+    use spectral_forge::dsp::partial_tracker::tracker_config_from_live as live;
+    let c = |m, p| live(-60.0, 0.03, 2, 0, m, p);
+    assert_eq!((c(0, 0).matcher, c(0, 0).pruning), (MatcherKind::Greedy, Pruning::Threshold));
+    assert_eq!((c(1, 0).matcher, c(1, 0).pruning), (MatcherKind::Hungarian, Pruning::Threshold));
+    assert_eq!((c(0, 1).matcher, c(0, 1).pruning), (MatcherKind::Greedy, Pruning::Masking));
+    assert_eq!((c(1, 1).matcher, c(1, 1).pruning), (MatcherKind::Hungarian, Pruning::Masking));
+    // Out of range maps to the default (Greedy / Threshold), like a corrupt save would.
+    assert_eq!((c(2, 9).matcher, c(2, 9).pruning), (MatcherKind::Greedy, Pruning::Threshold));
+    assert_eq!((c(255, 255).matcher, c(255, 255).pruning), (MatcherKind::Greedy, Pruning::Threshold));
+}
+
+// ── Stage-2 continuity on synthetic stand-ins (Task 10) ────────────────────
+
+/// DFT magnitude (Goertzel-free, direct) of `x` at `f_hz`, normalised by length.
+fn dft_mag(x: &[f32], sr: f64, f_hz: f64) -> f64 {
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (i, &v) in x.iter().enumerate() {
+        let ph = std::f64::consts::TAU * f_hz * i as f64 / sr;
+        re += v as f64 * ph.cos();
+        im -= v as f64 * ph.sin();
+    }
+    (re * re + im * im).sqrt() / x.len() as f64
+}
+
+#[test]
+fn standin_helpers_are_deterministic_finite_and_bounded() {
+    for sig in [common::saw_portamento_sweep(48_000.0, 2.0), common::pulse_arpeggio(48_000.0, 2.0)] {
+        assert_eq!(sig.len(), 96_000);
+        assert!(sig.iter().all(|v| v.is_finite()));
+        let peak = sig.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.1 && peak <= 1.0, "peak {peak}");
+    }
+    assert_eq!(common::saw_portamento_sweep(44_100.0, 1.0), common::saw_portamento_sweep(44_100.0, 1.0));
+    assert_eq!(common::pulse_arpeggio(44_100.0, 1.0), common::pulse_arpeggio(44_100.0, 1.0));
+}
+
+#[test]
+fn pulse_arpeggio_is_a_quarter_duty_pulse_at_50ms_notes() {
+    let sr = 48_000.0;
+    let sig = common::pulse_arpeggio(sr as f32, 1.0);
+    // First note A3 = 220 Hz for 50 ms = 11 whole cycles = 2400 samples. A 25 % pulse has no
+    // 4th harmonic (sin(pi*4*0.25) = 0); the 1st and 3rd are strong. Band-limited: nothing
+    // aliased at a non-harmonic frequency either.
+    let note = &sig[..2400];
+    let h1 = dft_mag(note, sr, 220.0);
+    let h3 = dft_mag(note, sr, 660.0);
+    let h4 = dft_mag(note, sr, 880.0);
+    assert!(h1 > 0.08 && h3 > 0.02, "h1 {h1} h3 {h3}");
+    assert!(h4 < 0.02 * h1, "4th harmonic {h4} vs fundamental {h1}");
+    // The second note is C4 (261.63 Hz): its fundamental dominates 220 Hz there.
+    let second = &sig[2400..4800];
+    assert!(dft_mag(second, sr, 261.6256) > 3.0 * dft_mag(second, sr, 220.0));
+}
+
+#[test]
+fn saw_portamento_sweep_glides_between_four_notes() {
+    let sr = 48_000.0;
+    let sig = common::saw_portamento_sweep(sr as f32, 2.0);
+    // Notes A2 C3 E3 D3, 400 ms each; the glide takes the first 80 ms of each note after the first.
+    let a2 = &sig[..(0.30 * sr) as usize];
+    assert!(dft_mag(a2, sr, 110.0) > 3.0 * dft_mag(a2, sr, 130.8128), "A2 settled");
+    let c3 = &sig[(0.50 * sr) as usize..(0.78 * sr) as usize];
+    assert!(dft_mag(c3, sr, 130.8128) > 3.0 * dft_mag(c3, sr, 110.0), "C3 settled after the glide");
+    let e3 = &sig[(1.0 * sr) as usize..(1.18 * sr) as usize];
+    assert!(dft_mag(e3, sr, 164.8138) > 3.0 * dft_mag(e3, sr, 130.8128), "E3 settled");
+}
+
+mod continuity {
+    use super::*;
+
+    const SR: f32 = 44_100.0;
+    const SECS: f32 = 4.0;
+    const N: usize = 2048;
+
+    /// Distinct ids born per second, and whether every partial value was finite. A Dying
+    /// track's extrapolated frequency may clamp to exactly 0 Hz, so `freq_hz >= 0`.
+    fn run(sig: &[f32], cfg: &TrackerConfig) -> (f32, bool) {
+        let (hops, _) = track(sig, N, SR, cfg);
+        let mut ids = std::collections::BTreeSet::new();
+        let mut finite = true;
+        for hop in &hops {
+            for p in hop {
+                ids.insert(p.id);
+                finite &= p.freq_hz.is_finite() && p.freq_hz >= 0.0 && p.amp.is_finite();
+            }
+        }
+        (ids.len() as f32 / (sig.len() as f32 / SR), finite)
+    }
+
+    fn combo(matcher: MatcherKind, pruning: Pruning) -> TrackerConfig {
+        TrackerConfig { matcher, pruning, ..TrackerConfig::default() }
+    }
+
+    /// `(label, matcher, pruning)` for the four switch combinations, index = matcher * 2 + pruning.
+    const COMBOS: [(&str, MatcherKind, Pruning); 4] = [
+        ("Greedy+Threshold", MatcherKind::Greedy, Pruning::Threshold),
+        ("Greedy+Masking", MatcherKind::Greedy, Pruning::Masking),
+        ("Hungarian+Threshold", MatcherKind::Hungarian, Pruning::Threshold),
+        ("Hungarian+Masking", MatcherKind::Hungarian, Pruning::Masking),
+    ];
+
+    /// Swap counts of the stage-1 crossing case for all four combinations (acceptance table,
+    /// design 4.1). Printing only; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "record test: prints the crossing-case swap counts per combination"]
+    fn record_crossing_swaps_per_combination() {
+        for &(sr, n) in &[(48_000.0, 2048usize), (96_000.0, 2048)] {
+            for &(label, m, p) in &COMBOS {
+                println!("crossing swaps sr {sr} N {n} {label}: {}", stack_crossing_swaps(&combo(m, p), sr, n));
+            }
+        }
+    }
+
+    /// Measured births/s x 1.2 per combination (order of `COMBOS`), recorded 2026-12-09 at
+    /// 44.1 kHz, N = 2048, 4 s, on `common::saw_portamento_sweep` / `common::pulse_arpeggio`.
+    /// Measured: saw [557.0, 220.2, 501.5, 136.2], pulse [358.2, 326.0, 351.0, 483.2].
+    const SAW_BIRTHS_BOUND: [f32; 4] = [668.4, 264.3, 601.8, 163.5];
+    const PULSE_BIRTHS_BOUND: [f32; 4] = [429.9, 391.2, 421.2, 579.9];
+
+    /// Births/s per combination (order of `COMBOS`); asserts finite output and the recorded bounds.
+    fn check(name: &str, sig: &[f32], bounds: &[f32; 4]) -> [f32; 4] {
+        let mut rates = [0.0f32; 4];
+        let mut finites = [true; 4];
+        for (i, &(label, m, p)) in COMBOS.iter().enumerate() {
+            (rates[i], finites[i]) = run(sig, &combo(m, p));
+            println!("continuity {name} {label}: {:.1} births/s", rates[i]);
+        }
+        for (i, &(label, ..)) in COMBOS.iter().enumerate() {
+            assert!(finites[i], "{name} {label}: NaN/inf or negative partial value");
+            assert!(rates[i] <= bounds[i], "{name} {label}: {:.1} births/s > bound {:.1}", rates[i], bounds[i]);
+        }
+        rates
+    }
+
+    #[test]
+    fn saw_portamento_sweep_switch_combinations() {
+        let r = check("saw", &common::saw_portamento_sweep(SR, SECS), &SAW_BIRTHS_BOUND);
+        assert!(r[3] <= r[0], "saw: Hungarian+Masking {:.1} births/s > Greedy+Threshold {:.1}", r[3], r[0]);
+    }
+
+    #[test]
+    fn pulse_arpeggio_switch_combinations() {
+        check("pulse", &common::pulse_arpeggio(SR, SECS), &PULSE_BIRTHS_BOUND);
+    }
+
+    /// NOT MET (2026-12-09): on the pulse arpeggio Hungarian+Masking births 483.2/s against
+    /// Greedy+Threshold 358.2/s (Greedy+Masking 326.0, Hungarian+Threshold 351.0). The same
+    /// direction shows on Kim's clips (Hungarian+Masking above Greedy+Masking: 162.3 vs 141.5 and
+    /// 265.3 vs 250.3 births/s), so the matcher adds births once masking admits weak peaks.
+    /// Kept as a target for the later continuity tasks; see design 4.1 Acceptance.
+    #[test]
+    #[ignore = "target not met on the pulse arpeggio; see doc comment"]
+    fn pulse_arpeggio_full_mask_not_more_births_than_default() {
+        let r = check("pulse", &common::pulse_arpeggio(SR, SECS), &PULSE_BIRTHS_BOUND);
+        assert!(r[3] <= r[0], "pulse: Hungarian+Masking {:.1} births/s > Greedy+Threshold {:.1}", r[3], r[0]);
+    }
 }

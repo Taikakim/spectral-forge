@@ -44,6 +44,11 @@ pub struct PartialsOverlaySettings {
     /// Calm: the note-value denominator of the minimum marker display time
     /// (`1/calm_div` note; one of `CALM_DIVS`). Default 32.
     pub calm_div: u16,
+    /// Peak matcher: 0 = Simple (greedy), 1 = Full (Hungarian). A missing field loads as 0.
+    pub matcher: u8,
+    /// Pruning rule: 0 = Level (threshold), 1 = Mask (Bark signal-to-mask). A missing field
+    /// loads as 0.
+    pub pruning: u8,
 }
 
 impl Default for PartialsOverlaySettings {
@@ -58,6 +63,8 @@ impl Default for PartialsOverlaySettings {
             coast_hops: d.coast_hops,
             sc_mode: 0,
             calm_div: 32,
+            matcher: d.matcher as u8,
+            pruning: d.pruning as u8,
         }
     }
 }
@@ -906,7 +913,7 @@ pub struct OverlayGui {
     just_opened: bool,
     /// (source, sidechain mode for SC sources, stereo mode): a change clears the trail.
     last_key: Option<(u8, u8, u8)>,
-    last_tune: Option<(u32, u32, u32, u8)>,
+    last_tune: Option<(u32, u32, u32, u8, u8, u8)>,
     last_source: Option<u8>,
     tune_open: bool,
     row_rect: Option<Rect>,
@@ -955,15 +962,19 @@ impl OverlayGui {
     /// is normalised to Mono, matching what the audio side does with it.
     pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
         s.sc_mode = (s.sc_mode == 1) as u8;
+        s.matcher = (s.matcher == 1) as u8;
+        s.pruning = (s.pruning == 1) as u8;
         self.host_bpm = h.host_bpm.load();
         let src = effective_source(s.source, s.sc_mode);
         s.source = src as u8;
-        let tune = (s.rel_threshold_db.to_bits(), s.gate_rel.to_bits(), s.coast_hops, s.sc_mode);
+        let tune = (s.rel_threshold_db.to_bits(), s.gate_rel.to_bits(), s.coast_hops, s.sc_mode, s.matcher, s.pruning);
         if self.last_tune != Some(tune) {
             h.tracker_rel_threshold_db.store(s.rel_threshold_db);
             h.tracker_gate_rel.store(s.gate_rel);
             h.tracker_coast_hops.store(s.coast_hops, Relaxed);
             h.tracker_sc_mode.store(s.sc_mode, Relaxed);
+            h.tracker_matcher.store(s.matcher, Relaxed);
+            h.tracker_pruning.store(s.pruning, Relaxed);
             self.last_tune = Some(tune);
         }
         if self.last_source != Some(src as u8) {
@@ -1126,6 +1137,28 @@ impl OverlayGui {
                                 }
                                 if bar_button(ui, "Stereo", s.sc_mode == 1, scale).clicked() {
                                     s.sc_mode = 1;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Matcher").color(th::LABEL_DIM));
+                            ui.horizontal(|ui| {
+                                if bar_button(ui, "Simple", s.matcher == 0, scale).clicked() {
+                                    s.matcher = 0;
+                                }
+                                if bar_button(ui, "Full", s.matcher == 1, scale).clicked() {
+                                    s.matcher = 1;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Pruning").color(th::LABEL_DIM));
+                            ui.horizontal(|ui| {
+                                if bar_button(ui, "Level", s.pruning == 0, scale).clicked() {
+                                    s.pruning = 0;
+                                }
+                                if bar_button(ui, "Mask", s.pruning == 1, scale).clicked() {
+                                    s.pruning = 1;
                                 }
                             });
                             ui.end_row();

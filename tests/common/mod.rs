@@ -198,3 +198,105 @@ pub fn stft_frames(signal: &[f32], fft_size: usize) -> Vec<Vec<Complex<f32>>> {
     }
     frames
 }
+
+// ── Synthetic stand-ins for Kim's clips (partial-tracker stage-2 acceptance) ──────────────
+
+/// Sum over harmonics `1..=K` of `weight(k) * sin(2*pi*k*phase)`, evaluated by an angle-addition
+/// recurrence (no per-harmonic `sin`). `phase` is in cycles; `weight` receives the harmonic number.
+fn harmonic_sum(phase: f64, k_max: usize, weight: impl Fn(usize) -> f64) -> f64 {
+    let th = std::f64::consts::TAU * phase;
+    let (s1, c1) = th.sin_cos();
+    let (mut s, mut c) = (s1, c1);
+    let mut acc = 0.0;
+    for k in 1..=k_max {
+        acc += weight(k) * s;
+        let ns = s * c1 + c * s1;
+        c = c * c1 - s * s1;
+        s = ns;
+    }
+    acc
+}
+
+/// Legato saw lead with a low-pass sweep (stand-in for the "AVP Lead" saw clip).
+///
+/// - **Saw:** band-limited by additive synthesis, `-(2/pi) * sum_k sin(2 pi k phi) / k` over all
+///   harmonics below `0.45 * sr` (not PolyBLEP). Phase is accumulated, so it is continuous
+///   through glides.
+/// - **Notes:** the phrase A2 (110 Hz), C3, E3, D3 repeats, 400 ms per note.
+/// - **Portamento:** at the start of every note after the first, the pitch moves from the previous
+///   note to the new one linearly in log-frequency over 80 ms (legato: no gap, no re-trigger).
+/// - **Filter:** one-pole low-pass, cutoff swept 500 -> 4000 -> 500 Hz (exponentially in
+///   frequency, a triangle in log-cutoff over the whole clip).
+///
+/// Output is scaled by 0.5 (peak below 0.7). Deterministic; no RNG.
+pub fn saw_portamento_sweep(sr: f32, secs: f32) -> Vec<f32> {
+    const NOTES_HZ: [f64; 4] = [110.0, 130.8128, 164.8138, 146.8324];
+    const NOTE_S: f64 = 0.4;
+    const GLIDE_S: f64 = 0.08;
+    let sr = sr as f64;
+    let len = (secs as f64 * sr).round() as usize;
+    let total = len as f64 / sr;
+    let (mut phase, mut lp) = (0.0f64, 0.0f64);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let t = i as f64 / sr;
+        let k = (t / NOTE_S) as usize;
+        let into = t - k as f64 * NOTE_S;
+        let cur = NOTES_HZ[k % 4];
+        let f = if k > 0 && into < GLIDE_S {
+            let prev = NOTES_HZ[(k - 1) % 4];
+            (prev.ln() + (cur.ln() - prev.ln()) * into / GLIDE_S).exp()
+        } else {
+            cur
+        };
+        phase = (phase + f / sr).fract();
+        let k_max = ((0.45 * sr / f) as usize).max(1);
+        let saw = -2.0 / std::f64::consts::PI * harmonic_sum(phase, k_max, |k| 1.0 / k as f64);
+        let x = (t / total).clamp(0.0, 1.0);
+        let tri = 1.0 - (2.0 * x - 1.0).abs();
+        let fc = 500.0 * 8.0f64.powf(tri);
+        let a = 1.0 - (-std::f64::consts::TAU * fc / sr).exp();
+        lp += a * (saw - lp);
+        out.push((0.5 * lp) as f32);
+    }
+    out
+}
+
+/// 25 % duty pulse arpeggio (stand-in for the "SID-ish backing" clip).
+///
+/// - **Pulse:** band-limited by additive synthesis, `sum_k (2 sin(pi k d) / (pi k)) cos(2 pi k
+///   (phi - d/2))` with `d = 0.25` (no 4th, 8th, ... harmonic), over harmonics below `0.45 * sr`.
+/// - **Arpeggio:** A3 (220 Hz), C4, E4, A4 repeating, 50 ms per note, phase-continuous, hard
+///   note changes (no portamento, no envelope).
+///
+/// Output is scaled by 0.5. Deterministic; no RNG.
+pub fn pulse_arpeggio(sr: f32, secs: f32) -> Vec<f32> {
+    const NOTES_HZ: [f64; 4] = [220.0, 261.6256, 329.6276, 440.0];
+    const NOTE_S: f64 = 0.05;
+    const DUTY: f64 = 0.25;
+    let sr = sr as f64;
+    let len = (secs as f64 * sr).round() as usize;
+    let mut phase = 0.0f64;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let t = i as f64 / sr;
+        let f = NOTES_HZ[((t / NOTE_S) as usize) % 4];
+        phase = (phase + f / sr).fract();
+        let k_max = ((0.45 * sr / f) as usize).max(1);
+        // Cosine of each harmonic of the shifted phase, by the same angle-addition recurrence.
+        let x = phase - DUTY / 2.0;
+        let th = std::f64::consts::TAU * x;
+        let (s1, c1) = th.sin_cos();
+        let (mut s, mut c) = (s1, c1);
+        let mut acc = 0.0;
+        for k in 1..=k_max {
+            let kf = k as f64;
+            acc += 2.0 * (std::f64::consts::PI * kf * DUTY).sin() / (std::f64::consts::PI * kf) * c;
+            let ns = s * c1 + c * s1;
+            c = c * c1 - s * s1;
+            s = ns;
+        }
+        out.push((0.5 * acc) as f32);
+    }
+    out
+}

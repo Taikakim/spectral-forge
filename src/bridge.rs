@@ -60,6 +60,10 @@ pub struct SharedState {
     pub tracker_rel_threshold_db: Arc<AtomicF32>,
     pub tracker_gate_rel: Arc<AtomicF32>,
     pub tracker_coast_hops: Arc<AtomicU32>,
+    /// 0 = Greedy, 1 = Hungarian (`MatcherKind`).
+    pub tracker_matcher: Arc<AtomicU8>,
+    /// 0 = Threshold, 1 = Masking (`Pruning`).
+    pub tracker_pruning: Arc<AtomicU8>,
     /// Host tempo in BPM, stored once per block by the audio thread (0.0 = unknown).
     /// Read by the overlay's Calm setting.
     pub host_bpm: Arc<AtomicF32>,
@@ -81,6 +85,8 @@ pub struct OverlayGuiHandles {
     pub tracker_rel_threshold_db: Arc<AtomicF32>,
     pub tracker_gate_rel: Arc<AtomicF32>,
     pub tracker_coast_hops: Arc<AtomicU32>,
+    pub tracker_matcher: Arc<AtomicU8>,
+    pub tracker_pruning: Arc<AtomicU8>,
     pub host_bpm: Arc<AtomicF32>,
 }
 
@@ -94,6 +100,8 @@ impl OverlayGuiHandles {
             tracker_rel_threshold_db: shared.tracker_rel_threshold_db.clone(),
             tracker_gate_rel: shared.tracker_gate_rel.clone(),
             tracker_coast_hops: shared.tracker_coast_hops.clone(),
+            tracker_matcher: shared.tracker_matcher.clone(),
+            tracker_pruning: shared.tracker_pruning.clone(),
             host_bpm: shared.host_bpm.clone(),
         }
     }
@@ -168,6 +176,8 @@ impl SharedState {
             tracker_rel_threshold_db: Arc::new(AtomicF32::new(cfg_default.rel_threshold_db)),
             tracker_gate_rel: Arc::new(AtomicF32::new(cfg_default.gate_rel)),
             tracker_coast_hops: Arc::new(AtomicU32::new(cfg_default.coast_hops)),
+            tracker_matcher: Arc::new(AtomicU8::new(cfg_default.matcher as u8)),
+            tracker_pruning: Arc::new(AtomicU8::new(cfg_default.pruning as u8)),
             host_bpm: Arc::new(AtomicF32::new(0.0)),
         }
     }
@@ -180,6 +190,8 @@ impl SharedState {
             self.tracker_gate_rel.load(),
             self.tracker_coast_hops.load(Relaxed),
             self.tracker_sc_mode.load(Relaxed),
+            self.tracker_matcher.load(Relaxed),
+            self.tracker_pruning.load(Relaxed),
         )
     }
 }

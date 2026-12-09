@@ -642,10 +642,13 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
     | Gate | 0.5 % .. 10 % relative frequency jump | 3 % | `{:.1} %` |
     | Coast | 0 .. 8 hops | 2 | `{} hops` |
     | SC mode | `[Mono | Stereo]` | Mono | buttons |
+    | Matcher | `[Simple | Full]` | Simple | buttons (Simple = greedy, Full = Hungarian assignment) |
+    | Pruning | `[Level | Mask]` | Level | buttons (Level = relative threshold, Mask = Bark signal-to-mask) |
     | Calm | `1/128 1/64 1/32 1/16 1/8 1/4` | 1/32 | `calm_label` (`1/32`; ms at 120 BPM when the host gives no tempo) |
 
     These are dev controls, not automatable plugin params. They apply to every tracker (SC mode to
-    the sidechain only) and take effect live.
+    the sidechain only) and take effect live. Matcher and Pruning are an A/B switch between the
+    stage-1 and stage-2 tracker algorithms; a saved value other than 0 / 1 loads as 0.
 - **Interaction:** the row and the open Tune panel are the only interactive parts of the overlay.
   Inside their rects they take pointer priority over curve nodes.
 - **Persistence:** toggle, hue, source, and the Tune values are saved with the editor state

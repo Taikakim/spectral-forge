@@ -524,6 +524,36 @@ mod task8 {
     }
 
     #[test]
+    fn matcher_and_pruning_reach_the_audio_atomics_and_the_live_config() {
+        use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+        use spectral_forge::dsp::partial_tracker::{MatcherKind, Pruning};
+        use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};
+        use std::sync::atomic::Ordering::Relaxed;
+        let sh = SharedState::new(2048, 48_000.0);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        // Persisted settings are pushed on the first update (editor open), corrupt values normalised.
+        let mut s = PartialsOverlaySettings { matcher: 1, pruning: 9, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!((s.matcher, s.pruning), (1, 0));
+        assert_eq!((h.tracker_matcher.load(Relaxed), h.tracker_pruning.load(Relaxed)), (1, 0));
+        let cfg = sh.tracker_config();
+        assert_eq!((cfg.matcher, cfg.pruning), (MatcherKind::Hungarian, Pruning::Threshold));
+        // A change in the Tune panel is written on the next update.
+        s.matcher = 0;
+        s.pruning = 1;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let cfg = sh.tracker_config();
+        assert_eq!((cfg.matcher, cfg.pruning), (MatcherKind::Greedy, Pruning::Masking));
+        // Re-opening the editor rewrites the atomics from the saved settings.
+        h.tracker_matcher.store(0, Relaxed);
+        h.tracker_pruning.store(0, Relaxed);
+        gui.on_editor_open();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!((h.tracker_matcher.load(Relaxed), h.tracker_pruning.load(Relaxed)), (0, 1));
+    }
+
+    #[test]
     fn stereo_mode_switch_clears_the_trail() {
         use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
         use spectral_forge::editor::partial_overlay::{OverlayGui, PartialsOverlaySettings};

@@ -78,6 +78,7 @@ fn partials_overlay_default_is_off() {
     assert_eq!(d.source, 0);
     assert_eq!(d.sc_mode, 0);
     assert_eq!(d.calm_div, 32);
+    assert_eq!((d.matcher, d.pruning), (0, 0));
     let p = SpectralForgeParams::default();
     assert!(!p.partials_overlay.lock().enabled);
 }
@@ -95,6 +96,8 @@ fn partials_overlay_survives_save_load() {
         coast_hops: 5,
         sc_mode: 1,
         calm_div: 16,
+        matcher: 1,
+        pruning: 1,
     };
     *p1.partials_overlay.lock() = s;
     let serialized = p1.serialize_fields();
@@ -122,4 +125,10 @@ fn partials_overlay_missing_key_or_fields_load_defaults() {
     assert_eq!(got.rel_threshold_db, -60.0);
     assert_eq!(got.coast_hops, 2);
     assert_eq!(got.calm_div, 32, "an old save without calm_div loads as 1/32");
+    assert_eq!((got.matcher, got.pruning), (0, 0), "an old save without matcher/pruning loads as Simple/Level");
+    // A save with only the new fields round-trips them.
+    serialized.insert("partials_overlay".into(), r#"{"matcher":1,"pruning":1}"#.into());
+    p3.deserialize_fields(&serialized);
+    let got = *p3.partials_overlay.lock();
+    assert_eq!((got.matcher, got.pruning), (1, 1));
 }

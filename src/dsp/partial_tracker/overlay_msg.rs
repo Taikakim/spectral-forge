@@ -1,7 +1,7 @@
 //! GUI transport for the dev overlay: per-hop track frames, the heartbeat that says the
 //! overlay is open, and the live tracker config built from GUI-written atomics.
 
-use super::types::{Partial, PartialState, ScTrackMode, TrackerConfig, MAX_TRACKS};
+use super::types::{MatcherKind, Partial, PartialState, Pruning, ScTrackMode, TrackerConfig, MAX_TRACKS};
 
 /// Frames the audio -> GUI ring holds. A full ring drops new frames (never blocks).
 pub const OVERLAY_RING_FRAMES: usize = 512;
@@ -145,12 +145,16 @@ pub fn overlay_alive(last_seen: u64, now: u64, samples_since_change: u64, sr: f3
 }
 
 /// Builds the live `TrackerConfig` from raw GUI values, clamping each to its dev range.
-/// Other fields keep their defaults. NaN inputs fall back to the defaults.
+/// `matcher` 0 = Greedy, 1 = Hungarian; `pruning` 0 = Threshold, 1 = Masking; any other value
+/// maps to the default (Greedy / Threshold). Other fields keep their defaults. NaN inputs fall
+/// back to the defaults.
 pub fn tracker_config_from_live(
     rel_threshold_db: f32,
     gate_rel: f32,
     coast_hops: u32,
     sc_mode: u8,
+    matcher: u8,
+    pruning: u8,
 ) -> TrackerConfig {
     let d = TrackerConfig::default();
     let clamp_or = |v: f32, lo: f32, hi: f32, default: f32| {
@@ -161,6 +165,16 @@ pub fn tracker_config_from_live(
         gate_rel: clamp_or(gate_rel, 0.005, 0.1, d.gate_rel),
         coast_hops: coast_hops.min(8),
         sc_mode: if sc_mode == 1 { ScTrackMode::Stereo } else { ScTrackMode::Mono },
+        matcher: match matcher {
+            0 => MatcherKind::Greedy,
+            1 => MatcherKind::Hungarian,
+            _ => d.matcher,
+        },
+        pruning: match pruning {
+            0 => Pruning::Threshold,
+            1 => Pruning::Masking,
+            _ => d.pruning,
+        },
         ..d
     }
 }
