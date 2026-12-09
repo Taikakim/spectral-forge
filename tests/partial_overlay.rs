@@ -2529,3 +2529,325 @@ mod bar_hover {
         assert!(cap >= MEMORY_BINS);
     }
 }
+
+// ---- Note aurora Task 9: note-name line and lighter trail (§5.5) ----
+
+mod note_line {
+    use nih_plug_egui::egui::{self, pos2, Rect, Shape};
+    use spectral_forge::dsp::note_tracker::memory::{
+        freq_of_midi, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN,
+    };
+    use spectral_forge::dsp::note_tracker::NoteMemory;
+    use spectral_forge::dsp::partial_tracker::{CompactNote, OverlayNoteFrame, OverlaySource, PartialState};
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, collect_aurora_bars, collect_note_line, freq_to_x, note_frame_threshold_db, note_line_layout,
+        paint_partial_overlay, resolve_block_overlaps, trail_age_factor, AuroraBar, CalmMarkers, NoteBlock, NoteTrail,
+        NotesLayers, PartialsOverlaySettings, TrailHistory,
+    };
+    use spectral_forge::editor::theme as th;
+
+    const SR: f32 = 48_000.0;
+    const DB_MIN: f32 = -100.0;
+    const DB_MAX: f32 = 0.0;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 420.0))
+    }
+
+    fn mem_with(freqs: &[f32]) -> NoteMemory {
+        let mut m = NoteMemory::new();
+        // Sets the memory's sample rate (a changed format clears it, so before the adds).
+        m.begin_hop(1, SR, 2048);
+        for &f in freqs {
+            for _ in 0..200 {
+                m.add(f, -20.0, 1.0, 1.0, 0.05);
+            }
+        }
+        m
+    }
+
+    fn collect(mem: &NoteMemory) -> (Vec<NoteBlock>, Vec<(f32, bool)>) {
+        let layout = note_line_layout(rect(), 1.0, true, false);
+        let (mut b, mut t) = (Vec::new(), Vec::new());
+        collect_note_line(&layout, mem, rect(), SR, &mut b, &mut t);
+        (b, t)
+    }
+
+    #[test]
+    fn layout_stacks_chord_row_then_line_then_trail() {
+        let r = rect();
+        let l = note_line_layout(r, 1.0, true, true);
+        assert_eq!(l.chord_row.height(), th::PARTIAL_CHORD_ROW_PX);
+        assert_eq!(l.line.height(), th::PARTIAL_NOTE_LINE_PX);
+        assert_eq!(l.chord_row.bottom(), r.bottom());
+        assert_eq!(l.line.bottom(), l.chord_row.top());
+        assert_eq!(l.trail_rect.bottom(), l.line.top());
+        assert_eq!(l.trail_rect.top(), r.top());
+        assert_eq!((l.line.left(), l.line.right()), (r.left(), r.right()));
+        assert_eq!((l.chord_row.left(), l.chord_row.right()), (r.left(), r.right()));
+        let off = note_line_layout(r, 1.0, false, false);
+        assert_eq!(off.trail_rect, r);
+        assert_eq!(off.line.height(), 0.0);
+        assert_eq!(off.chord_row.height(), 0.0);
+    }
+
+    #[test]
+    fn layout_scales() {
+        let l1 = note_line_layout(rect(), 1.0, true, true);
+        let l2 = note_line_layout(rect(), 2.0, true, true);
+        assert_eq!(l2.line.height(), 2.0 * l1.line.height());
+        assert_eq!(l2.chord_row.height(), 2.0 * l1.chord_row.height());
+        assert_eq!(rect().bottom() - l2.trail_rect.bottom(), 2.0 * (rect().bottom() - l1.trail_rect.bottom()));
+    }
+
+    #[test]
+    fn note_line_off_means_trail_rect_is_rect() {
+        let r = rect();
+        assert_eq!(note_line_layout(r, 1.5, false, false).trail_rect, r);
+        // The chord row alone (note line off) still raises the trail by the chord row.
+        let l = note_line_layout(r, 1.0, false, true);
+        assert_eq!(l.line.height(), 0.0);
+        assert_eq!(l.trail_rect.bottom(), r.bottom() - th::PARTIAL_CHORD_ROW_PX);
+    }
+
+    #[test]
+    fn ticks_are_fixed_regardless_of_notes() {
+        let empty = collect(&NoteMemory::new()).1;
+        let full = collect(&mem_with(&[110.0, 220.0, 330.0, 440.0, 1000.0])).1;
+        assert_eq!(empty, full);
+        assert!(!empty.is_empty());
+    }
+
+    #[test]
+    fn one_tick_per_semitone_on_axis() {
+        let (_, ticks) = collect(&NoteMemory::new());
+        let axis_max = SR / 2.0;
+        let on_axis: Vec<i32> = (MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX)
+            .filter(|&m| freq_to_x(freq_of_midi(m), rect(), axis_max).is_some())
+            .collect();
+        assert_eq!(ticks.len(), on_axis.len());
+        for (t, m) in ticks.iter().zip(&on_axis) {
+            let x = freq_to_x(freq_of_midi(*m), rect(), axis_max).unwrap();
+            assert!((t.0 - x).abs() < 1e-3, "{} vs {x}", t.0);
+            assert_eq!(t.1, m % 12 == 0, "midi {m}");
+        }
+        assert!(ticks.iter().any(|t| t.1));
+    }
+
+    #[test]
+    fn blocks_only_for_drawn_bars() {
+        let mem = mem_with(&[220.0, 330.0]);
+        let (blocks, _) = collect(&mem);
+        let midis: Vec<i32> = blocks.iter().map(|b| b.midi).collect();
+        assert_eq!(midis, vec![57, 64], "{blocks:?}");
+        assert_eq!(blocks[0].name, "A");
+        assert_eq!(blocks[1].name, "E");
+        assert!(collect(&NoteMemory::new()).0.is_empty());
+        for b in &blocks {
+            assert!((b.rect.width() - 2.0 * th::PARTIAL_NOTE_BLOCK_HALF_PX).abs() < 1e-3);
+            assert!(b.strength > th::PARTIAL_BAR_S_MIN);
+        }
+    }
+
+    #[test]
+    fn block_x_matches_bar_x() {
+        let mem = mem_with(&[220.0, 330.0, 523.25]);
+        let (blocks, _) = collect(&mem);
+        let mut bars: Vec<AuroraBar> = Vec::new();
+        // No Calm sample rate: the bars use the memory's.
+        collect_aurora_bars(rect(), &mem, &CalmMarkers::new(), DB_MIN, DB_MAX, 1.0, &mut bars);
+        assert_eq!(bars.len(), blocks.len(), "{bars:?}");
+        for (bar, block) in bars.iter().zip(&blocks) {
+            assert_eq!(bar.midi, block.midi);
+            assert!((block.rect.center().x - bar.x).abs() < 1e-3, "{} vs {}", block.rect.center().x, bar.x);
+            assert!((block.hue_deg - bar.hue_deg).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn blocks_live_inside_the_line_and_scale() {
+        let layout = note_line_layout(rect(), 2.0, true, true);
+        let (mut b, mut t) = (Vec::new(), Vec::new());
+        collect_note_line(&layout, &mem_with(&[220.0]), rect(), SR, &mut b, &mut t);
+        assert_eq!(b.len(), 1);
+        assert!((b[0].rect.width() - 4.0 * th::PARTIAL_NOTE_BLOCK_HALF_PX).abs() < 1e-3);
+        assert!(b[0].rect.top() >= layout.line.top() && b[0].rect.bottom() <= layout.line.bottom());
+    }
+
+    #[test]
+    fn no_line_collects_nothing() {
+        let layout = note_line_layout(rect(), 1.0, false, true);
+        let (mut b, mut t) = (Vec::new(), Vec::new());
+        collect_note_line(&layout, &mem_with(&[220.0]), rect(), SR, &mut b, &mut t);
+        assert!(b.is_empty() && t.is_empty());
+    }
+
+    #[test]
+    fn overlapping_blocks_keep_the_stronger_and_never_overlap() {
+        let mem = mem_with(&[220.0, 233.08, 246.94, 261.63, 440.0]);
+        let (mut blocks, _) = collect(&mem);
+        let n = blocks.len();
+        assert_eq!(n, 5);
+        // Make the middle one of the cluster the strongest.
+        blocks[1].strength = 5.0;
+        resolve_block_overlaps(&mut blocks);
+        assert!(blocks.len() < n);
+        assert!(blocks.iter().any(|b| b.midi == 58), "the strongest survives: {blocks:?}");
+        for w in blocks.windows(2) {
+            assert!(w[0].rect.right() <= w[1].rect.left(), "{:?} {:?}", w[0].rect, w[1].rect);
+        }
+        // Far-apart blocks are untouched.
+        assert!(blocks.iter().any(|b| b.midi == 69));
+    }
+
+    #[test]
+    fn trail_age_factor_fades_with_age() {
+        let (top, h) = (100.0, 50.0);
+        assert!((trail_age_factor(top, top, h) - 1.0).abs() < 1e-6);
+        assert!((trail_age_factor(top + h, top, h) - th::PARTIAL_TRAIL_AGE_MIN_ALPHA).abs() < 1e-6);
+        let mid = trail_age_factor(top + h / 2.0, top, h);
+        assert!((mid - (1.0 + th::PARTIAL_TRAIL_AGE_MIN_ALPHA) / 2.0).abs() < 1e-6);
+        // Out of strip: clamped.
+        assert!((trail_age_factor(top - 10.0, top, h) - 1.0).abs() < 1e-6);
+        assert!((trail_age_factor(top + 2.0 * h, top, h) - th::PARTIAL_TRAIL_AGE_MIN_ALPHA).abs() < 1e-6);
+    }
+
+    fn note_frame(hop: u64, notes: &[CompactNote]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = 2048;
+        f.source = OverlaySource::Main0 as u8;
+        f.count = notes.len() as u16;
+        for (i, n) in notes.iter().enumerate() {
+            f.notes[i] = *n;
+        }
+        *f
+    }
+
+    fn fed(hops: u64) -> (NoteTrail, CalmMarkers) {
+        let n = CompactNote { id: 1, f0_hz: 220.0, level_db: -20.0, state: PartialState::Active, ..CompactNote::EMPTY };
+        let mut t = NoteTrail::new();
+        let mut cm = CalmMarkers::new();
+        let calm_s = calm_seconds(32, 120.0);
+        for hop in 1..=hops {
+            let f = note_frame(hop, &[n]);
+            t.push(&f);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        }
+        (t, cm)
+    }
+
+    /// Paints one Notes frame (bars off) and returns the shapes.
+    fn paint(settings: PartialsOverlaySettings, layers: &mut NotesLayers) -> Vec<Shape> {
+        let (nt, nc) = fed(200);
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_partial_overlay(&painter, rect(), &empty.0, &empty.1, &nt, &nc, layers, None, &settings, DB_MIN, DB_MAX);
+        });
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn lines(shapes: &[Shape]) -> Vec<([egui::Pos2; 2], egui::Color32)> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::LineSegment { points, stroke } => Some((*points, stroke.color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notes_trail_fades_with_age_and_sits_above_the_line() {
+        let mut layers = NotesLayers::new();
+        let s = PartialsOverlaySettings { enabled: true, view: 1, show_bars: false, show_note_line: false, ..Default::default() };
+        let plain = lines(&paint(s, &mut layers));
+        assert!(plain.len() > 10, "{}", plain.len());
+        // Strip is the bottom TRAIL_FRAC of the (unraised) rect; alpha falls with y.
+        let strip_h = rect().height() * th::PARTIAL_TRAIL_FRAC;
+        let top = rect().bottom() - strip_h;
+        let first = plain.iter().min_by(|a, b| a.0[0].y.partial_cmp(&b.0[0].y).unwrap()).unwrap();
+        let last = plain.iter().max_by(|a, b| a.0[0].y.partial_cmp(&b.0[0].y).unwrap()).unwrap();
+        assert!(first.0[0].y < top + 3.0);
+        assert!(last.1.a() < first.1.a(), "{:?} vs {:?}", last.1, first.1);
+        let ratio = last.1.a() as f32 / first.1.a() as f32;
+        assert!(ratio < 0.5, "oldest segment must be clearly lighter: {ratio}");
+        // With the note line on, the strip is raised: every trail point is above the line.
+        let s2 = PartialsOverlaySettings { show_note_line: true, ..s };
+        let layout = note_line_layout(rect(), 1.0, true, false);
+        let shapes = paint(s2, &mut layers);
+        let max_trail_y = lines(&shapes)
+            .iter()
+            .filter(|(_, c)| *c != th::GRID_TEXT) // not a tick
+            .map(|(p, _)| p[0].y.max(p[1].y))
+            .fold(f32::MIN, f32::max);
+        assert!(max_trail_y <= layout.trail_rect.bottom() + 1e-3, "{max_trail_y} vs {}", layout.trail_rect.bottom());
+    }
+
+    #[test]
+    fn partials_trail_is_unaffected_by_note_line_settings() {
+        // The Partials view does not know the note line: same shapes whatever the flags.
+        let run = |show_note_line, show_harmony| {
+            let s = PartialsOverlaySettings { enabled: true, view: 0, show_note_line, show_harmony, ..Default::default() };
+            let mut layers = NotesLayers::new();
+            let empty = (TrailHistory::new(), CalmMarkers::new());
+            let notes = (NoteTrail::new(), CalmMarkers::new());
+            let ctx = egui::Context::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_partial_overlay(&painter, rect(), &empty.0, &empty.1, &notes.0, &notes.1, &mut layers, None, &s, DB_MIN, DB_MAX);
+            });
+            out.shapes.len()
+        };
+        assert_eq!(run(true, true), run(false, false));
+    }
+
+    #[test]
+    fn note_line_paints_ticks_and_one_block_per_sounding_note_last() {
+        let mut layers = NotesLayers::new();
+        layers.memory = mem_with(&[220.0]);
+        let base = PartialsOverlaySettings { enabled: true, view: 1, show_bars: false, show_note_line: false, ..Default::default() };
+        let off = paint(base, &mut layers);
+        let on = paint(PartialsOverlaySettings { show_note_line: true, ..base }, &mut layers);
+        // The note line is painted after everything else: the off frame is a prefix of the on frame.
+        assert!(on.len() > off.len());
+        let layout = note_line_layout(rect(), 1.0, true, false);
+        let ticks = on[off.len()..]
+            .iter()
+            .filter(|s| matches!(s, Shape::LineSegment { points, .. } if points[0].y >= layout.line.top() - 0.01 && points[0].y < layout.line.bottom()))
+            .count();
+        let (_, t) = collect(&layers.memory);
+        assert_eq!(ticks, t.len());
+        // A filled block for the A.
+        assert!(on[off.len()..].iter().any(|s| matches!(s, Shape::Rect(r) if (r.rect.center().x - freq_to_x(220.0, rect(), SR / 2.0).unwrap()).abs() < 0.5)));
+        // Text: one per C label plus one block name.
+        let texts = on[off.len()..].iter().filter(|s| matches!(s, Shape::Text(_))).count();
+        let c_labels = t.iter().filter(|x| x.1).count();
+        assert_eq!(texts, c_labels + 1);
+        let names: Vec<String> = on[off.len()..]
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.iter().any(|n| n == "C4") && names.iter().any(|n| n == "C10"), "{names:?}");
+        assert_eq!(names.last().map(String::as_str), Some("A"), "the block name is painted last");
+    }
+
+    #[test]
+    fn note_line_buffers_are_reused_across_frames() {
+        let mut layers = NotesLayers::new();
+        layers.memory = mem_with(&[220.0, 330.0]);
+        let s = PartialsOverlaySettings { enabled: true, view: 1, ..Default::default() };
+        let _ = paint(s, &mut layers);
+        let a = (layers.block_scratch.capacity(), layers.block_scratch.as_ptr(), layers.tick_scratch.capacity(), layers.tick_scratch.as_ptr());
+        let _ = paint(s, &mut layers);
+        let b = (layers.block_scratch.capacity(), layers.block_scratch.as_ptr(), layers.tick_scratch.capacity(), layers.tick_scratch.as_ptr());
+        assert_eq!(a, b);
+        assert!(a.0 >= 120 && a.2 >= 120);
+    }
+}

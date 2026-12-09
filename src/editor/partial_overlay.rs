@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::curve::db_inner_rect;
-use super::partial_colors::{partial_color, HueMode};
+use super::partial_colors::{oklch_to_color32, partial_color, HueMode};
 use super::spectrum_display::db_y;
 use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::harmony::CHORD_MIN_STRENGTH;
-use crate::dsp::note_tracker::memory::{freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MIN};
+use crate::dsp::note_tracker::memory::{freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN};
 use crate::dsp::note_tracker::{
     estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, NoteMemory, MAX_NOTES,
 };
@@ -1215,8 +1215,24 @@ pub fn collect_note_primitives(
     db_max: f32,
     scale: f32,
 ) -> NotePrimitives {
+    collect_note_primitives_in(rect, rect, trail, calm, db_min, db_max, scale)
+}
+
+/// `collect_note_primitives` with the trail strip laid out in `trail_rect` (the curve area with
+/// the note-name line and chord row cut off its bottom) while markers and dots use `rect`.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_note_primitives_in(
+    rect: Rect,
+    trail_rect: Rect,
+    trail: &NoteTrail,
+    calm: &CalmMarkers,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+) -> NotePrimitives {
     let mut out = NotePrimitives::default();
-    trail_segments(trail, rect, db_min, 1.0 / scale.max(1e-3), |seg| out.trail.push(seg));
+    trail_segments(trail, trail_rect, db_min, 1.0 / scale.max(1e-3), |seg| out.trail.push(seg));
     let (Some(hop), Some(sr)) = (calm.hop(), calm.sample_rate()) else { return out };
     let inner = db_inner_rect(rect, scale);
     let axis_max = axis_max_hz(sr);
@@ -1417,7 +1433,163 @@ pub fn paint_aurora_bars(
     }
 }
 
-/// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, then note outlines, all in the
+// ─── Note-name line (pitch memory) ───────────────────────────────────────────
+
+/// Where the Notes view's bottom furniture sits inside the curve area (design §5.5): from the
+/// bottom up, the chord row (Harmony layer), the note-name line, then the rest of the curve area
+/// for the trail strip. A hidden part has zero height.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteLineLayout {
+    /// The note-name line: ticks, `C{oct}` labels, the names of the sounding notes.
+    pub line: Rect,
+    /// The chord row, directly under `line` (the chord label of the Harmony layer).
+    pub chord_row: Rect,
+    /// `rect` with its bottom raised by `line` and `chord_row`: the trail strip keeps
+    /// `PARTIAL_TRAIL_FRAC` of this rect.
+    pub trail_rect: Rect,
+}
+
+/// The stacked layout of the Notes view's bottom rows inside `rect` (the curve area):
+/// `chord_row` is the bottom `PARTIAL_CHORD_ROW_PX * scale` (zero when `!show_chord_row`), `line`
+/// the `PARTIAL_NOTE_LINE_PX * scale` above it (zero when `!show_note_line`), `trail_rect` the rest.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn note_line_layout(rect: Rect, scale: f32, show_note_line: bool, show_chord_row: bool) -> NoteLineLayout {
+    let chord_h = if show_chord_row { th::scaled(th::PARTIAL_CHORD_ROW_PX, scale) } else { 0.0 };
+    let line_h = if show_note_line { th::scaled(th::PARTIAL_NOTE_LINE_PX, scale) } else { 0.0 };
+    let (l, r) = (rect.left(), rect.right());
+    let chord_top = rect.bottom() - chord_h;
+    let line_top = chord_top - line_h;
+    NoteLineLayout {
+        line: Rect::from_min_max(pos2(l, line_top), pos2(r, chord_top)),
+        chord_row: Rect::from_min_max(pos2(l, chord_top), pos2(r, rect.bottom())),
+        trail_rect: Rect::from_min_max(rect.min, pos2(r, line_top)),
+    }
+}
+
+/// A sounding note's name block on the note-name line.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteBlock {
+    pub midi: i32,
+    /// Block rectangle on the line, centred on the semitone's x (same x as the aurora bar).
+    pub rect: Rect,
+    /// Pitch-class hue in degrees.
+    pub hue_deg: f32,
+    /// Memory strength of the semitone, 0..1.
+    pub strength: f32,
+    /// Pitch-class name without the octave (`NOTE_NAMES`, sharps).
+    pub name: &'static str,
+}
+
+/// `C0` ..= `C10` for the labels under the C ticks (index = octave, midi `12 * (oct + 1)`;
+/// the memory's C's run from C1 (midi 24) to C10 (midi 132)).
+const C_LABELS: [&str; 11] = ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10"];
+
+/// Fills `out_ticks` with one `(x, is_c)` per semitone whose frequency is on the axis (the same
+/// `freq_to_x` mapping as the aurora bars; fixed whatever the notes) and `out_blocks` with one
+/// name block per semitone of `memory` whose strength exceeds `PARTIAL_BAR_S_MIN`, in ascending
+/// midi order. Both are cleared first; both stay empty when `layout.line` is hidden (zero height).
+/// The scale is read back from the line height (`PARTIAL_NOTE_LINE_PX * scale`). Blocks may
+/// overlap each other; `resolve_block_overlaps` thins them before painting.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_note_line(
+    layout: &NoteLineLayout,
+    memory: &NoteMemory,
+    rect: Rect,
+    sample_rate: f32,
+    out_blocks: &mut Vec<NoteBlock>,
+    out_ticks: &mut Vec<(f32, bool)>,
+) {
+    out_blocks.clear();
+    out_ticks.clear();
+    if !(layout.line.height() > 0.0) {
+        return;
+    }
+    let scale = layout.line.height() / th::PARTIAL_NOTE_LINE_PX;
+    let half = th::scaled(th::PARTIAL_NOTE_BLOCK_HALF_PX, scale);
+    let block_top = layout.line.top() + th::scaled(th::PARTIAL_NOTE_TICK_C_PX, scale);
+    let axis_max = axis_max_hz(sample_rate);
+    for midi in MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX {
+        let freq = freq_of_midi(midi);
+        let Some(x) = freq_to_x(freq, rect, axis_max) else { continue };
+        out_ticks.push((x, midi.rem_euclid(12) == 0));
+        let strength = memory.strength(midi);
+        if strength > th::PARTIAL_BAR_S_MIN {
+            out_blocks.push(NoteBlock {
+                midi,
+                rect: Rect::from_min_max(pos2(x - half, block_top), pos2(x + half, layout.line.bottom())),
+                hue_deg: HueMode::PitchClass.hue(0, freq),
+                strength,
+                name: NOTE_NAMES[midi.rem_euclid(12) as usize],
+            });
+        }
+    }
+}
+
+/// Thins `blocks` (ascending x) so that no two overlap: of two overlapping neighbours the
+/// stronger stays (the earlier one on a tie). In place, no allocation.
+pub fn resolve_block_overlaps(blocks: &mut Vec<NoteBlock>) {
+    let mut kept = 0;
+    for i in 0..blocks.len() {
+        let b = blocks[i];
+        if kept > 0 && b.rect.left() < blocks[kept - 1].rect.right() {
+            if b.strength > blocks[kept - 1].strength {
+                blocks[kept - 1] = b;
+            }
+        } else {
+            blocks[kept] = b;
+            kept += 1;
+        }
+    }
+    blocks.truncate(kept);
+}
+
+/// Alpha multiplier of a Notes-view trail point at `y`: 1.0 at the strip's top (newest) down to
+/// `PARTIAL_TRAIL_AGE_MIN_ALPHA` at its bottom (oldest), linear in `age_frac = (y - strip_top) / strip_h`.
+pub fn trail_age_factor(y: f32, strip_top: f32, strip_h: f32) -> f32 {
+    let age = if strip_h > 0.0 { ((y - strip_top) / strip_h).clamp(0.0, 1.0) } else { 0.0 };
+    1.0 + (th::PARTIAL_TRAIL_AGE_MIN_ALPHA - 1.0) * age
+}
+
+/// Paints the note-name line from `collect_note_line` output: ticks (taller on C), a `C{oct}`
+/// label under every C tick, then a coloured block with the pitch-class name per sounding note
+/// (brightness `0.4 + 0.6 * strength`; a block hides a C label under it). Static strings only;
+/// the few text shapes (C labels plus names of blocks) are the only per-frame allocations.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_note_line(painter: &Painter, layout: &NoteLineLayout, blocks: &[NoteBlock], ticks: &[(f32, bool)], scale: f32) {
+    if !(layout.line.height() > 0.0) {
+        return;
+    }
+    let top = layout.line.top();
+    let stroke = Stroke::new(th::scaled_stroke(1.0, scale), th::GRID_TEXT);
+    let (tick_len, tick_c_len) = (th::scaled(th::PARTIAL_NOTE_TICK_PX, scale), th::scaled(th::PARTIAL_NOTE_TICK_C_PX, scale));
+    let label_font = egui::FontId::proportional(th::scaled(th::FONT_SIZE_TINY, scale));
+    // Octave of the C at tick k: the ticks run over ascending midi, C ticks are the C's.
+    let first_c = (MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX).find(|m| m.rem_euclid(12) == 0).unwrap_or(0);
+    let mut c_midi = first_c;
+    for &(x, is_c) in ticks {
+        painter.line_segment([pos2(x, top), pos2(x, top + if is_c { tick_c_len } else { tick_len })], stroke);
+        if is_c {
+            let oct = (c_midi / 12 - 1).max(0) as usize;
+            if let Some(label) = C_LABELS.get(oct) {
+                painter.text(pos2(x, top + tick_c_len), egui::Align2::CENTER_TOP, *label, label_font.clone(), th::GRID_TEXT);
+            }
+            c_midi += 12;
+        }
+    }
+    let rounding = th::scaled(2.0, scale);
+    for b in blocks {
+        let k = 0.4 + 0.6 * b.strength.clamp(0.0, 1.0);
+        let fill = oklch_to_color32(th::PARTIAL_NOTE_BLOCK_L * k, th::PARTIAL_NOTE_BLOCK_C * k, b.hue_deg, 1.0);
+        painter.rect_filled(b.rect, rounding, fill);
+        painter.text(b.rect.center(), egui::Align2::CENTER_CENTER, b.name, label_font.clone(), th::PARTIAL_NOTE_BLOCK_TEXT);
+    }
+}
+
+/// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, note outlines, then the
+/// note-name line, all in the
 /// note's colour (hue by note id or by f0 pitch class, lightness / chroma from the note's level).
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
@@ -1443,10 +1615,15 @@ fn paint_notes_view(
         // No bars this frame: the bar hover must not read last frame's.
         layers.bar_scratch.clear();
     }
-    let prim = collect_note_primitives(rect, trail, calm, db_min, db_max, scale);
-    let style = TrailStyle::new(rect, scale);
+    // The trail strip sits above the note-name line and the chord row, and fades with age.
+    let layout = note_line_layout(rect, scale, settings.show_note_line, settings.show_harmony);
+    let prim = collect_note_primitives_in(rect, layout.trail_rect, trail, calm, db_min, db_max, scale);
+    let style = TrailStyle::new(layout.trail_rect, scale);
+    let strip_h = layout.trail_rect.height() * th::PARTIAL_TRAIL_FRAC;
     for seg in &prim.trail {
-        paint_trail_segment(painter, seg, hue, db_min, db_max, &style);
+        let mut aged = *seg;
+        aged.alpha *= trail_age_factor(0.5 * (seg.p0.y + seg.p1.y), style.strip_top, strip_h);
+        paint_trail_segment(painter, &aged, hue, db_min, db_max, &style);
     }
     let dot_r = th::scaled(th::PARTIAL_MEMBER_DOT_RADIUS, scale);
     for d in &prim.dots {
@@ -1458,6 +1635,18 @@ fn paint_notes_view(
         let n = &o.note;
         let col = partial_color(n.level_db, db_min, db_max, hue.hue(n.id, n.f0_hz), o.alpha);
         painter.circle_stroke(o.pos, radius, Stroke::new(style.width, col));
+    }
+    // The note-name line last, painted once from here: fixed ticks and labels, then the names
+    // of the sounding notes (bars, trail, dots and outlines are all under it).
+    layers.block_scratch.clear();
+    layers.tick_scratch.clear();
+    if layout.line.height() > 0.0 {
+        if let Some(sr) = calm.sample_rate().or_else(|| layers.memory.sample_rate()) {
+            let NotesLayers { memory, block_scratch, tick_scratch, .. } = layers;
+            collect_note_line(&layout, memory, rect, sr, block_scratch, tick_scratch);
+            resolve_block_overlaps(block_scratch);
+            paint_note_line(painter, &layout, block_scratch, tick_scratch, scale);
+        }
     }
 }
 
@@ -1679,6 +1868,9 @@ pub struct NotesLayers {
     /// Reusable bar buffer of the Notes view paint (capacity `MEMORY_BINS`, so no per-frame
     /// allocation); cleared and refilled by `collect_aurora_bars`.
     pub bar_scratch: Vec<AuroraBar>,
+    /// Reusable buffers of the note-name line paint (capacity `MEMORY_BINS`).
+    pub block_scratch: Vec<NoteBlock>,
+    pub tick_scratch: Vec<(f32, bool)>,
 }
 
 impl Default for NotesLayers {
@@ -1695,6 +1887,8 @@ impl NotesLayers {
             key: None,
             chord: ChordReadings::default(),
             bar_scratch: Vec::with_capacity(MEMORY_BINS),
+            block_scratch: Vec::with_capacity(MEMORY_BINS),
+            tick_scratch: Vec::with_capacity(MEMORY_BINS),
         }
     }
 

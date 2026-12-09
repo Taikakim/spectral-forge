@@ -293,6 +293,26 @@ pub const PARTIAL_BAR_HIT_MARGIN_PX: f32 = 6.0;
 pub const PARTIAL_BAR_BRIGHT_MIN: f32 = 0.25;
 /// Alpha multiplier of an aurora bar whose pitch class is dimmed.
 pub const PARTIAL_BAR_DIM: f32 = 0.25;
+/// Notes view note-name line: height (1x px) of the fixed line at the bottom of the curve area
+/// (semitone ticks, `C{oct}` labels, the names of the sounding notes).
+pub const PARTIAL_NOTE_LINE_PX: f32 = 16.0;
+/// Notes view chord row: height (1x px) of the row directly under the note-name line (present
+/// only with the Harmony layer); the chord label is drawn into it.
+pub const PARTIAL_CHORD_ROW_PX: f32 = 14.0;
+/// Note-name line: half-width (1x px) of a sounding note's name block.
+pub const PARTIAL_NOTE_BLOCK_HALF_PX: f32 = 6.0;
+/// Note-name line: length (1x px) of a semitone tick.
+pub const PARTIAL_NOTE_TICK_PX: f32 = 3.0;
+/// Note-name line: length (1x px) of a C tick (also the height the name blocks and C labels start below).
+pub const PARTIAL_NOTE_TICK_C_PX: f32 = 6.0;
+/// Note-name line: OKLCH lightness of a name block at full strength (dimmer with less strength).
+pub const PARTIAL_NOTE_BLOCK_L: f32 = 0.55;
+/// Note-name line: OKLCH chroma of a name block at full strength.
+pub const PARTIAL_NOTE_BLOCK_C: f32 = 0.12;
+/// Note-name line: colour of the name text inside a block.
+pub const PARTIAL_NOTE_BLOCK_TEXT: Color32 = Color32::from_rgb(0xEE, 0xEE, 0xEE);
+/// Notes view trail: alpha multiplier of the oldest end of the strip (1.0 at the newest end).
+pub const PARTIAL_TRAIL_AGE_MIN_ALPHA: f32 = 0.25;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
 pub const PARTIAL_L_MIN:         f32 = 0.45;
 /// OKLCH lightness at the loudest level. UI spec §10.3 / §10.6.
