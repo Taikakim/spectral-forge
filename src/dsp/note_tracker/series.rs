@@ -33,8 +33,10 @@
 //!    treated as absent. Count, f0 and score are recomputed and the series must still be
 //!    accepted *and* hold at least `min_harmonics` unshared members (the stricter reading of
 //!    "not made only of shared members"; for the defaults 3 >= 2). Shared bits are set on both
-//!    the later series and the series that first claimed the partial. The result is sorted by
-//!    final score, descending.
+//!    the later series and the series that first claimed the partial. A partial that no series
+//!    claimed but that lies on a harmonic above the 32-harmonic cap of a selected series counts as
+//!    shared too (task 12: otherwise a full-band saw spawns octave ghosts). The result is sorted
+//!    by final score, descending.
 
 use super::types::{NoteConfig, Series, MAX_NOTES, MAX_NOTE_HARMONICS};
 use crate::dsp::partial_tracker::{Partial, PartialState, MAX_TRACKS};
@@ -337,6 +339,21 @@ impl SeriesFinder {
         }
     }
 
+    /// True when unclaimed partial `i` lies within `half_tol` cents of a harmonic number above
+    /// `MAX_NOTE_HARMONICS` of an already selected series: that series explains it, it just has no
+    /// slot for it. Without this a wide-band saw yields octave and twelfth ghosts (f0 x 2, x 3,
+    /// ...) whose upper members are the true series' harmonics 33 and up, which look unshared.
+    fn beyond_cap(&self, i: usize, half_tol: f32) -> bool {
+        let f = self.fr[i];
+        self.out.iter().any(|o| {
+            if f < (MAX_NOTE_HARMONICS as f32 + 0.5) * o.f0_hz {
+                return false; // cheap reject: not above the cap
+            }
+            let hh = (f / o.f0_hz).round();
+            hh > MAX_NOTE_HARMONICS as f32 && abs_cents(f, hh * o.f0_hz) <= half_tol
+        })
+    }
+
     /// Re-judge `accepted[ai]` against the current claims (module header, step 6). Returns the
     /// series with claimed partials dropped or marked shared, and its residual selection key, or
     /// `None` when it no longer qualifies. Claims only grow, so `None` is permanent.
@@ -351,7 +368,7 @@ impl SeriesFinder {
                 continue;
             }
             let i = m as usize - 1;
-            if self.owner[i] == 0 {
+            if self.owner[i] == 0 && !self.beyond_cap(i, half_tol) {
                 count += 1;
                 unshared += 1;
             } else if abs_cents(self.fr[i], h as f32 * s.f0_hz) <= half_tol {
@@ -427,8 +444,10 @@ impl SeriesFinder {
                 if s.shared & (1 << (h - 1)) == 0 {
                     self.owner[i] = idx as u8 + 1;
                     self.owner_h[i] = (h - 1) as u8;
-                } else {
-                    // Mark the series that claimed this partial first as sharing it too.
+                } else if self.owner[i] != 0 {
+                    // Mark the series that claimed this partial first as sharing it too. (No
+                    // owner: the partial is only explained beyond an earlier series' harmonic
+                    // cap, so there is no bit to set there.)
                     let (o, oh) = (self.owner[i] as usize - 1, self.owner_h[i]);
                     self.out[o].shared |= 1 << oh;
                 }

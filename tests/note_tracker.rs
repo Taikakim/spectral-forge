@@ -1,7 +1,12 @@
 //! Per-hop harmonic series finder (note layer, task 11).
 
-use spectral_forge::dsp::note_tracker::{NoteConfig, Series, SeriesFinder, MAX_NOTES, MAX_NOTE_HARMONICS};
-use spectral_forge::dsp::partial_tracker::{Partial, PartialState};
+mod common;
+
+use common::{log_ramp, voice, Wave};
+use spectral_forge::dsp::note_tracker::{
+    Note, NoteConfig, NoteTracker, Series, SeriesFinder, MAX_NOTES, MAX_NOTE_HARMONICS,
+};
+use spectral_forge::dsp::partial_tracker::{Partial, PartialState, PartialTracker, TrackerConfig};
 
 fn partial(id: u32, f: f32, amp: f32) -> Partial {
     Partial {
@@ -198,4 +203,227 @@ fn dense_input_capped() {
     let out = f.find(&many, &NoteConfig::default());
     assert!(out.len() <= MAX_NOTES);
     assert!(f.find(&[], &NoteConfig::default()).is_empty());
+}
+
+// ── NoteTracker (task 12): inputs are the real PartialTracker on synthesised audio ───────────
+
+const N: usize = 2048;
+const SR: f32 = 48_000.0;
+const HOP: usize = N / 4;
+
+/// Per hop: (partials seen by the note tracker, notes it returned).
+struct Run {
+    partials: Vec<Vec<Partial>>,
+    notes: Vec<Vec<Note>>,
+}
+
+fn run_notes(signal: &[f32]) -> Run {
+    run_notes_cfg(signal, &NoteConfig::default())
+}
+
+fn run_notes_cfg(signal: &[f32], ncfg: &NoteConfig) -> Run {
+    let frames = common::stft_frames(signal, N);
+    let mut pt = PartialTracker::new();
+    pt.reset(SR, N);
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, N);
+    let tcfg = TrackerConfig::default();
+    let mut run = Run { partials: Vec::new(), notes: Vec::new() };
+    for fr in &frames {
+        let ps = pt.process_hop(fr, &tcfg).to_vec();
+        let notes = nt.process_hop(&ps, ncfg).to_vec();
+        run.partials.push(ps);
+        run.notes.push(notes);
+    }
+    run
+}
+
+/// Centre time (s) of STFT frame `i`.
+fn centre(i: usize) -> f64 {
+    (i * HOP + N / 2) as f64 / SR as f64
+}
+
+/// First frame whose centre is at or after `t` seconds.
+fn frame_at(t: f64) -> usize {
+    ((t * SR as f64 - (N / 2) as f64) / HOP as f64).ceil().max(0.0) as usize
+}
+
+fn distinct_ids(notes: &[Vec<Note>]) -> Vec<u32> {
+    let mut ids: Vec<u32> = notes.iter().flatten().map(|n| n.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn assert_notes_valid(notes: &[Note]) {
+    assert!(notes.len() <= MAX_NOTES);
+    assert!(notes.windows(2).all(|w| w[0].id < w[1].id), "ids ascending");
+    for n in notes {
+        assert!(n.f0_hz.is_finite() && n.f0_hz > 0.0, "{n:?}");
+        assert!(n.level_db.is_finite() && n.confidence.is_finite(), "{n:?}");
+        assert!((0.0..=1.0).contains(&n.confidence), "{n:?}");
+        assert!(n.profile.iter().all(|p| p.is_finite()), "{n:?}");
+    }
+}
+
+#[test]
+fn portamento_is_one_note() {
+    // Saw A3 (220 Hz) held 0.3 s, glides to C4 (261.63 Hz) in 100 ms (log-linear), held 0.3 s.
+    let sig = voice(SR, 0.7, Wave::Saw, 0.2, |t| log_ramp(t, 0.3, 0.1, 220.0, 261.6256), None);
+    let run = run_notes(&sig);
+    let ids = distinct_ids(&run.notes);
+    eprintln!("portamento ids: {ids:?}");
+    assert_eq!(ids.len(), 1, "ids {ids:?}");
+    // The note is present for the whole span after it exists, and ends on C4.
+    let first = run.notes.iter().position(|n| !n.is_empty()).expect("a note");
+    assert!(first < frame_at(0.3), "note appears by {first}");
+    for (i, ns) in run.notes.iter().enumerate().skip(first) {
+        assert_eq!(ns.len(), 1, "hop {i}: {ns:?}");
+        assert_notes_valid(ns);
+    }
+    let last = run.notes.last().unwrap()[0];
+    assert!(cents(last.f0_hz, 261.6256).abs() < 20.0, "final f0 {}", last.f0_hz);
+}
+
+#[test]
+fn legato_step_is_two_notes() {
+    // Saw A3 (220 Hz) 0.4 s, hard step (phase-continuous, no glide) to E4 (329.63 Hz) 0.4 s.
+    let sig = voice(SR, 0.8, Wave::Saw, 0.2, |t| if t < 0.4 { 220.0 } else { 329.6276 }, None);
+    let run = run_notes(&sig);
+    let ids = distinct_ids(&run.notes);
+    eprintln!("legato ids: {ids:?}");
+    assert_eq!(ids.len(), 2, "ids {ids:?}");
+    // The first id sits near A3, the second near E4.
+    let f_of = |id: u32, i: usize| run.notes[i].iter().find(|n| n.id == id).map(|n| n.f0_hz);
+    assert!(cents(f_of(ids[0], frame_at(0.3)).unwrap(), 220.0).abs() < 20.0);
+    assert!(cents(f_of(ids[1], frame_at(0.7)).unwrap(), 329.6276).abs() < 20.0);
+    run.notes.iter().for_each(|n| assert_notes_valid(n));
+}
+
+#[test]
+fn filter_sweep_keeps_note() {
+    // Saw at A3 for 1 s under a one-pole low-pass swept 500 Hz -> 4 kHz (exponential).
+    let fc = |t: f64| 500.0 * 8.0f64.powf(t / 1.0);
+    let sig = voice(SR, 1.0, Wave::Saw, 0.3, |_| 220.0, Some(&fc));
+    let run = run_notes(&sig);
+    let ids = distinct_ids(&run.notes);
+    eprintln!("filter sweep ids: {ids:?}");
+    assert_eq!(ids.len(), 1, "ids {ids:?}");
+    let first = run.notes.iter().position(|n| !n.is_empty()).expect("a note");
+    assert!(run.notes[first..].iter().all(|n| n.len() == 1), "note present throughout");
+    run.notes.iter().for_each(|n| assert_notes_valid(n));
+}
+
+/// A saw (1/h) gliding up through a square (odd harmonics) gliding down, over `secs` seconds,
+/// between `lo` and `hi` Hz; the f0s cross at the half-way point. Checks that the id of the
+/// rising note before the crossing still belongs to a rising note after it, and likewise for
+/// the falling one.
+fn check_crossing(lo: f64, hi: f64, secs: f64) {
+    let up = move |t: f64| log_ramp(t, 0.0, secs, lo, hi);
+    let down = move |t: f64| log_ramp(t, 0.0, secs, hi, lo);
+    let a = voice(SR, secs as f32, Wave::Saw, 0.15, up, None);
+    let b = voice(SR, secs as f32, Wave::Square, 0.1, down, None);
+    let sig: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+    let run = run_notes(&sig);
+    // The note whose f0 is nearest `f` at hop `i` (within 80 cents), if any.
+    let near = |i: usize, f: f64| -> Option<Note> {
+        run.notes[i]
+            .iter()
+            .filter(|n| cents(n.f0_hz, f as f32).abs() < 80.0)
+            .min_by(|x, y| cents(x.f0_hz, f as f32).abs().total_cmp(&cents(y.f0_hz, f as f32).abs()))
+            .copied()
+    };
+    let f_of = |id: u32, i: usize| run.notes[i].iter().find(|n| n.id == id).map(|n| n.f0_hz);
+    // Before the crossing: the rising note is the one at the saw's f0 (below the square's).
+    let (b1, b2) = (frame_at(0.25 * secs), frame_at(0.35 * secs));
+    let rising = near(b1, up(centre(b1))).expect("saw note before crossing").id;
+    let falling = near(b1, down(centre(b1))).expect("square note before crossing").id;
+    assert_ne!(rising, falling);
+    assert!(f_of(rising, b2).unwrap() > f_of(rising, b1).unwrap(), "rising before");
+    assert!(f_of(falling, b2).unwrap() < f_of(falling, b1).unwrap(), "falling before");
+    // After the crossing the same ids must still go up and down respectively.
+    let (a1, a2) = (frame_at(0.65 * secs), frame_at(0.8 * secs));
+    let (fr1, fr2) = (f_of(rising, a1), f_of(rising, a2));
+    let (ff1, ff2) = (f_of(falling, a1), f_of(falling, a2));
+    eprintln!("crossing {lo}-{hi} Hz {secs} s: rising id {rising} {fr1:?}->{fr2:?}, falling id {falling} {ff1:?}->{ff2:?}");
+    eprintln!("crossing ids: {:?}", distinct_ids(&run.notes));
+    let (fr1, fr2) = (fr1.expect("rising id alive after the crossing"), fr2.expect("rising id alive"));
+    let (ff1, ff2) = (ff1.expect("falling id alive after the crossing"), ff2.expect("falling id alive"));
+    assert!(fr2 > fr1, "rising id keeps rising after the crossing");
+    assert!(ff2 < ff1, "falling id keeps falling after the crossing");
+    run.notes.iter().for_each(|n| assert_notes_valid(n));
+}
+
+#[test]
+fn crossing_voices_keep_ids() {
+    // Mid register: f0s cross at about 566 Hz after 0.5 s.
+    check_crossing(400.0, 800.0, 1.0);
+}
+
+/// Known limit (measured, see the task-12 report): at 150 -> 300 Hz the partial tracker emits
+/// about 200 partials, most of them short-lived junk, the series finder loses the square for
+/// about 15 hops around and after the unison, and the falling voice's id does not survive the
+/// crossing with the default `coast_hops = 2`.
+#[test]
+#[ignore = "known limit: low register crossing, see task-12 report"]
+fn crossing_voices_low_register_known_limit() {
+    check_crossing(150.0, 300.0, 1.0);
+}
+
+#[test]
+fn silence_kills_notes() {
+    // Saw for 0.5 s, then digital silence for 0.5 s.
+    let mut sig = voice(SR, 0.5, Wave::Saw, 0.2, |_| 220.0, None);
+    sig.extend(std::iter::repeat(0.0f32).take(24_000));
+    let run = run_notes(&sig);
+    let cfg = NoteConfig::default();
+    let bound = (cfg.coast_hops + cfg.fade_hops + 2) as usize;
+    let sound_end = frame_at(0.5);
+    assert!(run.notes[sound_end - 2].len() == 1, "note alive while the sound lasts");
+    for ns in &run.notes {
+        assert_notes_valid(ns);
+    }
+    // Hops after the partials disappear: the tracker's partial list is empty from `gone`.
+    let gone = (sound_end..run.partials.len()).find(|&i| run.partials[i].is_empty()).expect("partials end");
+    let dead = (sound_end..run.notes.len()).find(|&i| run.notes[i].is_empty()).expect("notes end");
+    eprintln!("silence: sound ends hop {sound_end}, partials empty from {gone}, notes empty from {dead}, bound {bound}");
+    assert!(dead <= gone + bound, "notes outlive partials by {} hops (bound {bound})", dead as i64 - gone as i64);
+    assert!(run.notes[dead..].iter().all(|n| n.is_empty()), "stays empty");
+}
+
+#[test]
+fn partial_id_zero_is_a_member() {
+    // The partial tracker's first id is 0; members store id + 1 so it is not mistaken for absent.
+    let mut ps = Vec::new();
+    stack(&mut ps, 220.0, 1..=8, 0.1);
+    assert_eq!(ps[0].id, 0);
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, N);
+    let cfg = NoteConfig::default();
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        out = nt.process_hop(&ps, &cfg).to_vec();
+    }
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].members[0], 1, "partial id 0 stored as 1");
+    assert_eq!(out[0].members[7], 8);
+    assert_eq!(out[0].harmonic_count, 8);
+    // Reset clears everything and restarts the ids.
+    nt.reset(SR, N);
+    assert!(nt.process_hop(&[], &cfg).is_empty());
+}
+
+#[test]
+fn dense_input_does_not_overflow_notes() {
+    let mut ps = Vec::new();
+    for i in 0..40 {
+        stack(&mut ps, 70.0 * 1.07f32.powi(i), 1..=6, 0.1);
+    }
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, N);
+    let cfg = NoteConfig::default();
+    for _ in 0..10 {
+        assert_notes_valid(nt.process_hop(&ps, &cfg));
+    }
+    assert!(nt.process_hop(&ps, &cfg).len() <= MAX_NOTES);
 }

@@ -25,6 +25,23 @@ pub struct NoteConfig {
     pub min_harmonics: u32,
     /// A series needs at least this many matched harmonics among h = 1..=4.
     pub min_low_harmonics: u32,
+    /// Linking by pitch: a series may continue a note when its f0 is within this many cents of
+    /// the note's Kalman-predicted f0.
+    pub pitch_gate_cents: f32,
+    /// Linking by timbre: largest mean absolute dB difference over the profile bins present in
+    /// both the series and the note's average profile.
+    pub timbre_max_db: f32,
+    /// Time constant (s) of the note's one-pole average harmonic profile.
+    pub profile_tau_s: f32,
+    /// A series can only start a note when its power sum is within this many dB of the loudest
+    /// series of the same hop. Keeps the low-level series that the partial tracker's glide smear
+    /// builds out of short-lived partials (about -28 dB in the portamento test) from becoming
+    /// notes; existing notes are not affected.
+    pub birth_range_db: f32,
+    /// Hops an unmatched note coasts on its Kalman prediction before it starts dying.
+    pub coast_hops: u32,
+    /// Hops a dying note is still reported (state `Dying`) before it is removed.
+    pub fade_hops: u32,
 }
 
 impl Default for NoteConfig {
@@ -36,6 +53,12 @@ impl Default for NoteConfig {
             f0_max_hz: 5000.0,
             min_harmonics: 3,
             min_low_harmonics: 2,
+            pitch_gate_cents: 150.0,
+            timbre_max_db: 9.0,
+            birth_range_db: 24.0,
+            profile_tau_s: 0.5,
+            coast_hops: 2,
+            fade_hops: 2,
         }
     }
 }
@@ -65,7 +88,11 @@ impl Series {
     };
 }
 
-/// A note: a harmonic series followed over time (design §4.3). Filled by the linker (later task).
+/// Value of an absent harmonic in a note profile (finite on purpose: output must never hold NaN).
+/// Real profile bins are dB relative to the strongest harmonic, clamped to `[-120, 0]`.
+pub const PROFILE_ABSENT_DB: f32 = -200.0;
+
+/// A note: a harmonic series followed over time (design §4.3), produced by `NoteTracker`.
 #[derive(Clone, Copy, Debug)]
 pub struct Note {
     /// Stable for the note's life, per channel.
@@ -76,14 +103,31 @@ pub struct Note {
     pub level_db: f32,
     /// Matched harmonics this hop.
     pub harmonic_count: u8,
-    /// Partial ids, index h-1 (0 = absent).
-    pub members: [u32; 32],
-    /// Averaged harmonic profile, dB rel. strongest.
-    pub profile: [f32; 16],
+    /// Partial ids **plus one** (`Partial::id + 1`), index h-1; 0 = absent. The plus one is
+    /// needed because the partial tracker's ids start at 0. Kept (not zeroed) while the note
+    /// coasts, so the overlay can still find the partials it last used.
+    pub members: [u32; MAX_NOTE_HARMONICS],
+    /// Averaged harmonic profile for h = 1..=16, dB relative to the strongest harmonic;
+    /// `PROFILE_ABSENT_DB` (finite) for a harmonic never seen.
+    pub profile: [f32; NOTE_PROFILE_LEN],
     /// 0..1 from score and age.
     pub confidence: f32,
     /// Hops.
     pub age: u32,
     /// Born / Active / Coasting / Dying, reused.
     pub state: PartialState,
+}
+
+impl Note {
+    pub const EMPTY: Note = Note {
+        id: 0,
+        f0_hz: 0.0,
+        level_db: -120.0,
+        harmonic_count: 0,
+        members: [0; MAX_NOTE_HARMONICS],
+        profile: [PROFILE_ABSENT_DB; NOTE_PROFILE_LEN],
+        confidence: 0.0,
+        age: 0,
+        state: PartialState::Born,
+    };
 }

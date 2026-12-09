@@ -300,3 +300,63 @@ pub fn pulse_arpeggio(sr: f32, secs: f32) -> Vec<f32> {
     }
     out
 }
+
+// ── Note-tracker stimuli ─────────────────────────────────────────────────────────────────────
+
+/// Waveform of `voice`.
+#[derive(Clone, Copy, Debug)]
+pub enum Wave {
+    /// All harmonics, weight `1/k`.
+    Saw,
+    /// Odd harmonics only, weight `1/k`.
+    Square,
+}
+
+/// Log-frequency ramp: `a` before `t0`, `b` after `t0 + dur`, linear in log-frequency between.
+pub fn log_ramp(t: f64, t0: f64, dur: f64, a: f64, b: f64) -> f64 {
+    let x = ((t - t0) / dur).clamp(0.0, 1.0);
+    (a.ln() + (b.ln() - a.ln()) * x).exp()
+}
+
+/// One additive band-limited voice with an arbitrary fundamental trajectory.
+///
+/// - `f_of_t(t)`: fundamental in Hz at time `t` seconds; the phase is accumulated, so glides and
+///   steps are phase-continuous.
+/// - Harmonics below `0.45 * sr` only: saw `-(2/pi) sum sin(2 pi k phi)/k`, square
+///   `(4/pi) sum_odd sin(2 pi k phi)/k`; both scaled by `amp`.
+/// - `fc_of_t`: optional one-pole low-pass cutoff (Hz) per time.
+///
+/// Deterministic; no RNG.
+pub fn voice(
+    sr: f32,
+    secs: f32,
+    wave: Wave,
+    amp: f64,
+    f_of_t: impl Fn(f64) -> f64,
+    fc_of_t: Option<&dyn Fn(f64) -> f64>,
+) -> Vec<f32> {
+    let sr = sr as f64;
+    let len = (secs as f64 * sr).round() as usize;
+    let (mut phase, mut lp) = (0.0f64, 0.0f64);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let t = i as f64 / sr;
+        let f = f_of_t(t);
+        phase = (phase + f / sr).fract();
+        let k_max = ((0.45 * sr / f) as usize).max(1);
+        let mut x = match wave {
+            Wave::Saw => -2.0 / std::f64::consts::PI * harmonic_sum(phase, k_max, |k| 1.0 / k as f64),
+            Wave::Square => {
+                4.0 / std::f64::consts::PI
+                    * harmonic_sum(phase, k_max, |k| if k % 2 == 1 { 1.0 / k as f64 } else { 0.0 })
+            }
+        };
+        if let Some(fc) = fc_of_t {
+            let a = 1.0 - (-std::f64::consts::TAU * fc(t) / sr).exp();
+            lp += a * (x - lp);
+            x = lp;
+        }
+        out.push((amp * x) as f32);
+    }
+    out
+}
