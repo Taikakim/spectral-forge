@@ -195,7 +195,7 @@ display does not clutter (my call).
 
 ### 5.5 Note-name line and trail
 
-- A line at the bottom edge of the curve area, inside it, height `PARTIAL_NOTE_LINE_PX` (about 16,
+- A line at the bottom edge of the curve area, inside it, height `PARTIAL_NOTE_LINE_PX` (about 28,
   scaled): a tick per semitone (taller on C), a label on every C and a coloured block with the note
   name (no octave) on every note with a drawn bar, brightness following `s`. Fixed positions; only
   brightness and colour change.

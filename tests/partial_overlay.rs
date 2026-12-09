@@ -3079,7 +3079,7 @@ mod chord_label {
     const B2: f32 = 123.4708;
 
     fn rect() -> Rect {
-        Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 420.0))
+        Rect::from_min_max(pos2(10.0, 20.0), pos2(1610.0, 420.0))
     }
 
     fn reading(root_pc: u8, quality: Quality) -> ChordReading {

@@ -714,9 +714,10 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_BAR_HIT_MARGIN_PX` | 6.0 px | bar hover reach beyond the core on each side |
 | `PARTIAL_BAR_BRIGHT_MIN` | 0.25 | bar brightness at strength 0 (1.0 at strength 1) |
 | `PARTIAL_BAR_DIM` | 0.25 | alpha multiplier of what a hovered chord does not explain |
-| `PARTIAL_NOTE_LINE_PX` | 16.0 px | height of the note-name line |
+| `PARTIAL_NOTE_LINE_PX` | 28.0 px | height of the note-name line |
+| `PARTIAL_NOTE_FONT_PX` | 16.0 px | font size of the note names and the `C{oct}` labels |
 | `PARTIAL_CHORD_ROW_PX` | 14.0 px | height of the chord row (Harmony layer only) |
-| `PARTIAL_NOTE_BLOCK_HALF_PX` | 6.0 px | half-width of a name block |
+| `PARTIAL_NOTE_BLOCK_HALF_PX` | 11.0 px | half-width of a name block |
 | `PARTIAL_NOTE_TICK_PX` / `PARTIAL_NOTE_TICK_C_PX` | 3.0 / 6.0 px | semitone tick / C tick length |
 | `PARTIAL_NOTE_BLOCK_L` / `PARTIAL_NOTE_BLOCK_C` | 0.55 / 0.12 | OKLCH lightness / chroma of a name block at full strength |
 | `PARTIAL_NOTE_BLOCK_TEXT` | `#EEEEEE` | name text inside a block |

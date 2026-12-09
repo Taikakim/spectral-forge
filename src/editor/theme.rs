@@ -296,12 +296,14 @@ pub const PARTIAL_BAR_BRIGHT_MIN: f32 = 0.25;
 pub const PARTIAL_BAR_DIM: f32 = 0.25;
 /// Notes view note-name line: height (1x px) of the fixed line at the bottom of the curve area
 /// (semitone ticks, `C{oct}` labels, the names of the sounding notes).
-pub const PARTIAL_NOTE_LINE_PX: f32 = 16.0;
+pub const PARTIAL_NOTE_LINE_PX: f32 = 28.0;
+/// Note-name line: font size (1x px) of the note names and the `C{oct}` labels.
+pub const PARTIAL_NOTE_FONT_PX: f32 = 16.0;
 /// Notes view chord row: height (1x px) of the row directly under the note-name line (present
 /// only with the Harmony layer); the chord label is drawn into it.
 pub const PARTIAL_CHORD_ROW_PX: f32 = 14.0;
 /// Note-name line: half-width (1x px) of a sounding note's name block.
-pub const PARTIAL_NOTE_BLOCK_HALF_PX: f32 = 6.0;
+pub const PARTIAL_NOTE_BLOCK_HALF_PX: f32 = 11.0;
 /// Note-name line: length (1x px) of a semitone tick.
 pub const PARTIAL_NOTE_TICK_PX: f32 = 3.0;
 /// Note-name line: length (1x px) of a C tick (also the height the name blocks and C labels start below).

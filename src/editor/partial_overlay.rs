@@ -1630,7 +1630,7 @@ fn paint_note_line(
     let top = layout.line.top();
     let stroke = Stroke::new(th::scaled_stroke(1.0, scale), th::GRID_TEXT);
     let (tick_len, tick_c_len) = (th::scaled(th::PARTIAL_NOTE_TICK_PX, scale), th::scaled(th::PARTIAL_NOTE_TICK_C_PX, scale));
-    let label_font = egui::FontId::proportional(th::scaled(th::FONT_SIZE_TINY, scale));
+    let label_font = egui::FontId::proportional(th::scaled(th::PARTIAL_NOTE_FONT_PX, scale));
     // Octave of the C at tick k: the ticks run over ascending midi, C ticks are the C's.
     let first_c = (MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX).find(|m| m.rem_euclid(12) == 0).unwrap_or(0);
     let mut c_midi = first_c;
