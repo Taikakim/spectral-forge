@@ -83,6 +83,11 @@ impl NoteMemory {
         }
     }
 
+    /// Sample rate of the last `begin_hop`, `None` until the first usable one.
+    pub fn sample_rate(&self) -> Option<f32> {
+        self.config.map(|c| c.0)
+    }
+
     /// Forget everything, including the hop and configuration bookkeeping.
     pub fn clear(&mut self) {
         *self = Self::new();

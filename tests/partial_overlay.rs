@@ -1455,7 +1455,7 @@ mod notes_view {
     };
     use spectral_forge::editor::partial_overlay::{
         calm_seconds, collect_note_primitives, format_note_hover, frame_threshold_db, note_frame_threshold_db,
-        paint_partial_overlay, CalmMarkers, NoteTrail, OverlayGui, PartialsOverlaySettings, TrailHistory,
+        paint_partial_overlay, CalmMarkers, NoteTrail, NotesLayers, OverlayGui, PartialsOverlaySettings, TrailHistory,
     };
     use spectral_forge::params::StereoLink;
     use std::sync::atomic::Ordering::Relaxed;
@@ -1560,7 +1560,7 @@ mod notes_view {
         let (pt, pc) = partial.unwrap_or((&empty.0, &empty.1));
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            paint_partial_overlay(&painter, rect(), pt, pc, notes.0, notes.1, settings, -100.0, 0.0);
+            paint_partial_overlay(&painter, rect(), pt, pc, notes.0, notes.1, &NotesLayers::new(), None, settings, -100.0, 0.0);
         });
         let mut circles = Vec::new();
         let mut lines = 0;
@@ -2019,5 +2019,278 @@ mod note_layers {
         s.source = OverlaySource::Main1 as u8;
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.layers.memory.strength(57), 0.0);
+    }
+}
+
+// ---- Note aurora Task 7: bars from the pitch memory (§5.3) ----
+
+mod aurora_bars {
+    use nih_plug_egui::egui::{self, pos2, Rect, Shape};
+    use spectral_forge::dsp::note_tracker::memory::{freq_of_midi, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN};
+    use spectral_forge::dsp::note_tracker::NoteMemory;
+    use spectral_forge::dsp::partial_tracker::{
+        CompactNote, OverlayNoteFrame, OverlaySource, PartialState,
+    };
+    use spectral_forge::editor::partial_colors::HueMode;
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, collect_aurora_bars, collect_note_primitives, freq_to_x, note_frame_threshold_db,
+        paint_aurora_bars, paint_partial_overlay, AuroraBar, CalmMarkers, NoteTrail, NotesLayers,
+        PartialsOverlaySettings, TrailHistory,
+    };
+
+    const SR: f32 = 48_000.0;
+    const FFT: u32 = 2048;
+    const DB_MIN: f32 = -100.0;
+    const DB_MAX: f32 = 0.0;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0))
+    }
+
+    fn note(id: u32, f0: f32, level: f32) -> CompactNote {
+        CompactNote {
+            id,
+            f0_hz: f0,
+            level_db: level,
+            state: PartialState::Active,
+            ..CompactNote::EMPTY
+        }
+    }
+
+    fn note_frame(hop: u64, notes: &[CompactNote]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = FFT;
+        f.source = OverlaySource::Main0 as u8;
+        f.count = notes.len() as u16;
+        for (i, n) in notes.iter().enumerate() {
+            f.notes[i] = *n;
+        }
+        *f
+    }
+
+    /// Notes fed for `hops` hops, then `gap` empty hops.
+    fn fed(notes: &[CompactNote], hops: u64, gap: u64) -> (NoteTrail, CalmMarkers) {
+        let mut t = NoteTrail::new();
+        let mut cm = CalmMarkers::new();
+        let calm_s = calm_seconds(32, 120.0);
+        for hop in 1..=hops + gap {
+            let f = note_frame(hop, if hop <= hops { notes } else { &[] });
+            t.push(&f);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        }
+        (t, cm)
+    }
+
+    fn mem_with(freq: f32, level: f32, conf: f32, adds: usize) -> NoteMemory {
+        let mut m = NoteMemory::new();
+        for _ in 0..adds {
+            m.add(freq, level, conf, 1.0, 0.05);
+        }
+        m
+    }
+
+    fn bars(mem: &NoteMemory, calm: &CalmMarkers) -> Vec<AuroraBar> {
+        let mut out = Vec::new();
+        collect_aurora_bars(rect(), mem, calm, DB_MIN, DB_MAX, 1.0, &mut out);
+        out
+    }
+
+    #[test]
+    fn bar_for_known_note() {
+        let mem = mem_with(220.0, -20.0, 1.0, 200);
+        let (trail, calm) = fed(&[note(1, 220.0, -20.0)], 30, 0);
+        let b = bars(&mem, &calm);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].midi, 57);
+        let x = freq_to_x(220.0, rect(), SR / 2.0).unwrap();
+        assert!((b[0].x - x).abs() < 0.01, "{} vs {x}", b[0].x);
+        let prim = collect_note_primitives(rect(), &trail, &calm, DB_MIN, DB_MAX, 1.0);
+        assert!((b[0].y_centre - prim.outlines[0].pos.y).abs() < 0.5);
+        assert!(b[0].half_len > 0.0 && b[0].half_len <= rect().height() / 2.0);
+        assert!(b[0].live_cents.is_some());
+    }
+
+    #[test]
+    fn longer_for_louder_and_more_certain() {
+        let calm = fed(&[note(1, 220.0, -20.0)], 30, 0).1;
+        let strong = bars(&mem_with(220.0, -20.0, 1.0, 200), &calm)[0];
+        let weak_strength = bars(&mem_with(220.0, -20.0, 1.0, 12), &calm)[0];
+        let unsure = bars(&mem_with(220.0, -20.0, 0.2, 200), &calm)[0];
+        assert!(strong.half_len > weak_strength.half_len, "{} {}", strong.half_len, weak_strength.half_len);
+        assert!(strong.half_len > unsure.half_len, "{} {}", strong.half_len, unsure.half_len);
+        assert!(strong.brightness > weak_strength.brightness);
+        assert!(strong.strength > weak_strength.strength);
+    }
+
+    #[test]
+    fn no_bar_below_s_min() {
+        let calm = fed(&[note(1, 220.0, -20.0)], 30, 0).1;
+        // 1 add of 0.05 weight-seconds: strength about 0.049 < 0.05.
+        assert!(bars(&mem_with(220.0, -20.0, 1.0, 1), &calm).is_empty());
+        // Silence: nothing in the memory, nothing in the calm; and an empty memory with a calm.
+        assert!(bars(&NoteMemory::new(), &CalmMarkers::new()).is_empty());
+        assert!(bars(&NoteMemory::new(), &calm).is_empty());
+    }
+
+    #[test]
+    fn bar_for_non_live_bin_uses_last_level() {
+        let mem = mem_with(220.0, -20.0, 1.0, 200);
+        let (_, live) = fed(&[note(1, 220.0, -20.0)], 30, 0);
+        let (_, gone) = fed(&[note(1, 220.0, -20.0)], 30, 40);
+        let a = bars(&mem, &live)[0];
+        let b = bars(&mem, &gone);
+        assert_eq!(b.len(), 1);
+        assert!((b[0].x - a.x).abs() < 0.01);
+        assert!(b[0].live_cents.is_none(), "a held note is not live");
+        // The bin's last level (-20 dB) places the bar: the same y as the live bar at -20 dB.
+        assert!((b[0].y_centre - a.y_centre).abs() < 1.0, "{} vs {}", b[0].y_centre, a.y_centre);
+        assert_eq!(b[0].level_db, -20.0);
+        // No calm at all (e.g. after a view switch): the memory alone still draws its bar.
+        let mut m = NoteMemory::new();
+        m.begin_hop(1, SR, FFT);
+        for _ in 0..200 {
+            m.add(220.0, -30.0, 1.0, 1.0, 0.05);
+        }
+        let c = bars(&m, &CalmMarkers::new());
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].level_db, -30.0);
+    }
+
+    #[test]
+    fn off_axis_bins_have_no_bar() {
+        // The lowest and highest remembered semitones are on the axis (20 Hz .. 20 001 Hz).
+        let mut mem = NoteMemory::new();
+        for midi in MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX {
+            for _ in 0..200 {
+                mem.add(freq_of_midi(midi), -30.0, 1.0, 1.0, 0.05);
+            }
+        }
+        for sr in [8_000.0f32, 48_000.0, 96_000.0] {
+            let mut m2 = NoteMemory::new();
+            m2.begin_hop(1, sr, FFT);
+            for midi in MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX {
+                for _ in 0..200 {
+                    m2.add(freq_of_midi(midi), -30.0, 1.0, 1.0, 0.05);
+                }
+            }
+            let b = bars(&m2, &CalmMarkers::new());
+            assert!(!b.is_empty() && b.len() <= 120);
+            for bar in &b {
+                assert!(bar.x >= rect().left() && bar.x <= rect().right());
+                assert!(freq_to_x(freq_of_midi(bar.midi), rect(), (sr / 2.0).max(20_001.0)).is_some());
+            }
+        }
+        assert_eq!(bars(&mem, &CalmMarkers::new()).len(), 0, "no sample rate known: nothing is placed");
+        // Non-finite and off-range input never makes a bar or a panic.
+        let mut bad = NoteMemory::new();
+        for f in [f32::NAN, 0.0, -5.0, 1.0, 1.0e9] {
+            bad.add(f, -20.0, 1.0, 1.0, 0.05);
+        }
+        assert!(bars(&bad, &fed(&[note(1, 220.0, -20.0)], 30, 0).1).is_empty());
+    }
+
+    #[test]
+    fn bars_stay_inside_rect() {
+        let calm = fed(&[note(1, 880.0, 0.0), note(2, 110.0, 6.0)], 30, 0).1;
+        let mut mem = mem_with(880.0, 0.0, 1.0, 400);
+        for _ in 0..400 {
+            mem.add(110.0, 6.0, 1.0, 1.0, 0.05);
+        }
+        let b = bars(&mem, &calm);
+        assert_eq!(b.len(), 2);
+        for bar in &b {
+            assert!(bar.half_len > 0.0);
+            assert!(bar.y_centre - bar.half_len >= rect().top() - 1e-3, "{bar:?}");
+            assert!(bar.y_centre + bar.half_len <= rect().bottom() + 1e-3, "{bar:?}");
+        }
+        // A quiet note near the floor sits low but still inside.
+        let mut quiet = NoteMemory::new();
+        quiet.begin_hop(1, SR, FFT);
+        for _ in 0..200 {
+            quiet.add(220.0, -99.0, 1.0, 1.0, 0.05);
+        }
+        let low = bars(&quiet, &CalmMarkers::new());
+        assert_eq!(low.len(), 1);
+        assert!(low[0].y_centre + low[0].half_len <= rect().bottom() + 1e-3);
+    }
+
+    #[test]
+    fn bar_colour_is_pitch_class_whatever_hue_mode() {
+        // The bars take no hue-mode input at all: the hue is the semitone's pitch-class hue.
+        let calm = fed(&[note(1, 220.0, -20.0), note(2, 261.63, -20.0)], 30, 0).1;
+        let mut mem = mem_with(220.0, -20.0, 1.0, 200);
+        for _ in 0..200 {
+            mem.add(261.63, -20.0, 1.0, 1.0, 0.05);
+        }
+        let b = bars(&mem, &calm);
+        assert_eq!(b.len(), 2);
+        for bar in &b {
+            let want = HueMode::PitchClass.hue(0, freq_of_midi(bar.midi));
+            assert!((bar.hue_deg - want).abs() < 1e-3, "{} vs {want}", bar.hue_deg);
+        }
+        assert!((b[0].hue_deg - b[1].hue_deg).abs() > 1.0, "different pitch classes differ");
+    }
+
+    fn mesh_count(bars: &[AuroraBar]) -> (usize, usize) {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_aurora_bars(&painter, bars, rect(), DB_MIN, DB_MAX, 1.0, None);
+        });
+        let mut meshes = 0;
+        let mut verts = 0;
+        for cs in &out.shapes {
+            if let Shape::Mesh(m) = &cs.shape {
+                meshes += 1;
+                verts += m.vertices.len();
+                assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+            }
+        }
+        (meshes, verts)
+    }
+
+    #[test]
+    fn paint_aurora_bars_builds_meshes_without_panic() {
+        let calm = fed(&[note(1, 220.0, -20.0)], 30, 0).1;
+        let one = bars(&mem_with(220.0, -20.0, 1.0, 200), &calm);
+        assert_eq!(mesh_count(&[]), (0, 0));
+        let (m1, v1) = mesh_count(&one);
+        assert_eq!(m1, 1);
+        assert!(v1 > 50);
+        let many: Vec<AuroraBar> = (0..120).map(|i| AuroraBar { midi: 16 + i, ..one[0] }).collect();
+        assert_eq!(mesh_count(&many).0, 120);
+        // Degenerate bars (zero length, NaN) do not panic.
+        let mut weird = one[0];
+        weird.half_len = 0.0;
+        let mut nan = one[0];
+        nan.y_centre = f32::NAN;
+        let _ = mesh_count(&[weird, nan]);
+    }
+
+    #[test]
+    fn bars_are_painted_first_and_only_when_enabled() {
+        let calm = fed(&[note(1, 220.0, -20.0)], 30, 0);
+        let mut layers = NotesLayers::new();
+        layers.memory = mem_with(220.0, -20.0, 1.0, 200);
+        let run = |show_bars: bool| {
+            let s = PartialsOverlaySettings { enabled: true, view: 1, show_bars, ..Default::default() };
+            let ctx = egui::Context::default();
+            let empty = (TrailHistory::new(), CalmMarkers::new());
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_partial_overlay(
+                    &painter, rect(), &empty.0, &empty.1, &calm.0, &calm.1, &layers, None, &s, DB_MIN, DB_MAX,
+                );
+            });
+            out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>()
+        };
+        let on = run(true);
+        let off = run(false);
+        assert!(matches!(on[0], Shape::Mesh(_)), "bars come first");
+        assert_eq!(on.iter().filter(|s| matches!(s, Shape::Mesh(_))).count(), 1);
+        assert_eq!(off.iter().filter(|s| matches!(s, Shape::Mesh(_))).count(), 0);
+        assert!(on.len() > off.len() && on[1..].len() == off.len());
     }
 }

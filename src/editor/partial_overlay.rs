@@ -15,6 +15,7 @@ use super::spectrum_display::db_y;
 use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::harmony::CHORD_MIN_STRENGTH;
+use crate::dsp::note_tracker::memory::{freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MIN};
 use crate::dsp::note_tracker::{
     estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, NoteMemory, MAX_NOTES,
 };
@@ -1064,8 +1065,10 @@ pub fn hit_test_note(cursor: Pos2, markers: &[(Pos2, CompactNote)], radius: f32)
 ///
 /// Partials: the trail strip (bottom `PARTIAL_TRAIL_FRAC` of `rect`) and one outline marker per
 /// drawn (Calm-filtered, possibly held and fading) track of `markers`. Notes: the note trail,
-/// one outline per drawn note and a dot per member partial of each live note (§10.8). Draws no
-/// background, border or axis. UI spec §10.1-§10.3, §10.8.
+/// one outline per drawn note and a dot per member partial of each live note (§10.8), over the
+/// aurora bars of the pitch memory in `layers` (when `settings.show_bars`). `cursor` is the
+/// pointer position (for the hover highlight of later layers). Draws no background, border or
+/// axis. UI spec §10.1-§10.3, §10.8.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 pub fn paint_partial_overlay(
@@ -1075,12 +1078,14 @@ pub fn paint_partial_overlay(
     markers: &CalmMarkers,
     note_trail: &NoteTrail,
     note_calm: &CalmMarkers,
+    layers: &NotesLayers,
+    cursor: Option<Pos2>,
     settings: &PartialsOverlaySettings,
     db_min: f32,
     db_max: f32,
 ) {
     if settings.view == 1 {
-        paint_notes_view(painter, rect, note_trail, note_calm, settings, db_min, db_max);
+        paint_notes_view(painter, rect, note_trail, note_calm, layers, cursor, settings, db_min, db_max);
     } else {
         paint_partials_view(painter, rect, trail, markers, settings, db_min, db_max);
     }
@@ -1206,7 +1211,176 @@ pub fn collect_note_primitives(
     out
 }
 
-/// The Notes view (UI spec §10.8): the note trail, member dots, then note outlines, all in the
+// ─── Aurora bars (pitch memory) ──────────────────────────────────────────────
+
+/// One aurora bar: a vertical, soft-edged bar at a semitone's x, centred on the y of the
+/// semitone's (smoothed) pitch and level.
+#[derive(Clone, Copy, Debug)]
+pub struct AuroraBar {
+    /// The semitone (MIDI note number).
+    pub midi: i32,
+    /// Semitone centre x.
+    pub x: f32,
+    /// Vertical centre: the y of the live note's smoothed (f0, level), else of the bin's last level.
+    pub y_centre: f32,
+    /// Half the bar's length, capped so the bar stays inside the rect.
+    pub half_len: f32,
+    /// Memory strength of the semitone, 0..1.
+    pub strength: f32,
+    /// Display brightness, `PARTIAL_BAR_BRIGHT_MIN..=1`.
+    pub brightness: f32,
+    /// Cents of the live note's smoothed f0 from the semitone centre; `None` when no live note.
+    pub live_cents: Option<f32>,
+    /// Pitch-class hue of the semitone in degrees.
+    pub hue_deg: f32,
+    /// Level (dBFS) behind the bar's y and colour.
+    pub level_db: f32,
+}
+
+/// Fills `out` (cleared first) with one bar per semitone of `memory` whose strength exceeds
+/// `PARTIAL_BAR_S_MIN` and whose frequency is on the axis (`freq_to_x`; the sample rate comes
+/// from `calm`, else from the memory). Bars are placed at the semitone centre; the y is that of
+/// the live note's smoothed (f0, level) when a live note of `calm` maps to the semitone, else of
+/// the bin's last level (`point_pos`, so a level below `db_min` omits the bar). The half-length
+/// is `rect.height() * (L0 + L1 * strength) * (0.5 + 0.5 * conf)`, capped to the rect. At most
+/// `MEMORY_BINS` (120) bars.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_aurora_bars(
+    rect: Rect,
+    memory: &NoteMemory,
+    calm: &CalmMarkers,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+    out: &mut Vec<AuroraBar>,
+) {
+    out.clear();
+    let Some(sr) = calm.sample_rate().or_else(|| memory.sample_rate()) else { return };
+    let inner = db_inner_rect(rect, scale);
+    let axis_max = axis_max_hz(sr);
+    // Live notes by semitone: (smoothed f0, smoothed level).
+    let mut live = [None::<(f32, f32)>; MEMORY_BINS];
+    for d in calm.visible_notes().filter(|d| d.live) {
+        if let Some(m) = midi_of_freq(d.note.f0_hz) {
+            live[(m - MEMORY_MIDI_MIN) as usize] = Some((d.note.f0_hz, d.note.level_db));
+        }
+    }
+    for i in 0..MEMORY_BINS {
+        let midi = MEMORY_MIDI_MIN + i as i32;
+        let strength = memory.strength(midi);
+        if !(strength > th::PARTIAL_BAR_S_MIN) {
+            continue;
+        }
+        let Some(bin) = memory.bin(midi) else { continue };
+        let centre_hz = freq_of_midi(midi);
+        let (pos_hz, level_db, live_cents) = match live[i] {
+            Some((f0, level)) => (f0, level, Some(1200.0 * (f0 / centre_hz).log2())),
+            None => (centre_hz, bin.level_db, None),
+        };
+        let Some(x) = freq_to_x(centre_hz, rect, axis_max) else { continue };
+        let Some(p) = point_pos(pos_hz, level_db, rect, inner, axis_max, db_min, db_max) else { continue };
+        let y_centre = p.y.clamp(rect.top(), rect.bottom());
+        let conf = if bin.conf.is_finite() { bin.conf.clamp(0.0, 1.0) } else { 0.0 };
+        let want = rect.height() * (th::PARTIAL_BAR_L0 + th::PARTIAL_BAR_L1 * strength) * (0.5 + 0.5 * conf);
+        let half_len = want.min(y_centre - rect.top()).min(rect.bottom() - y_centre).max(0.0);
+        out.push(AuroraBar {
+            midi,
+            x,
+            y_centre,
+            half_len,
+            strength,
+            brightness: th::PARTIAL_BAR_BRIGHT_MIN + (1.0 - th::PARTIAL_BAR_BRIGHT_MIN) * strength,
+            live_cents,
+            hue_deg: HueMode::PitchClass.hue(0, centre_hz),
+            level_db,
+        });
+    }
+}
+
+/// Mesh grid of one aurora bar: vertex columns across the width, vertex rows along the length.
+const BAR_COLS: usize = 9;
+const BAR_ROWS: usize = 12;
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Horizontal weight at `u` = how far into the falloff (0 at the core edge, 1 at its end):
+/// Gaussian-like, exactly 0 at `u = 1`.
+fn bar_falloff(u: f32) -> f32 {
+    let g = |u: f32| (-4.5 * u * u).exp();
+    let edge = g(1.0);
+    ((g(u.clamp(0.0, 1.0)) - edge) / (1.0 - edge)).max(0.0)
+}
+
+/// Paints `bars` as one `egui::Mesh` each, clipped to `rect`: a grid with per-vertex alpha, a
+/// smoothstep from 0 at the tips to full at the centre along the length, a flat core of
+/// `PARTIAL_BAR_CORE_PX` then a Gaussian-like falloff over `PARTIAL_BAR_FALLOFF_PX` across,
+/// narrowing toward the tips (soft rounded ends). The colour is the overlay colour of the bar's
+/// level with the bar's pitch-class hue; alpha is the overlay alpha times the bar's brightness.
+/// `dim` (indexed by `midi.rem_euclid(12)`) multiplies the alpha by `PARTIAL_BAR_DIM` for classes
+/// that are `false`. Draws no background, border or axis.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn paint_aurora_bars(
+    painter: &Painter,
+    bars: &[AuroraBar],
+    rect: Rect,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+    dim: Option<&[bool; 12]>,
+) {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let core = th::scaled(th::PARTIAL_BAR_CORE_PX, scale);
+    let fall = th::scaled(th::PARTIAL_BAR_FALLOFF_PX, scale);
+    // Column offsets in units of the full half-width: core edge, then Gaussian samples.
+    let cols: [f32; BAR_COLS] = {
+        let w = core + fall;
+        let at = |f: f32| (core + fall * f) / w;
+        [-1.0, -at(0.6), -at(0.3), -core / w, 0.0, core / w, at(0.3), at(0.6), 1.0]
+    };
+    for bar in bars {
+        if !(bar.x.is_finite() && bar.y_centre.is_finite() && bar.half_len.is_finite() && bar.half_len > 0.0) {
+            continue;
+        }
+        let base = partial_color(bar.level_db, db_min, db_max, bar.hue_deg, 1.0);
+        let [r, g, b, a0] = base.to_srgba_unmultiplied();
+        let dimmed = dim.map_or(false, |d| !d[bar.midi.rem_euclid(12) as usize]);
+        let peak = (a0 as f32 / 255.0) * bar.brightness.clamp(0.0, 1.0) * if dimmed { th::PARTIAL_BAR_DIM } else { 1.0 };
+        let mut mesh = egui::Mesh::default();
+        mesh.reserve_vertices(BAR_COLS * BAR_ROWS);
+        mesh.reserve_triangles((BAR_COLS - 1) * (BAR_ROWS - 1) * 2);
+        for row in 0..BAR_ROWS {
+            let t = -1.0 + 2.0 * row as f32 / (BAR_ROWS - 1) as f32;
+            let v = t.abs();
+            let along = smoothstep01(1.0 - v);
+            let narrow = (1.0 - v * v).max(0.0).sqrt();
+            let y = bar.y_centre + t * bar.half_len;
+            for &c in cols.iter() {
+                let dx = c * (core + fall) * narrow;
+                let u = if c.abs() * (core + fall) <= core { 0.0 } else { (c.abs() * (core + fall) - core) / fall };
+                let alpha = peak * along * bar_falloff(u);
+                let col = egui::Color32::from_rgba_unmultiplied(r, g, b, (alpha * 255.0).round().clamp(0.0, 255.0) as u8);
+                mesh.colored_vertex(pos2(bar.x + dx, y), col);
+            }
+        }
+        for row in 0..BAR_ROWS - 1 {
+            for col in 0..BAR_COLS - 1 {
+                let i = (row * BAR_COLS + col) as u32;
+                let j = i + BAR_COLS as u32;
+                mesh.add_triangle(i, i + 1, j);
+                mesh.add_triangle(i + 1, j + 1, j);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, then note outlines, all in the
 /// note's colour (hue by note id or by f0 pitch class, lightness / chroma from the note's level).
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
@@ -1215,12 +1389,20 @@ fn paint_notes_view(
     rect: Rect,
     trail: &NoteTrail,
     calm: &CalmMarkers,
+    layers: &NotesLayers,
+    _cursor: Option<Pos2>,
     settings: &PartialsOverlaySettings,
     db_min: f32,
     db_max: f32,
 ) {
     let scale = painter.ctx().pixels_per_point();
     let hue = settings.hue();
+    // Bars first: under the trail, the member dots and the outlines. The one call site.
+    if settings.show_bars {
+        let mut bars = Vec::with_capacity(MEMORY_BINS);
+        collect_aurora_bars(rect, &layers.memory, calm, db_min, db_max, scale, &mut bars);
+        paint_aurora_bars(painter, &bars, rect, db_min, db_max, scale, None);
+    }
     let prim = collect_note_primitives(rect, trail, calm, db_min, db_max, scale);
     let style = TrailStyle::new(rect, scale);
     for seg in &prim.trail {

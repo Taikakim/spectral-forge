@@ -516,6 +516,7 @@ pub fn create_editor(
                         crate::editor::partial_overlay::paint_partial_overlay(
                             ui.painter(), curve_rect, &overlay_gui.trail, &overlay_gui.calm,
                             &overlay_gui.note_trail, &overlay_gui.note_calm,
+                            &overlay_gui.layers, ui.input(|i| i.pointer.hover_pos()),
                             &ov_settings, db_min, db_max,
                         );
                     }

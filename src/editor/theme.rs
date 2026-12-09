@@ -277,6 +277,20 @@ pub const PARTIAL_CALM_TAKEOVER_CENTS: f32 = 50.0;
 pub const PARTIAL_NOTE_FADE_S: f32 = 2.0;
 /// Notes view: a faded note taken over by a new id relights to full alpha over this many seconds.
 pub const PARTIAL_NOTE_RELIGHT_S: f32 = 0.15;
+/// Aurora bars (Notes view pitch memory): a semitone's memory strength at or below this draws no bar.
+pub const PARTIAL_BAR_S_MIN: f32 = 0.05;
+/// Aurora bar half-length at strength 0, as a fraction of the rect height.
+pub const PARTIAL_BAR_L0: f32 = 0.05;
+/// Aurora bar half-length gained at strength 1, as a fraction of the rect height.
+pub const PARTIAL_BAR_L1: f32 = 0.34;
+/// Half-width (1x px) of an aurora bar's full-opacity core: the note marker radius.
+pub const PARTIAL_BAR_CORE_PX: f32 = 5.0;
+/// Width (1x px) of the soft horizontal falloff on each side of an aurora bar's core.
+pub const PARTIAL_BAR_FALLOFF_PX: f32 = 12.0;
+/// Aurora bar brightness at strength 0 (1.0 at strength 1).
+pub const PARTIAL_BAR_BRIGHT_MIN: f32 = 0.25;
+/// Alpha multiplier of an aurora bar whose pitch class is dimmed.
+pub const PARTIAL_BAR_DIM: f32 = 0.25;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
 pub const PARTIAL_L_MIN:         f32 = 0.45;
 /// OKLCH lightness at the loudest level. UI spec §10.3 / §10.6.
