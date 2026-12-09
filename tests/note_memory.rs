@@ -476,3 +476,89 @@ fn name_and_suffix_table() {
     assert_eq!(root.name(), "Am7");
     assert_eq!(reading(1, Quality::Dom7).name(), "C#7");
 }
+
+// ---- Fix round 1: stale slash bass, dyads and ties ----
+
+use spectral_forge::dsp::note_tracker::harmony::TIE_MARGIN;
+
+#[test]
+fn stabilizer_shows_a_bass_change_after_the_dwell() {
+    let tri = hist_of(&[(PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    let c_over_e = rank_chords(&tri, Some(PC_E as u8));
+    let c_root = rank_chords(&tri, Some(PC_C as u8));
+    assert_eq!(c_over_e.best().unwrap().name(), "C/E");
+    let mut st = ChordStabilizer::new();
+    st.update(0.2, &c_over_e);
+    assert_eq!(st.update(0.1, &c_over_e).best().unwrap().name(), "C/E");
+    // The bass moves to C: the old label holds until the new one has led for the dwell.
+    assert_eq!(st.update(0.1, &c_root).best().unwrap().name(), "C/E");
+    assert_eq!(st.update(0.1, &c_root).best().unwrap().name(), "C/E");
+    assert_eq!(st.update(0.1, &c_root).best().unwrap().name(), "C");
+    // And back to an inversion.
+    assert_eq!(st.update(0.1, &c_over_e).best().unwrap().name(), "C");
+    assert_eq!(st.update(0.25, &c_over_e).best().unwrap().name(), "C/E");
+}
+
+#[test]
+fn stabilizer_refreshes_scores_and_alternatives_while_key_unchanged() {
+    let mut st = ChordStabilizer::new();
+    let first = ChordReadings {
+        list: [
+            Some(ChordReading { root_pc: 9, quality: Quality::Min7, bass_pc: Some(9), score: 1.1 }),
+            None,
+            None,
+        ],
+    };
+    st.update(0.3, &first);
+    assert_eq!(st.update(0.0, &first).best().unwrap().score, 1.1);
+    let newer = ChordReadings {
+        list: [
+            Some(ChordReading { root_pc: 9, quality: Quality::Min7, bass_pc: Some(9), score: 0.9 }),
+            Some(reading(0, Quality::Maj)),
+            None,
+        ],
+    };
+    let shown = *st.update(0.01, &newer);
+    assert_eq!(shown.best().unwrap().score, 0.9);
+    assert_eq!(shown.list[1].unwrap().name(), "C");
+}
+
+#[test]
+fn dyad_with_a_third_never_reads_as_aug() {
+    let s = hist_of(&[(PC_C, 1.0), (PC_E, 1.0)]);
+    let r = rank_chords(&s, Some(PC_E as u8));
+    assert!(r.list.iter().flatten().all(|c| c.quality != Quality::Aug), "{r:?}");
+    assert!(r.is_empty(), "{r:?}");
+    // With the root in the bass the major third is a fair C.
+    assert_eq!(rank_chords(&s, Some(PC_C as u8)).best().unwrap().name(), "C");
+}
+
+#[test]
+fn bare_power_chord_is_unsure() {
+    let s = hist_of(&[(PC_C, 1.0), (PC_G, 1.0)]);
+    assert!(rank_chords(&s, Some(PC_C as u8)).is_empty());
+    assert!(rank_chords(&s, None).is_empty());
+}
+
+#[test]
+fn near_tie_between_top_two_is_empty_and_clear_lead_is_not() {
+    assert_eq!(TIE_MARGIN, 0.03);
+    // A C E G: Am7 leads Am clearly.
+    let s = hist_of(&[(PC_A, 1.0), (PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    let r = rank_chords(&s, Some(PC_A as u8));
+    let (a, b) = (r.list[0].unwrap(), r.list[1].unwrap());
+    assert!(a.score - b.score >= TIE_MARGIN);
+}
+
+#[test]
+fn unambiguous_sets_still_read() {
+    // Em7: E G B D with bass E.
+    let em7 = hist_of(&[(PC_E, 1.0), (PC_G, 1.0), (PC_B, 1.0), (PC_D, 1.0)]);
+    assert_eq!(rank_chords(&em7, Some(PC_E as u8)).best().unwrap().name(), "Em7");
+    // G7: G B D F.
+    let g7 = hist_of(&[(PC_G, 1.0), (PC_B, 1.0), (PC_D, 1.0), (5, 1.0)]);
+    assert_eq!(rank_chords(&g7, Some(PC_G as u8)).best().unwrap().name(), "G7");
+    // A minor triad, root bass, and Asus4 (A D E) with three tones sounding.
+    let sus = hist_of(&[(PC_A, 1.0), (PC_D, 1.0), (PC_E, 1.0)]);
+    assert_eq!(rank_chords(&sus, Some(PC_A as u8)).best().unwrap().name(), "Asus4");
+}

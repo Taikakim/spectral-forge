@@ -122,6 +122,11 @@ const MISSING_WEIGHT: f32 = 0.6;
 const BASS_ROOT_BONUS: f32 = 0.1;
 /// More sounding pitch classes than this is a cluster, not a chord.
 const MAX_CHORD_CLASSES: usize = 8;
+/// If the two best readings score within this of each other the result is "unsure" (empty): an
+/// exact or near tie is not evidence for either chord.
+pub const TIE_MARGIN: f32 = 0.03;
+/// Qualities other than `Maj` and `Min` need at least this many chord tones actually sounding.
+const MIN_PRESENT_TONES_OTHER: usize = 3;
 /// Slack on the dwell comparison so that 3 x 0.1 s (f32) still reaches 0.3 s.
 const DWELL_EPS: f32 = 1e-4;
 
@@ -198,15 +203,19 @@ pub struct ChordReading {
 }
 
 impl ChordReading {
+    /// The bass pitch class when it is a chord tone other than the root (the slash bass shown in
+    /// [`name`](Self::name)), else `None`.
+    pub fn slash_pc(&self) -> Option<u8> {
+        let b = self.bass_pc? % 12;
+        (b != self.root_pc % 12 && self.tone_pcs()[b as usize]).then_some(b)
+    }
+
     /// `"Am7"`, `"C"`, and `"Am7/C"` when the bass is a chord tone other than the root.
     pub fn name(&self) -> String {
         let mut s = format!("{}{}", PC_NAMES[(self.root_pc % 12) as usize], self.quality.suffix());
-        if let Some(b) = self.bass_pc {
-            let b = b % 12;
-            if b != self.root_pc % 12 && self.tone_pcs()[b as usize] {
-                s.push('/');
-                s.push_str(PC_NAMES[b as usize]);
-            }
+        if let Some(b) = self.slash_pc() {
+            s.push('/');
+            s.push_str(PC_NAMES[b as usize]);
         }
         s
     }
@@ -254,8 +263,16 @@ impl ChordReadings {
 /// dyad reads as a chord only when its root is the bass (0.667 - 0.2 + 0.1 for a C-E major
 /// third), and an added weak tone lowers the score a little without removing the reading.
 ///
-/// Readings below [`CHORD_SCORE_FLOOR`] are dropped and the best three kept, best first; exact
-/// ties keep the (root, quality) enumeration order. Returns none for fewer than two or more than
+/// Readings below [`CHORD_SCORE_FLOOR`] are dropped and the best three kept, best first (a score
+/// tie keeps the (root, quality) enumeration order). Two rules keep it from guessing:
+///
+/// 1. A reading whose chord has fewer than three sounding tones is allowed only for
+///    `Quality::Maj` and `Quality::Min`; dim, aug, sus2, sus4 and the sevenths need three.
+/// 2. If the two best readings score within [`TIE_MARGIN`] of each other the result is empty
+///    (unsure shows nothing rather than a wrong chord): a bare power chord C-G is a tie between
+///    C and Cm, so it shows nothing.
+///
+/// Returns none for fewer than two or more than
 /// eight sounding pitch classes (classes with positive strength), and for non-finite input.
 /// Callers pass strengths already thresholded by [`CHORD_MIN_STRENGTH`].
 pub fn rank_chords(strengths: &[f32; 12], bass_pc: Option<u8>) -> ChordReadings {
@@ -281,10 +298,19 @@ pub fn rank_chords(strengths: &[f32; 12], bass_pc: Option<u8>) -> ChordReadings 
             let tones = reading.tone_pcs();
             let k = quality.intervals().len() as f32;
             let mut in_chord = 0.0f32;
+            let mut present = 0usize;
             for pc in 0..12 {
                 if tones[pc] {
                     in_chord += u[pc];
+                    if u[pc] > 0.0 {
+                        present += 1;
+                    }
                 }
+            }
+            if present < MIN_PRESENT_TONES_OTHER
+                && !matches!(quality, Quality::Maj | Quality::Min)
+            {
+                continue;
             }
             let mean_present = in_chord / k;
             let mean_missing = (k - in_chord) / k;
@@ -313,19 +339,26 @@ pub fn rank_chords(strengths: &[f32; 12], bass_pc: Option<u8>) -> ChordReadings 
             }
         }
     }
+    if let (Some(a), Some(b)) = (top[0], top[1]) {
+        if a.score - b.score < TIE_MARGIN {
+            return ChordReadings::default();
+        }
+    }
     ChordReadings { list: top }
 }
 
-type ChordKey = Option<(u8, Quality)>;
+/// What the stabiliser dwells on: the best chord's root, quality and slash bass.
+type ChordKey = Option<(u8, Quality, Option<u8>)>;
 
 fn key_of(r: &ChordReadings) -> ChordKey {
-    r.best().map(|c| (c.root_pc, c.quality))
+    r.best().map(|c| (c.root_pc, c.quality, c.slash_pc()))
 }
 
 /// Debounces the chord label: the shown readings switch to a new best `(root_pc, quality)` only
 /// after it has led for [`CHORD_DWELL_S`] in a row; an empty candidate clears them after the same
-/// dwell. While the best chord is unchanged the shown readings are held as they were (the
-/// slash bass and alternatives do not flicker).
+/// dwell. The dwell key is the best chord's `(root_pc, quality, slash bass)`, so an inversion
+/// change is debounced like a chord change. While the key is unchanged the shown readings
+/// follow the newest candidate (scores and alternatives refresh without a dwell).
 #[derive(Clone, Debug, Default)]
 pub struct ChordStabilizer {
     shown: ChordReadings,
@@ -349,6 +382,7 @@ impl ChordStabilizer {
         let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
         let key = key_of(candidate);
         if key == key_of(&self.shown) {
+            self.shown = *candidate;
             self.pending = None;
             self.pending_s = 0.0;
             return &self.shown;
