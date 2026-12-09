@@ -14,7 +14,10 @@ use super::partial_colors::{partial_color, HueMode};
 use super::spectrum_display::db_y;
 use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
-use crate::dsp::note_tracker::MAX_NOTES;
+use crate::dsp::note_tracker::harmony::CHORD_MIN_STRENGTH;
+use crate::dsp::note_tracker::{
+    estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, NoteMemory, MAX_NOTES,
+};
 use crate::dsp::partial_tracker::{
     note_tol_from_live, CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource,
     PartialState, TrackerConfig, MAX_TRACKS,
@@ -26,7 +29,9 @@ use crate::params::StereoLink;
 /// Overlay toggle, hue, source and dev tune values, saved with the editor state under
 /// `"partials_overlay"` (UI spec §10.5). Not host parameters. Missing fields (and a
 /// missing key in old saves) fall back to the defaults: overlay off, threshold -60 dB,
-/// gate 3 %, coast 2 hops, Mono sidechain.
+/// gate 3 %, coast 2 hops, Mono sidechain. The Notes view layers default to bars on
+/// (`show_bars`), note-name line on (`show_note_line`) and harmony readout off
+/// (`show_harmony`); a save from before they existed loads those defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PartialsOverlaySettings {
@@ -61,6 +66,12 @@ pub struct PartialsOverlaySettings {
     /// Notes view `Note tol`: how close (cents) a partial must be to a harmonic of a note's
     /// f0 to count as a member. 10..=60, default 30. A missing field loads as 30.
     pub note_tol_cents: f32,
+    /// Notes view layer: the pitch-memory bars (the aurora). A missing field loads as true.
+    pub show_bars: bool,
+    /// Notes view layer: the note-name line. A missing field loads as true.
+    pub show_note_line: bool,
+    /// Notes view layer: the chord label and key readout. A missing field loads as false.
+    pub show_harmony: bool,
 }
 
 /// Serde helper: a saved `view` other than 0 / 1 loads as 0 (Partials).
@@ -84,6 +95,9 @@ impl Default for PartialsOverlaySettings {
             pruning: d.pruning as u8,
             view: 0,
             note_tol_cents: crate::dsp::note_tracker::NoteConfig::default().tol_cents,
+            show_bars: true,
+            show_note_line: true,
+            show_harmony: false,
         }
     }
 }
@@ -1427,6 +1441,70 @@ fn paint_dashed_segment(painter: &Painter, p0: Pos2, p1: Pos2, origin_y: f32, on
     }
 }
 
+// ─── Note layers (pitch memory, key, chord) ─────────────────────────────────
+
+/// GUI-side state behind the Notes view layers: the decaying pitch memory and the shown key and
+/// chord readings derived from it. Fed from the Calm-smoothed note frames by
+/// `feed_note_memory`; lives in `OverlayGui` and survives a view switch (the memory keeps
+/// ageing by wall clock while no note frames arrive), but a reset clears it.
+pub struct NotesLayers {
+    pub memory: NoteMemory,
+    pub stabilizer: ChordStabilizer,
+    /// The shown key estimate (`None` until the memory holds enough evidence).
+    pub key: Option<KeyGuess>,
+    /// The shown (stabilised) chord readings.
+    pub chord: ChordReadings,
+}
+
+impl Default for NotesLayers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NotesLayers {
+    pub fn new() -> Self {
+        Self {
+            memory: NoteMemory::new(),
+            stabilizer: ChordStabilizer::new(),
+            key: None,
+            chord: ChordReadings::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.memory.clear();
+        self.stabilizer.reset();
+        self.key = None;
+        self.chord = ChordReadings::default();
+    }
+}
+
+/// Feeds the pitch memory from the note Calm after `calm.push_notes(..)` of the frame at
+/// `frame_hop`: starts the hop (`begin_hop` ages the memory, clears it on a sample-rate or FFT
+/// size change) and credits every live (not held or fading) note at its Calm-smoothed pitch,
+/// with the evidence weight `calm_weight(level - threshold_db)`. `threshold_db` is
+/// `note_frame_threshold_db` of the frame. Returns the hop duration in seconds (0.0 for an
+/// unusable sample rate or FFT size).
+pub fn feed_note_memory(
+    calm: &CalmMarkers,
+    frame_hop: u64,
+    sample_rate: f32,
+    fft_size: u32,
+    threshold_db: f32,
+    mem: &mut NoteMemory,
+) -> f32 {
+    let dt = mem.begin_hop(frame_hop, sample_rate, fft_size);
+    for d in calm.visible_notes().filter(|d| d.live) {
+        let n = d.note;
+        mem.add(n.f0_hz, n.level_db, n.confidence, calm_weight(n.level_db - threshold_db), dt);
+    }
+    dt
+}
+
+/// Note frames between two recomputations of the key and chord readings.
+const LAYER_ESTIMATE_EVERY: u8 = 4;
+
 // ─── Editor-side state and controls ─────────────────────────────────────────
 
 /// Per-editor overlay state (the egui editor's user state). Holds the trail, the reusable
@@ -1447,6 +1525,15 @@ pub struct OverlayGui {
     markers: Vec<(Pos2, CompactPartial)>,
     /// Host tempo as of the last `update`, for the Calm label in the Tune panel.
     host_bpm: f32,
+    /// Notes view layers state (pitch memory, key, chord); see `NotesLayers`.
+    pub layers: NotesLayers,
+    /// Wall-clock time of the previous `update`, for ageing the memory while no note frame
+    /// is fed.
+    last_update: Option<std::time::Instant>,
+    /// Note frames fed since the key / chord readings were last recomputed, and the hop time
+    /// they cover.
+    est_frames: u8,
+    est_dt: f32,
     was_enabled: bool,
     just_opened: bool,
     /// (source, sidechain mode for SC sources, stereo mode): a change clears the trail.
@@ -1476,6 +1563,10 @@ impl OverlayGui {
             last_kind: None,
             markers: Vec::with_capacity(MAX_TRACKS),
             host_bpm: 0.0,
+            layers: NotesLayers::new(),
+            last_update: None,
+            est_frames: 0,
+            est_dt: 0.0,
             was_enabled: false,
             just_opened: true,
             last_key: None,
@@ -1507,7 +1598,15 @@ impl OverlayGui {
     /// is normalised to Mono, matching what the audio side does with it. The ring carries
     /// partial or note frames (the overlay view); when the kind of the kept items changes, the
     /// partial and the note trail and Calm are all cleared before the new kind starts.
+    ///
+    /// Note frames also feed `layers` (pitch memory, then key and chord every 4th note frame).
+    /// A reset clears `layers`; a view switch does not. Whenever a call feeds no note frame
+    /// (Partials view, overlay off, empty ring) the memory ages by the wall-clock time since
+    /// the previous call (capped at 1 s) via `age_layers`.
     pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
+        let now = std::time::Instant::now();
+        let wall_dt = self.last_update.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(1.0));
+        self.last_update = Some(now);
         s.sc_mode = (s.sc_mode == 1) as u8;
         s.matcher = (s.matcher == 1) as u8;
         s.pruning = (s.pruning == 1) as u8;
@@ -1546,6 +1645,7 @@ impl OverlayGui {
         if !s.enabled {
             self.was_enabled = false;
             self.markers.clear();
+            self.age_layers(wall_dt);
             return;
         }
         let key = (src as u8, if src.is_sidechain() { s.sc_mode } else { 0 }, stereo as u8);
@@ -1555,8 +1655,10 @@ impl OverlayGui {
         self.last_key = Some(key);
         if reset {
             self.clear_views();
+            self.clear_layers();
             self.last_kind = None;
         }
+        let mut fed = false;
         h.overlay_heartbeat.fetch_add(1, Relaxed);
         let calm_s = calm_seconds(s.calm_div, self.host_bpm);
         if let Some(mut rx) = h.overlay_rx.try_lock() {
@@ -1582,11 +1684,53 @@ impl OverlayGui {
                     }
                     OverlayItem::Notes(f) => {
                         self.note_trail.push(&f);
-                        self.note_calm.push_notes(&f, calm_s, note_frame_threshold_db(&f, s.rel_threshold_db));
+                        let thr = note_frame_threshold_db(&f, s.rel_threshold_db);
+                        self.note_calm.push_notes(&f, calm_s, thr);
+                        let dt = feed_note_memory(
+                            &self.note_calm,
+                            f.hop,
+                            f.sample_rate,
+                            f.fft_size,
+                            thr,
+                            &mut self.layers.memory,
+                        );
+                        fed = true;
+                        self.estimate_layers(dt);
                     }
                 }
             }
         }
+        if !fed {
+            self.age_layers(wall_dt);
+        }
+    }
+
+    /// Ages the pitch memory by `dt_s` seconds of wall-clock time (what `update` does with the
+    /// time since its previous call whenever it feeds no note frame).
+    pub fn age_layers(&mut self, dt_s: f32) {
+        self.layers.memory.advance(dt_s);
+    }
+
+    fn clear_layers(&mut self) {
+        self.layers.clear();
+        self.est_frames = 0;
+        self.est_dt = 0.0;
+    }
+
+    /// Counts one fed note frame (`dt` seconds) and, every `LAYER_ESTIMATE_EVERY`th, recomputes
+    /// the key and the stabilised chord readings from the memory.
+    fn estimate_layers(&mut self, dt: f32) {
+        self.est_frames += 1;
+        self.est_dt += dt;
+        if self.est_frames < LAYER_ESTIMATE_EVERY {
+            return;
+        }
+        let l = &mut self.layers;
+        l.key = estimate_key(l.memory.pitch_class_histogram());
+        let (strengths, bass) = l.memory.sounding(CHORD_MIN_STRENGTH);
+        l.chord = *l.stabilizer.update(self.est_dt, &rank_chords(&strengths, bass));
+        self.est_frames = 0;
+        self.est_dt = 0.0;
     }
 
     /// Clears the partial and the note trail and Calm.
@@ -1806,6 +1950,20 @@ impl OverlayGui {
                                     }
                                 }
                                 ui.label(egui::RichText::new(calm_label(s.calm_div, host_bpm)).color(th::LABEL_DIM));
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Layers").color(th::LABEL_DIM));
+                            ui.horizontal(|ui| {
+                                if bar_button(ui, "Bars", s.show_bars, scale).clicked() {
+                                    s.show_bars = !s.show_bars;
+                                }
+                                if bar_button(ui, "Names", s.show_note_line, scale).clicked() {
+                                    s.show_note_line = !s.show_note_line;
+                                }
+                                if bar_button(ui, "Harmony", s.show_harmony, scale).clicked() {
+                                    s.show_harmony = !s.show_harmony;
+                                }
                             });
                             ui.end_row();
                         });

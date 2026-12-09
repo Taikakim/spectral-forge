@@ -1740,3 +1740,171 @@ mod notes_view {
         assert!(gui.hovered_text(rect(), pos, -100.0, 0.0, 1.0, 0).is_none());
     }
 }
+
+// Note aurora Task 6: layer feeding, lifetime and wall-clock ageing.
+mod note_layers {
+    use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+    use spectral_forge::dsp::note_tracker::memory::TAU_BARS_S;
+    use spectral_forge::dsp::partial_tracker::{
+        CompactNote, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
+    };
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, feed_note_memory, note_frame_threshold_db, CalmMarkers, OverlayGui, PartialsOverlaySettings,
+    };
+    use spectral_forge::params::StereoLink;
+
+    const SR: f32 = 48_000.0;
+
+    fn note_frame(hop: u64, fft: u32, notes: &[(u32, f32, f32)]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = fft;
+        f.source = OverlaySource::Main0 as u8;
+        f.count = notes.len() as u16;
+        for (i, &(id, f0, lvl)) in notes.iter().enumerate() {
+            f.notes[i] = CompactNote {
+                id,
+                f0_hz: f0,
+                level_db: lvl,
+                state: PartialState::Active,
+                confidence: 0.9,
+                ..CompactNote::EMPTY
+            };
+        }
+        *f
+    }
+
+    fn settings() -> PartialsOverlaySettings {
+        PartialsOverlaySettings { enabled: true, view: 1, source: OverlaySource::Main0 as u8, ..Default::default() }
+    }
+
+    /// Pushes `f` into a Calm and the memory the way `OverlayGui::update` does.
+    fn feed(calm: &mut CalmMarkers, mem: &mut spectral_forge::dsp::note_tracker::NoteMemory, f: &OverlayNoteFrame) {
+        let thr = note_frame_threshold_db(f, -60.0);
+        calm.push_notes(f, calm_seconds(32, 120.0), thr);
+        feed_note_memory(calm, f.hop, f.sample_rate, f.fft_size, thr, mem);
+    }
+
+    #[test]
+    fn feed_adds_only_live_notes() {
+        let mut calm = CalmMarkers::new();
+        let mut mem = spectral_forge::dsp::note_tracker::NoteMemory::new();
+        // A (220 Hz, midi 57) and E (330 Hz, midi 64) both sound for 40 hops.
+        for hop in 1..=40 {
+            feed(&mut calm, &mut mem, &note_frame(hop, 2048, &[(1, 220.0, -20.0), (2, 330.0, -20.0)]));
+        }
+        assert!(mem.bin(57).unwrap().acc > 0.0 && mem.bin(64).unwrap().acc > 0.0);
+        // Note 1 vanishes (held, fading, not live); note 2 stays.
+        let (a0, e0) = (mem.bin(57).unwrap().acc, mem.bin(64).unwrap().acc);
+        feed(&mut calm, &mut mem, &note_frame(41, 2048, &[(2, 330.0, -20.0)]));
+        assert_eq!(calm.visible_notes().count(), 2, "the vanished note is still drawn (held)");
+        let (a1, e1) = (mem.bin(57).unwrap().acc, mem.bin(64).unwrap().acc);
+        let decay = (-(512.0 / SR) / TAU_BARS_S).exp();
+        assert!((a1 - a0 * decay).abs() < 1e-6, "held note only decays: {a0} -> {a1}");
+        assert!(e1 > e0 * decay, "the live note still gains: {e0} -> {e1}");
+    }
+
+    #[test]
+    fn feed_uses_smoothed_pitch() {
+        let mut calm = CalmMarkers::new();
+        let mut mem = spectral_forge::dsp::note_tracker::NoteMemory::new();
+        for hop in 1..=40 {
+            feed(&mut calm, &mut mem, &note_frame(hop, 2048, &[(1, 220.0, -20.0)]));
+        }
+        // One hop at an octave and a fifth up: the Calm median keeps the memory at 220 Hz.
+        feed(&mut calm, &mut mem, &note_frame(41, 2048, &[(1, 660.0, -20.0)]));
+        for hop in 42..=44 {
+            feed(&mut calm, &mut mem, &note_frame(hop, 2048, &[(1, 220.0, -20.0)]));
+        }
+        for midi in 16..=135 {
+            if midi == 57 {
+                assert!(mem.strength(midi) > 0.0);
+            } else {
+                assert_eq!(mem.strength(midi), 0.0, "midi {midi}");
+            }
+        }
+    }
+
+    #[test]
+    fn view_switch_keeps_layers_but_reset_clears() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..=40 {
+            sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, 2048, &[(7, 220.0, -20.0)]))).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let before = gui.layers.memory.strength(57);
+        assert!(before > 0.0);
+        // Notes -> Partials: the views clear, the layers stay.
+        let mut pf = spectral_forge::dsp::partial_tracker::OverlayFrame::EMPTY;
+        pf.hop = 41;
+        pf.sample_rate = SR;
+        pf.fft_size = 2048;
+        sh.overlay_tx.push(OverlayItem::Partials(pf)).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert!(gui.note_calm.hop().is_none());
+        assert!(gui.layers.memory.strength(57) > 0.0, "a view switch keeps the memory");
+        // ... and back to Notes.
+        sh.overlay_tx.push(OverlayItem::Notes(note_frame(42, 2048, &[(7, 220.0, -20.0)]))).ok().unwrap();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert!(gui.layers.memory.strength(57) > 0.0);
+        // A source change is a reset: layers clear.
+        s.source = OverlaySource::Main1 as u8;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.layers.memory.strength(57), 0.0);
+        assert!(gui.layers.key.is_none() && gui.layers.chord.is_empty());
+    }
+
+    #[test]
+    fn fft_change_clears_memory() {
+        let mut calm = CalmMarkers::new();
+        let mut mem = spectral_forge::dsp::note_tracker::NoteMemory::new();
+        for hop in 1..=40 {
+            feed(&mut calm, &mut mem, &note_frame(hop, 2048, &[(1, 220.0, -20.0)]));
+        }
+        assert!(mem.strength(57) > 0.0);
+        feed(&mut calm, &mut mem, &note_frame(41, 4096, &[(1, 440.0, -20.0)]));
+        assert_eq!(mem.strength(57), 0.0, "the 2048 memory is gone after the FFT size change");
+    }
+
+    #[test]
+    fn not_fed_ages_by_wall_clock() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..=40 {
+            sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, 2048, &[(7, 220.0, -20.0)]))).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let s0 = gui.layers.memory.strength(57);
+        assert!(s0 > 0.0);
+        gui.age_layers(0.5);
+        let acc0 = -(1.0 - s0).ln();
+        let acc1 = -(1.0 - gui.layers.memory.strength(57)).ln();
+        let want = (-0.5f32 / TAU_BARS_S).exp();
+        assert!((acc1 / acc0 / want - 1.0).abs() < 0.05, "ratio {} want {want}", acc1 / acc0);
+    }
+
+    #[test]
+    fn update_without_frames_leaves_fresh_memory_alone() {
+        let sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        for _ in 0..3 {
+            gui.update(&h, &mut s, StereoLink::Linked);
+        }
+        s.enabled = false;
+        for _ in 0..3 {
+            gui.update(&h, &mut s, StereoLink::Linked);
+        }
+        assert!((16..=135).all(|m| gui.layers.memory.strength(m) == 0.0));
+        assert!(gui.layers.key.is_none() && gui.layers.chord.is_empty());
+    }
+}

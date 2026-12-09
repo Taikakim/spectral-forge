@@ -100,6 +100,9 @@ fn partials_overlay_survives_save_load() {
         pruning: 1,
         view: 1,
         note_tol_cents: 42.0,
+        show_bars: false,
+        show_note_line: false,
+        show_harmony: true,
     };
     *p1.partials_overlay.lock() = s;
     let serialized = p1.serialize_fields();
@@ -162,4 +165,55 @@ fn view_persists() {
     old.insert("partials_overlay".into(), r#"{"view":7}"#.into());
     p3.deserialize_fields(&old);
     assert_eq!(p3.partials_overlay.lock().view, 0);
+}
+
+#[test]
+fn settings_old_save_loads_with_layer_defaults() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    let d = PartialsOverlaySettings::default();
+    assert_eq!((d.show_bars, d.show_note_line, d.show_harmony), (true, true, false));
+    // A save from before the layer flags existed: the flags take their defaults, the rest loads.
+    let p = SpectralForgeParams::default();
+    let mut ser = p.serialize_fields();
+    ser.insert(
+        "partials_overlay".into(),
+        r#"{"enabled":true,"hue_mode":1,"source":0,"rel_threshold_db":-50.0,"gate_rel":0.03,"coast_hops":2,"sc_mode":0,"calm_div":16,"matcher":1,"pruning":0,"view":1,"note_tol_cents":25.0}"#.into(),
+    );
+    let p2 = SpectralForgeParams::default();
+    p2.deserialize_fields(&ser);
+    let got = *p2.partials_overlay.lock();
+    assert!(got.enabled);
+    assert_eq!((got.show_bars, got.show_note_line, got.show_harmony), (true, true, false));
+    assert_eq!((got.view, got.calm_div, got.matcher, got.note_tol_cents), (1, 16, 1, 25.0));
+    // Only some flags saved: the others keep their defaults.
+    ser.insert("partials_overlay".into(), r#"{"show_bars":false}"#.into());
+    p2.deserialize_fields(&ser);
+    let got = *p2.partials_overlay.lock();
+    assert_eq!((got.show_bars, got.show_note_line, got.show_harmony), (false, true, false));
+    // A flag of the wrong type fails the whole blob (serde has no per-field fallback here):
+    // the overlay settings keep their previous value rather than panicking.
+    let before = *p2.partials_overlay.lock();
+    ser.insert("partials_overlay".into(), r#"{"enabled":true,"show_bars":"x"}"#.into());
+    p2.deserialize_fields(&ser);
+    assert_eq!(*p2.partials_overlay.lock(), before);
+}
+
+#[test]
+fn settings_roundtrip_keeps_layer_flags() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    for (b, n, h) in [(false, false, true), (true, false, true), (false, true, false)] {
+        let p1 = SpectralForgeParams::default();
+        *p1.partials_overlay.lock() = PartialsOverlaySettings {
+            enabled: true,
+            show_bars: b,
+            show_note_line: n,
+            show_harmony: h,
+            ..Default::default()
+        };
+        let ser = p1.serialize_fields();
+        let p2 = SpectralForgeParams::default();
+        p2.deserialize_fields(&ser);
+        let got = *p2.partials_overlay.lock();
+        assert_eq!((got.show_bars, got.show_note_line, got.show_harmony), (b, n, h));
+    }
 }
