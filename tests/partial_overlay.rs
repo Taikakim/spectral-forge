@@ -4064,8 +4064,12 @@ mod aurora_tuning {
         let t = gui.layers.memory.taus();
         assert_eq!((t.key, t.chord), (TAU_KEY_S, TAU_CHORD_S));
         // The layer state clears (source change etc.) without resetting the configured taus.
+        s.now_window_s = 1.5;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let before = gui.layers.memory.taus();
+        assert_eq!(before.chord, 1.5);
         gui.layers.clear();
-        assert_eq!(gui.layers.memory.taus().chord, TAU_CHORD_S);
+        assert_eq!(gui.layers.memory.taus(), before);
     }
 
     // ---- "now" outline ----

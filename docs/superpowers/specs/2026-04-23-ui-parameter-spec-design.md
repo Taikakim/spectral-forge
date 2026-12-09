@@ -680,7 +680,9 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
   loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c; an old
   save without `show_bars` / `show_note_line` / `show_harmony` loads true / true / false, and one
   without `bar_width` / `bar_decay_s` / `key_window_s` / `now_window_s` loads 1.0 / 3 / 60 / 0.5; a
-  saved value outside a slider's range loads clamped to it (a non-finite one as the default). A value of
+  saved value outside a slider's range loads clamped to it, and `update` clamps the live value again.
+  A non-finite value cannot be saved (serde_json writes `null`, which, like any wrong type, is
+  rejected with the whole blob, below). A value of
   the wrong type in any field makes serde reject the whole overlay blob (there is no per-field
   fallback, as for every other field): a fresh load then uses the defaults for all overlay settings,
   and an existing instance keeps its previous value. The Tune panel's open/closed state is not saved.
@@ -857,8 +859,8 @@ decays with the **Key window** slider, default `TAU_KEY_S` = 60 s (5..600 s). A 
 per semitone, fed the same way with the same weight, decays with the **Now window** slider,
 default `TAU_CHORD_S` = 0.5 s (0.2..2 s; `1 - exp(-acc / ACC_REF)` read by `sounding_now`): it is
 the input of the chord reading (below) and of the "now" outline. The bar memory keeps an old
-chord's notes for several seconds after a change (a saturated bar needs about 4.6 taus to fall
-under `PARTIAL_BAR_S_MIN`: 14 s at 3 s), so the chord label reads this fast one; the key and the bars keep the slow
+chord's notes for several seconds after a change (a saturated bar needs about 4 taus to fall
+under `PARTIAL_BAR_S_MIN`: about 12 s at 3 s), so the chord label reads this fast one; the key and the bars keep the slow
 ones. The three values are the settings `bar_decay_s`, `key_window_s`, `now_window_s`, clamped to
 their ranges and pushed into the memory (`NoteMemory::set_taus`, which clamps to 0.05..3600 s and
 ignores non-finite values) on every overlay update. Changing one never clears or jumps the
@@ -927,8 +929,8 @@ above the trail strip (§10.2).
 
 **Chord label** (Harmony layer; the chord row of `PARTIAL_CHORD_ROW_PX` directly under the note-name
 line, reserved only while `show_harmony` is on). Every 4th fed note frame the readings are recomputed
-from the fast chord memory (`TAU_CHORD_S` = 0.5 s, so a changed chord is read within about a second
-and the old notes are gone): the pitch classes with chord strength at or above `CHORD_MIN_STRENGTH`
+from the fast chord memory (`TAU_CHORD_S` = 0.5 s, the default of the Now window slider, 0.2..2 s, so
+a changed chord is read within about a second at the default and the old notes are gone): the pitch classes with chord strength at or above `CHORD_MIN_STRENGTH`
 (0.15) are scored against 12 roots times the 9 templates maj, min, dim, aug, sus2, sus4, maj7, m7, 7. Score
 = strength-weighted share of chord tones present, minus `0.6` times the missing share, minus the share
 of sounding strength the chord does not explain, plus `0.1` if the root is the lowest sounding

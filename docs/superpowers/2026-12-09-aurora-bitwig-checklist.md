@@ -45,18 +45,23 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     where it was, not from nothing.
 11. Hold a chord, then a different chord. Look for: the first chord's bars fade while the second's
     grow; a bar's length and brightness show how long and how loudly that pitch sounded lately.
-12. Loop a four-bar progression in one key and let it run for a minute. Look for: over the loop the
-    bars build up at the scale tones and chord roots, so the picture shows the key's notes; the bars
-    do not reset at each loop restart (a transport jump ages the memory by the time that passed,
-    it does not clear it).
+12. Loop a four-bar progression in one key and let it run for a minute. Look for: the bars show only
+    the last few seconds (the bar memory is 3 s), so they follow the chords of the current bar or
+    two; the minute of history is in the key text (`Harmony` on), not in the bars. The bars do not
+    reset at each loop restart (a transport jump ages the memory by the time that passed, it does
+    not clear it).
 13. Play a loud note and a quiet note. Look for: the loud one has the longer and brighter bar, and
     sits higher (a bar is centred on the note's level).
 14. Stop the transport and wait 30 seconds, then press play. Look for: the bars have faded while it
     was stopped (the memory keeps ageing by the clock while no notes arrive). With `Harmony` on, the
-    chord label has gone and the key text has dropped back to `—` after a while (they are refreshed
-    while no notes arrive, so a stopped host does not leave them up).
-15. Switch the view to Partials for about 10 seconds and back to Notes. Look for: the bars are still
-    there, a little fainter. Do the same with the overlay on/off button. Look for: the same. Then close
+    chord label has gone; the key text stays for minutes at the default 60 s `Key window` (a minute
+    of a triad takes about 280 s to fall under the evidence floor). To see it drop back to `—`, set
+    `Key window` to 5 s first. (Both are refreshed while no notes arrive, so a stopped host does
+    not leave them up for good.)
+15. Switch the view to Partials for about 10 seconds and back to Notes. Look for: most bars are
+    gone (the bar memory is 3 s, so a short note is gone after 10 s); only a note that was held for
+    several seconds keeps a faint bar (a saturated bar drops from about 0.95 to about 0.10 strength
+    in 10 s). Do the same with the overlay on/off button. Look for: the same. Then close
     the plugin window for about 30 seconds and reopen it. Look for: the memory is kept but aged by the
     time the window was closed (at most the key window's worth, 60 s by default): after 30 s the bars
     are gone (the bar memory is 3 s), and the key text has lost about 40 % of its history.
@@ -163,7 +168,10 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     (1.0x), `Bar decay` (3.0 s), `Key window` (60.0 s, logarithmic) and `Now window` (0.5 s). The bars are
     now half as wide as in the first build (the slider's 1.0x is the new half width).
 44. Drag `Bar width` from 0.5x to 3.0x with a chord held. Look for: the bars get narrower and wider, the
-    soft falloff with them; hover still hits the bar over its whole visible width.
+    soft falloff with them. The hover hit half-width is core times the slider plus 6 px, while the visible
+    glow reaches (core plus falloff) times the slider: they match at 1.0x (8.5 px each side), but
+    at 3.0x the hit is 13.5 px against a glow of 25.5 px, so at the soft outer edge of a wide bar
+    the tooltip does not show yet.
 45. Play a note, release it, and drag `Bar decay` to 1 s and to 12 s. Look for: at 1 s the bar is gone
     within about two to four seconds, at 12 s it lingers for around half a minute. The change does not
     make the bars jump, it only changes how fast they decay from then on.
