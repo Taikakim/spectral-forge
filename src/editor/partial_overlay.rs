@@ -1502,6 +1502,17 @@ pub fn feed_note_memory(
     dt
 }
 
+/// Seconds without a fed note frame after which the pitch memory ages by wall-clock time. A
+/// shorter silence is only a gap between hops, which `NoteMemory::begin_hop` already ages.
+pub const WALL_AGE_AFTER_S: f32 = 0.25;
+
+/// Whether the memory should age by wall-clock time, given the seconds since a note frame was
+/// last fed: only when no note stream is expected (overlay off, Partials view, audio stopped),
+/// so a time span is never aged both by wall clock and by hop gaps.
+pub fn should_wall_age(since_last_fed_s: f32) -> bool {
+    since_last_fed_s >= WALL_AGE_AFTER_S
+}
+
 /// Note frames between two recomputations of the key and chord readings.
 const LAYER_ESTIMATE_EVERY: u8 = 4;
 
@@ -1530,6 +1541,11 @@ pub struct OverlayGui {
     /// Wall-clock time of the previous `update`, for ageing the memory while no note frame
     /// is fed.
     last_update: Option<std::time::Instant>,
+    /// Wall-clock time a note frame was last fed (`None`: never).
+    last_fed: Option<std::time::Instant>,
+    /// The memory was aged by wall clock since the last feed: the next feed must
+    /// `forget_hop` first so the hop gap is not aged again.
+    wall_aged: bool,
     /// Note frames fed since the key / chord readings were last recomputed, and the hop time
     /// they cover.
     est_frames: u8,
@@ -1565,6 +1581,8 @@ impl OverlayGui {
             host_bpm: 0.0,
             layers: NotesLayers::new(),
             last_update: None,
+            last_fed: None,
+            wall_aged: false,
             est_frames: 0,
             est_dt: 0.0,
             was_enabled: false,
@@ -1600,13 +1618,16 @@ impl OverlayGui {
     /// partial and the note trail and Calm are all cleared before the new kind starts.
     ///
     /// Note frames also feed `layers` (pitch memory, then key and chord every 4th note frame).
-    /// A reset clears `layers`; a view switch does not. Whenever a call feeds no note frame
-    /// (Partials view, overlay off, empty ring) the memory ages by the wall-clock time since
-    /// the previous call (capped at 1 s) via `age_layers`.
+    /// A change of (source, sidechain mode, stereo mode) clears `layers`; a view switch and
+    /// turning the overlay off and on do not. The memory ages by hops while note frames arrive;
+    /// when none was fed for `WALL_AGE_AFTER_S` (Partials view, overlay off, audio stopped) it
+    /// ages by the wall-clock time since the previous call (capped at 1 s) via `age_layers`,
+    /// and the first feed afterwards ignores the hop gap (`NoteMemory::forget_hop`).
     pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
         let now = std::time::Instant::now();
         let wall_dt = self.last_update.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(1.0));
         self.last_update = Some(now);
+        let wall_age = should_wall_age(self.last_fed.map_or(f32::INFINITY, |t| now.duration_since(t).as_secs_f32()));
         s.sc_mode = (s.sc_mode == 1) as u8;
         s.matcher = (s.matcher == 1) as u8;
         s.pruning = (s.pruning == 1) as u8;
@@ -1645,18 +1666,23 @@ impl OverlayGui {
         if !s.enabled {
             self.was_enabled = false;
             self.markers.clear();
-            self.age_layers(wall_dt);
+            if wall_age {
+                self.age_layers(wall_dt);
+            }
             return;
         }
         let key = (src as u8, if src.is_sidechain() { s.sc_mode } else { 0 }, stereo as u8);
-        let reset = !self.was_enabled || self.just_opened || self.last_key != Some(key);
+        let key_changed = self.last_key != Some(key);
+        let reset = !self.was_enabled || self.just_opened || key_changed;
         self.was_enabled = true;
         self.just_opened = false;
         self.last_key = Some(key);
         if reset {
             self.clear_views();
-            self.clear_layers();
             self.last_kind = None;
+        }
+        if key_changed {
+            self.clear_layers();
         }
         let mut fed = false;
         h.overlay_heartbeat.fetch_add(1, Relaxed);
@@ -1686,6 +1712,10 @@ impl OverlayGui {
                         self.note_trail.push(&f);
                         let thr = note_frame_threshold_db(&f, s.rel_threshold_db);
                         self.note_calm.push_notes(&f, calm_s, thr);
+                        if self.wall_aged {
+                            self.layers.memory.forget_hop();
+                            self.wall_aged = false;
+                        }
                         let dt = feed_note_memory(
                             &self.note_calm,
                             f.hop,
@@ -1700,15 +1730,19 @@ impl OverlayGui {
                 }
             }
         }
-        if !fed {
+        if fed {
+            self.last_fed = Some(now);
+        } else if wall_age {
             self.age_layers(wall_dt);
         }
     }
 
     /// Ages the pitch memory by `dt_s` seconds of wall-clock time (what `update` does with the
-    /// time since its previous call whenever it feeds no note frame).
+    /// time since its previous call while no note stream is expected, see `should_wall_age`)
+    /// and marks it so the next fed hop does not age the same gap again.
     pub fn age_layers(&mut self, dt_s: f32) {
         self.layers.memory.advance(dt_s);
+        self.wall_aged = true;
     }
 
     fn clear_layers(&mut self) {

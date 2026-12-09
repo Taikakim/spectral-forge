@@ -173,6 +173,33 @@ fn hop_gap_ages_instead_of_clearing() {
 }
 
 #[test]
+fn forget_hop_stops_the_next_hop_gap_from_ageing() {
+    let mut m = NoteMemory::new();
+    let dt = m.begin_hop(10, 48000., 2048);
+    for _ in 0..200 {
+        m.add(220.0, -20.0, 0.9, 1.0, dt);
+    }
+    // Without forget_hop a big hop jump ages the memory by the gap ...
+    let mut gap = NoteMemory::new();
+    let dt = gap.begin_hop(10, 48000., 2048);
+    for _ in 0..200 {
+        gap.add(220.0, -20.0, 0.9, 1.0, dt);
+    }
+    let a0 = m.bin(57).unwrap().acc;
+    gap.begin_hop(10 + 2000, 48000., 2048);
+    assert!(gap.bin(57).unwrap().acc < a0 * 0.9, "the gap ages");
+    // ... after forget_hop it ages by this hop's dt only, and the configuration is kept.
+    m.forget_hop();
+    m.begin_hop(10 + 2000, 48000., 2048);
+    let want = a0 * (-dt / TAU_BARS_S).exp();
+    assert!((m.bin(57).unwrap().acc - want).abs() < 1e-6 * a0, "{} vs {want}", m.bin(57).unwrap().acc);
+    // The (sample_rate, fft_size) config survives forget_hop: no clear.
+    m.forget_hop();
+    m.begin_hop(5, 48000., 2048);
+    assert!(m.bin(57).unwrap().acc > 0.0);
+}
+
+#[test]
 fn sounding_reports_lowest_bass_and_class_strengths() {
     let mut m = NoteMemory::new();
     for _ in 0..50 {

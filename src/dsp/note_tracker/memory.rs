@@ -112,6 +112,13 @@ impl NoteMemory {
         dt
     }
 
+    /// Forget the last hop index (keeping the `(sample_rate, fft_size)` configuration), so the next
+    /// `begin_hop` does not age the memory by the hop gap. Call it after the memory was aged by
+    /// wall-clock time over that gap (`advance`), to avoid ageing the same time twice.
+    pub fn forget_hop(&mut self) {
+        self.last_hop = None;
+    }
+
     /// Age the memory by `dt_s` seconds. Non-finite or negative `dt_s` is ignored.
     pub fn advance(&mut self, dt_s: f32) {
         if !dt_s.is_finite() || dt_s < 0.0 {

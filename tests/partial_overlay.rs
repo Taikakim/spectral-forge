@@ -1749,7 +1749,8 @@ mod note_layers {
         CompactNote, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
     };
     use spectral_forge::editor::partial_overlay::{
-        calm_seconds, feed_note_memory, note_frame_threshold_db, CalmMarkers, OverlayGui, PartialsOverlaySettings,
+        calm_seconds, feed_note_memory, note_frame_threshold_db, should_wall_age, CalmMarkers, OverlayGui,
+        PartialsOverlaySettings, WALL_AGE_AFTER_S,
     };
     use spectral_forge::params::StereoLink;
 
@@ -1906,5 +1907,117 @@ mod note_layers {
         }
         assert!((16..=135).all(|m| gui.layers.memory.strength(m) == 0.0));
         assert!(gui.layers.key.is_none() && gui.layers.chord.is_empty());
+    }
+
+    fn acc57(gui: &OverlayGui) -> f32 {
+        gui.layers.memory.bin(57).unwrap().acc
+    }
+
+    fn feed_gui(gui: &mut OverlayGui, sh: &mut SharedState, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, hops: std::ops::RangeInclusive<u64>, fft: u32) {
+        for hop in hops {
+            sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, fft, &[(7, 220.0, -20.0)]))).ok().unwrap();
+        }
+        gui.update(h, s, StereoLink::Linked);
+    }
+
+    #[test]
+    fn wall_age_rule() {
+        assert!(WALL_AGE_AFTER_S > 0.2 && WALL_AGE_AFTER_S <= 0.3);
+        assert!(!should_wall_age(0.0));
+        assert!(!should_wall_age(WALL_AGE_AFTER_S - 0.01));
+        assert!(should_wall_age(WALL_AGE_AFTER_S));
+        assert!(should_wall_age(5.0));
+        assert!(should_wall_age(f32::INFINITY));
+    }
+
+    #[test]
+    fn partials_view_gap_ages_once() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        feed_gui(&mut gui, &mut sh, &h, &mut s, 1..=40, 2048);
+        let a0 = acc57(&gui);
+        assert!(a0 > 0.0);
+        // Partials view for 260 hops (about 2.8 s of hops), during which the GUI ages by
+        // wall clock (3 s, supplied directly).
+        let mut pf = spectral_forge::dsp::partial_tracker::OverlayFrame::EMPTY;
+        pf.sample_rate = SR;
+        pf.fft_size = 2048;
+        for hop in 41..=300 {
+            pf.hop = hop;
+            sh.overlay_tx.push(OverlayItem::Partials(pf)).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        gui.age_layers(3.0);
+        // Back to Notes: the hop gap must not age the memory a second time.
+        feed_gui(&mut gui, &mut sh, &h, &mut s, 301..=301, 2048);
+        let ratio = acc57(&gui) / a0;
+        let once = (-3.0f32 / TAU_BARS_S).exp();
+        assert!((ratio / once - 1.0).abs() < 0.05, "decayed by {ratio}, once = {once}");
+    }
+
+    #[test]
+    fn steady_notes_view_decays_by_hops_only() {
+        for fft in [2048u32, 16384] {
+            let mut sh = SharedState::new(fft as usize, SR);
+            let h = OverlayGuiHandles::from_shared(&sh);
+            let mut gui = OverlayGui::new();
+            let mut s = settings();
+            gui.update(&h, &mut s, StereoLink::Linked);
+            let dt = (fft / 4) as f32 / SR;
+            let warm = (4.0 / dt) as u64;
+            feed_gui(&mut gui, &mut sh, &h, &mut s, 1..=warm.min(400), fft);
+            let a0 = acc57(&gui);
+            assert!(a0 > 0.0);
+            // 10 s of empty note frames (the note is held, adds nothing), drained in small
+            // batches with empty GUI frames in between.
+            let last = warm.min(400);
+            let n = (10.0 / dt).round() as u64;
+            let mut hop = last;
+            let mut left = n;
+            while left > 0 {
+                let batch = left.min(3);
+                for _ in 0..batch {
+                    hop += 1;
+                    sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, fft, &[]))).ok().unwrap();
+                }
+                gui.update(&h, &mut s, StereoLink::Linked);
+                gui.update(&h, &mut s, StereoLink::Linked);
+                gui.update(&h, &mut s, StereoLink::Linked);
+                left -= batch;
+            }
+            let secs = n as f32 * dt;
+            let ratio = acc57(&gui) / a0;
+            let want = (-secs / TAU_BARS_S).exp();
+            assert!((ratio / want - 1.0).abs() < 0.05, "fft {fft}: decayed by {ratio}, want {want}");
+        }
+    }
+
+    #[test]
+    fn reenabling_keeps_layers_and_source_change_clears() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        feed_gui(&mut gui, &mut sh, &h, &mut s, 1..=40, 2048);
+        let a0 = acc57(&gui);
+        assert!(a0 > 0.0);
+        s.enabled = false;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        gui.age_layers(2.0);
+        s.enabled = true;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let a1 = acc57(&gui);
+        let want = a0 * (-2.0f32 / TAU_BARS_S).exp();
+        assert!(a1 > 0.0, "re-enabling keeps the memory");
+        assert!((a1 / want - 1.0).abs() < 0.05, "{a1} vs {want}");
+        assert!(gui.note_calm.hop().is_none(), "the trail and Calm still reset on re-enable");
+        // A source change clears it.
+        s.source = OverlaySource::Main1 as u8;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(gui.layers.memory.strength(57), 0.0);
     }
 }
