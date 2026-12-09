@@ -628,6 +628,16 @@ impl Pipeline {
             sc_has_aux,
         );
         self.partial_bank.begin_block(any_needs_partials, sc_track);
+        // Note layer gate: a slot needs notes, or the open overlay shows the Notes view
+        // (`overlay_view` 1). Implies the partial gates above (`partials_gate` /
+        // `sc_partials_gate` include `needs_notes`; an open overlay opens the main gate). The
+        // sidechain note layer runs together with the sidechain partial tracker. A rising edge
+        // resets the note trackers, like the partial trackers.
+        let overlay_notes_view = overlay_active
+            && shared.overlay_view.load(std::sync::atomic::Ordering::Relaxed) == 1;
+        let any_needs_notes = crate::dsp::partial_tracker::notes_gate(&slot_types_snap, overlay_notes_view);
+        debug_assert!(!any_needs_notes || any_needs_partials);
+        self.partial_bank.begin_block_notes(any_needs_notes, any_needs_notes && sc_track);
 
         // ── Process single stereo sidechain input ──
         let mut sc_active = false;
@@ -1416,9 +1426,18 @@ impl Pipeline {
             // complex_buf) and exposes this channel's partials to every module.
             if any_needs_partials {
                 partial_bank_ref.process_main(ch, &complex_buf[..num_bins], tracker_cfg_ref);
+                // Notes run on the partials just tracked (before they are borrowed for the ctx).
+                if any_needs_notes {
+                    partial_bank_ref.process_main_notes(ch);
+                }
                 hop_ctx.partials = Some(partial_bank_ref.main_partials(ch));
                 // Sidechain partials for the same hop (empty unless sidechain tracking runs).
                 hop_ctx.sc_partials = Some(partial_bank_ref.sc_frame(sc_hop_idx[ch], ch));
+                // Notes of the same hop (`Some` even when empty).
+                if any_needs_notes {
+                    hop_ctx.notes = Some(partial_bank_ref.main_notes(ch));
+                    hop_ctx.sc_notes = Some(partial_bank_ref.sc_notes_frame(sc_hop_idx[ch], ch));
+                }
                 // Overlay: one frame per main hop for the selected source only. A full ring
                 // drops the frame; the audio thread never waits for the GUI.
                 if overlay_active && ch == overlay_src.channel() {

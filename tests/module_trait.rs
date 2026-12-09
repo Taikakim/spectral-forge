@@ -840,6 +840,8 @@ fn life_non_newtonian_limits_fast_transients() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     module.process(
@@ -923,6 +925,8 @@ fn life_stiction_holds_quiet_bins_then_releases() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     module.process(
@@ -992,6 +996,8 @@ fn life_yield_clamps_above_threshold_passthrough_below() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     module.process(
@@ -1058,6 +1064,8 @@ fn life_capillary_wicks_sustained_energy_upward() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     // Run 99 warm-up hops (reset only the source/target bins each time so the
@@ -1141,6 +1149,8 @@ fn life_sandpaper_emits_sparks_to_higher_bins() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     module.process(
@@ -1213,6 +1223,8 @@ fn life_brownian_drifts_with_temperature() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     let mut bins = bins_template.clone();
@@ -1284,6 +1296,8 @@ fn life_set_mode_persists_across_calls() {
         if_offset:            None,
         partials:            None,
         sc_partials:         None,
+        notes:               None,
+        sc_notes:               None,
     };
 
     module.process(
@@ -1382,6 +1396,8 @@ fn life_all_modes_finite_and_bounded() {
             if_offset:            None,
             partials:            None,
             sc_partials:         None,
+            notes:               None,
+            sc_notes:               None,
         };
 
         // bins accumulate across 200 hops within a channel — exercises stateful kernels.
@@ -2754,4 +2770,32 @@ fn harmony_module_type_exists_and_specs() {
     let m = create_module(ModuleType::Harmony, 48_000.0, 2048);
     assert_eq!(m.module_type(), ModuleType::Harmony);
     assert_eq!(m.num_curves(), 6);
+}
+
+/// No module reads `ctx.notes` yet: `needs_notes` is false for every `ModuleType`. The match has
+/// no wildcard arm, so adding a variant breaks this test until the new type is listed here
+/// (and its `needs_notes` decided on purpose).
+#[test]
+fn no_module_declares_needs_notes_yet() {
+    use spectral_forge::dsp::modules::{module_spec, ModuleType};
+    let all = [
+        ModuleType::Empty, ModuleType::Dynamics, ModuleType::Freeze, ModuleType::PhaseSmear,
+        ModuleType::Contrast, ModuleType::Gain, ModuleType::MidSide,
+        ModuleType::TransientSustainedSplit, ModuleType::Harmonic, ModuleType::Future,
+        ModuleType::Punch, ModuleType::Rhythm, ModuleType::Geometry, ModuleType::Modulate,
+        ModuleType::Circuit, ModuleType::Life, ModuleType::Past, ModuleType::Kinetics,
+        ModuleType::Harmony, ModuleType::Master,
+    ];
+    for ty in all {
+        match ty {
+            ModuleType::Empty | ModuleType::Dynamics | ModuleType::Freeze
+            | ModuleType::PhaseSmear | ModuleType::Contrast | ModuleType::Gain
+            | ModuleType::MidSide | ModuleType::TransientSustainedSplit | ModuleType::Harmonic
+            | ModuleType::Future | ModuleType::Punch | ModuleType::Rhythm
+            | ModuleType::Geometry | ModuleType::Modulate | ModuleType::Circuit
+            | ModuleType::Life | ModuleType::Past | ModuleType::Kinetics | ModuleType::Harmony
+            | ModuleType::Master => {}
+        }
+        assert!(!module_spec(ty).needs_notes, "{ty:?} must not declare needs_notes yet");
+    }
 }

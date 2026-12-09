@@ -54,6 +54,9 @@ pub struct SharedState {
     pub overlay_heartbeat: Arc<AtomicU64>,
     /// `OverlaySource` as u8: which tracker's frames the audio thread pushes.
     pub overlay_source: Arc<AtomicU8>,
+    /// Which layer the overlay shows: 0 = Partials, 1 = Notes. GUI-written; the audio thread
+    /// reads it (relaxed) to decide the notes gate.
+    pub overlay_view: Arc<AtomicU8>,
     /// Live tracker dev config, written by the GUI, read once per block.
     /// 0 = Mono, 1 = Stereo.
     pub tracker_sc_mode: Arc<AtomicU8>,
@@ -81,6 +84,7 @@ pub struct OverlayGuiHandles {
     pub overlay_rx: Arc<Mutex<rtrb::Consumer<OverlayFrame>>>,
     pub overlay_heartbeat: Arc<AtomicU64>,
     pub overlay_source: Arc<AtomicU8>,
+    pub overlay_view: Arc<AtomicU8>,
     pub tracker_sc_mode: Arc<AtomicU8>,
     pub tracker_rel_threshold_db: Arc<AtomicF32>,
     pub tracker_gate_rel: Arc<AtomicF32>,
@@ -96,6 +100,7 @@ impl OverlayGuiHandles {
             overlay_rx: shared.overlay_rx.clone(),
             overlay_heartbeat: shared.overlay_heartbeat.clone(),
             overlay_source: shared.overlay_source.clone(),
+            overlay_view: shared.overlay_view.clone(),
             tracker_sc_mode: shared.tracker_sc_mode.clone(),
             tracker_rel_threshold_db: shared.tracker_rel_threshold_db.clone(),
             tracker_gate_rel: shared.tracker_gate_rel.clone(),
@@ -172,6 +177,7 @@ impl SharedState {
             overlay_rx: Arc::new(Mutex::new(overlay_rx)),
             overlay_heartbeat: Arc::new(AtomicU64::new(0)),
             overlay_source: Arc::new(AtomicU8::new(0)),
+            overlay_view: Arc::new(AtomicU8::new(0)),
             tracker_sc_mode: Arc::new(AtomicU8::new(0)),
             tracker_rel_threshold_db: Arc::new(AtomicF32::new(cfg_default.rel_threshold_db)),
             tracker_gate_rel: Arc::new(AtomicF32::new(cfg_default.gate_rel)),

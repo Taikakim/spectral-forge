@@ -19,6 +19,10 @@
 //!    `tol_cents` of `h * f0` (log-frequency distance; a partial serves at most one h). Then
 //!    refine f0 by amplitude-weighted least squares on the matches (`sum w h f / sum w h^2`) and
 //!    match again, so a cluster mean that sits between two nearby hypotheses still lands on one.
+//!    A trial whose first refinement lands within `tol_cents / 4` of an earlier trial's is skipped
+//!    (one hypothesis, evaluated once). The matching walks the sorted frequencies with a moving
+//!    insertion point (targets rise with h), so it costs O(partials + harmonics), not a binary
+//!    search per harmonic.
 //! 4. **Accept** when `count >= min_harmonics` and at least `min_low_harmonics` matches lie among
 //!    h = 1..=4. A missing fundamental is fine: 55 Hz with h = 2..8 has h = 2, 3, 4 matched.
 //! 5. **Score** = sum over matched members of `sqrt(amp)`
@@ -72,11 +76,15 @@ pub struct SeriesFinder {
     am: [f32; MAX_TRACKS],
     /// Eligible original indices sorted by frequency.
     by_freq: Vec<u16>,
+    /// `fr` in `by_freq` order (contiguous, so the binary searches stay in cache).
+    sfreq: [f32; MAX_TRACKS],
     /// Eligible original indices sorted by amplitude, loudest first.
     by_amp: Vec<u16>,
     cands: Vec<Cand>,
     trials: Vec<f32>,
     accepted: Vec<Series>,
+    /// First-refine f0s of the trials evaluated this hop (for the duplicate check).
+    seen: Vec<f32>,
     order: Vec<u16>,
     /// Series claiming each original partial: output index + 1 (0 = unclaimed), and its h - 1.
     owner: [u8; MAX_TRACKS],
@@ -99,6 +107,13 @@ fn bit_get(b: &[u64; WORDS], i: usize) -> bool {
     b[i >> 6] & (1u64 << (i & 63)) != 0
 }
 
+/// True when `a` and `b` (positive) differ by at most the frequency ratio `rtol` (no `log2`).
+#[inline]
+fn within_ratio(a: f32, b: f32, rtol: f32) -> bool {
+    let r = if a > b { a / b } else { b / a };
+    r <= rtol
+}
+
 #[inline]
 fn abs_cents(f: f32, target: f32) -> f32 {
     1200.0 * (f / target).log2().abs()
@@ -110,10 +125,12 @@ impl SeriesFinder {
             fr: [0.0; MAX_TRACKS],
             am: [0.0; MAX_TRACKS],
             by_freq: Vec::with_capacity(MAX_TRACKS),
+            sfreq: [0.0; MAX_TRACKS],
             by_amp: Vec::with_capacity(MAX_TRACKS),
             cands: Vec::with_capacity(MAX_CANDIDATES),
             trials: Vec::with_capacity(MAX_CANDIDATES),
             accepted: Vec::with_capacity(MAX_CANDIDATES),
+            seen: Vec::with_capacity(MAX_CANDIDATES),
             order: Vec::with_capacity(MAX_CANDIDATES),
             owner: [0; MAX_TRACKS],
             owner_h: [0; MAX_TRACKS],
@@ -147,6 +164,9 @@ impl SeriesFinder {
             let (fr, am) = (&self.fr, &self.am);
             self.by_freq.sort_unstable_by(|&a, &b| fr[a as usize].total_cmp(&fr[b as usize]));
             self.by_amp.sort_unstable_by(|&a, &b| am[b as usize].total_cmp(&am[a as usize]));
+        }
+        for (k, &i) in self.by_freq.iter().enumerate() {
+            self.sfreq[k] = self.fr[i as usize];
         }
         self.build_trials(cfg);
         self.evaluate_trials(cfg);
@@ -194,8 +214,15 @@ impl SeriesFinder {
     /// (`2^(tol_cents / 1200)`) of `target`. No `log2` in the hot loop: closeness is
     /// `max(f / target, target / f)`, monotone in the log-frequency distance.
     fn nearest(&self, target: f32, rtol: f32, used: &[u64; WORDS]) -> Option<usize> {
+        let j = self.sfreq[..self.by_freq.len()].partition_point(|&f| f < target);
+        self.nearest_at(j, target, rtol, used)
+    }
+
+    /// `nearest` with the insertion point `j` (the first sorted position with frequency
+    /// `>= target`) already known.
+    #[inline]
+    fn nearest_at(&self, j: usize, target: f32, rtol: f32, used: &[u64; WORDS]) -> Option<usize> {
         let (fr, bf) = (&self.fr, &self.by_freq);
-        let j = bf.partition_point(|&i| fr[i as usize] < target);
         let mut best: Option<(f32, usize)> = None;
         for k in [j.wrapping_sub(1), j] {
             if let Some(&i) = bf.get(k) {
@@ -219,12 +246,18 @@ impl SeriesFinder {
         s.members = [0; MAX_NOTE_HARMONICS];
         let max_f = self.by_freq.last().map_or(0.0, |&i| self.fr[i as usize]);
         let mut count = 0;
+        // Targets increase with h, so the insertion point only moves up: walk it.
+        let sf = &self.sfreq[..self.by_freq.len()];
+        let mut j = 0;
         for h in 1..=MAX_NOTE_HARMONICS {
             let target = h as f32 * f0;
             if target > max_f * rtol {
                 break;
             }
-            if let Some(i) = self.nearest(target, rtol, &used) {
+            while j < sf.len() && sf[j] < target {
+                j += 1;
+            }
+            if let Some(i) = self.nearest_at(j, target, rtol, &used) {
                 bit_set(&mut used, i);
                 s.members[h - 1] = i as u32 + 1;
                 count += 1;
@@ -299,7 +332,10 @@ impl SeriesFinder {
         amps[..n].sort_unstable_by(|a, b| a.total_cmp(b));
         let median = amps[(n - 1) / 2];
         let mut penalty = 0.0f32;
-        for &i in &self.by_freq {
+        // Start at the lowest matched frequency (`by_freq` is sorted): the partials below it
+        // never count.
+        let first = self.by_freq.partition_point(|&i| self.fr[i as usize] <= lo_f);
+        for &i in &self.by_freq[first..] {
             let i = i as usize;
             let f = self.fr[i];
             if f <= lo_f {
@@ -317,7 +353,9 @@ impl SeriesFinder {
 
     fn evaluate_trials(&mut self, cfg: &NoteConfig) {
         self.accepted.clear();
+        self.seen.clear();
         let rtol = (cfg.tol_cents.max(0.0) / 1200.0).exp2();
+        let dedup_ratio = (0.25 * cfg.tol_cents.max(0.0) / 1200.0).exp2();
         for t in 0..self.trials.len() {
             if self.accepted.len() == MAX_CANDIDATES {
                 break;
@@ -328,6 +366,14 @@ impl SeriesFinder {
             let mut count = self.match_f0(s.f0_hz, rtol, &mut s);
             if count > 0 {
                 s.f0_hz = self.refine_f0(&s);
+                // Trials whose first refinement lands on the same fundamental (within `tol/4`)
+                // are one hypothesis: evaluate the first only. (Deduplicating the *final*
+                // f0s as well changes which near-duplicate series survive, and with it the
+                // task 11 sweep test result, so only this early check is applied.)
+                if self.seen.iter().any(|&f| within_ratio(s.f0_hz, f, dedup_ratio)) {
+                    continue;
+                }
+                self.seen.push(s.f0_hz);
                 count = self.match_f0(s.f0_hz, rtol, &mut s);
                 if count > 0 {
                     s.f0_hz = self.refine_f0(&s);
@@ -339,6 +385,8 @@ impl SeriesFinder {
             if !Self::accepts(count, Self::low_count(&s), cfg) {
                 continue;
             }
+            // Trials that refine onto the same fundamental (within `tol/4`) are one series: score
+            // only the first (trial order = ascending cluster f0).
             s.count = count as u8;
             s.score = self.score(&s, 0);
             self.accepted.push(s);

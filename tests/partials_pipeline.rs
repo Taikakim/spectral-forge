@@ -13,11 +13,12 @@ use spectral_forge::dsp::{
         MAX_SLOTS,
     },
     partial_tracker::{
-        partials_gate, sc_partials_gate, OverlayHopClock, Partial, PartialState,
+        notes_gate, partials_gate, sc_partials_gate, OverlayHopClock, Partial, PartialState,
         PartialTrackerBank, ScTrackMode, TrackerConfig,
     },
     pipeline::MAX_NUM_BINS,
 };
+use spectral_forge::dsp::note_tracker::{Note, NoteConfig};
 use spectral_forge::params::{FxChannelTarget, StereoLink};
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -372,4 +373,269 @@ fn context_new_has_no_partials() {
     let ctx = ModuleContext::new(48_000.0, 2048, 1025, 10.0, 100.0, 0.0, 0.0, false, false);
     assert!(ctx.partials.is_none());
     assert!(ctx.sc_partials.is_none());
+}
+
+// ── notes (stage 2): gate, bank, ctx ───────────────────────────────────────
+
+/// Every `ModuleType`, for gate sweeps.
+const ALL_TYPES: [ModuleType; 20] = [
+    ModuleType::Empty, ModuleType::Dynamics, ModuleType::Freeze, ModuleType::PhaseSmear,
+    ModuleType::Contrast, ModuleType::Gain, ModuleType::MidSide,
+    ModuleType::TransientSustainedSplit, ModuleType::Harmonic, ModuleType::Future,
+    ModuleType::Punch, ModuleType::Rhythm, ModuleType::Geometry, ModuleType::Modulate,
+    ModuleType::Circuit, ModuleType::Life, ModuleType::Past, ModuleType::Kinetics,
+    ModuleType::Harmony, ModuleType::Master,
+];
+
+#[test]
+fn notes_gate_truth_table() {
+    // Slot side: follows `needs_notes` (false for every module today); overlay side: the caller
+    // passes `overlay_active && view == Notes`.
+    for ty in ALL_TYPES {
+        let t = types_with(ty);
+        assert_eq!(notes_gate(&t, false), module_spec(ty).needs_notes, "{ty:?}");
+        assert!(notes_gate(&t, true), "overlay Notes view opens the gate for {ty:?}");
+    }
+    // (overlay_active, view == Notes) -> (partials gate, notes gate). The Notes view needs the
+    // overlay, so (false, true) cannot occur; the Partials view runs the partials only.
+    let empty = types_with(ModuleType::Empty);
+    for (overlay_active, notes_view, partials, notes) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (true, true, true, true),
+    ] {
+        assert_eq!(partials_gate(&empty, overlay_active), partials);
+        assert_eq!(notes_gate(&empty, notes_view), notes);
+    }
+}
+
+#[test]
+fn needs_notes_implies_the_partial_gates() {
+    // Whatever opens the notes gate also opens the partials gate (slot or overlay side), and a
+    // slot that needs notes opens the sidechain partial gate when an aux input is present.
+    for ty in ALL_TYPES {
+        let t = types_with(ty);
+        for overlay_active in [false, true] {
+            for notes_view in [false, true] {
+                if notes_view && !overlay_active {
+                    continue;
+                }
+                if notes_gate(&t, notes_view) {
+                    assert!(partials_gate(&t, overlay_active || module_spec(ty).needs_notes));
+                    if module_spec(ty).needs_notes {
+                        assert!(partials_gate(&t, false), "{ty:?}");
+                        assert!(sc_partials_gate(&t, false, false, true), "{ty:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A saw-like stack of harmonics of `f0`, `nh` of them, 1/h amplitudes.
+fn stack_signal(f0: f64, nh: usize, sr: f64, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            (1..=nh)
+                .map(|h| 0.2 / h as f64 * (std::f64::consts::TAU * f0 * h as f64 * i as f64 / sr).sin())
+                .sum::<f64>() as f32
+        })
+        .collect()
+}
+
+#[test]
+fn bank_notes_run_only_when_gated_and_reset_on_rising_edge() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let frames = common::stft_frames(&stack_signal(220.0, 8, sr as f64, n * 40), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+
+    // Partials on, notes gate closed: the note layer does not run, nothing to read.
+    bank.begin_block(true, false);
+    bank.begin_block_notes(false, false);
+    for f in &frames[..12] {
+        bank.process_main(0, f, &cfg);
+    }
+    assert!(!bank.main_partials(0).is_empty());
+    assert!(bank.main_notes(0).is_empty());
+
+    // Gate opens (rising edge): notes appear within a few hops, ids start at 0.
+    bank.begin_block(true, false);
+    let e0 = bank.epoch();
+    bank.begin_block_notes(true, false);
+    assert_ne!(bank.epoch(), e0, "notes rising edge is a reset");
+    let mut first_id = None;
+    for f in &frames[12..30] {
+        bank.process_main(0, f, &cfg);
+        let notes = bank.process_main_notes(0);
+        if first_id.is_none() {
+            first_id = notes.first().map(|n| n.id);
+        }
+    }
+    assert_eq!(first_id, Some(0));
+    let n0: Note = bank.main_notes(0)[0];
+    assert!((n0.f0_hz / 220.0 - 1.0).abs() < 0.01, "{n0:?}");
+    assert_eq!(bank.main_notes(0).len(), 1);
+
+    // Steady gate: no reset, same note id.
+    let e1 = bank.epoch();
+    bank.begin_block(true, false);
+    bank.begin_block_notes(true, false);
+    assert_eq!(bank.epoch(), e1);
+    bank.process_main(0, &frames[30], &cfg);
+    assert_eq!(bank.process_main_notes(0)[0].id, n0.id);
+
+    // Gate off for a block, on again: the trackers restart (ids from 0, no stale notes).
+    bank.begin_block(true, false);
+    bank.begin_block_notes(false, false);
+    bank.begin_block(true, false);
+    bank.begin_block_notes(true, false);
+    assert!(bank.main_notes(0).is_empty(), "stale notes survived the gap");
+}
+
+#[test]
+fn bank_resets_notes_with_the_partial_trackers() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let cfg = TrackerConfig::default();
+    let frames = common::stft_frames(&stack_signal(220.0, 8, sr as f64, n * 40), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    bank.begin_block(true, false);
+    bank.begin_block_notes(true, false);
+    for f in &frames[..20] {
+        bank.process_main(0, f, &cfg);
+        bank.process_main_notes(0);
+    }
+    assert_eq!(bank.main_notes(0).len(), 1);
+    // A hard reset (FFT size change, clear_state) drops the notes together with the partials.
+    bank.reset(sr, 4096);
+    assert!(bank.main_notes(0).is_empty());
+    assert!(bank.main_notes(1).is_empty());
+    assert!(bank.sc_notes_frame(0, 0).is_empty());
+}
+
+#[test]
+fn sidechain_notes_follow_the_ring_and_mode_switch() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let mut cfg = TrackerConfig::default();
+    cfg.sc_mode = ScTrackMode::Mono;
+    let frames = common::stft_frames(&stack_signal(330.0, 8, sr as f64, n * 40), n);
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    // Sidechain partials on, sidechain notes off: empty frames.
+    bank.begin_block(true, true);
+    bank.begin_block_notes(true, false);
+    bank.process_sc_mono(&frames[0], &frames[0], &cfg);
+    assert!(bank.sc_notes_frame(0, 0).is_empty());
+
+    // Notes on: a block of 4 hops fills the ring; hop i is read back by index, both channels
+    // see the same (mono) frames.
+    for blk in 0..6 {
+        bank.begin_block(true, true);
+        bank.begin_block_notes(true, true);
+        for h in 0..4 {
+            bank.process_sc_mono(&frames[blk * 4 + h], &frames[blk * 4 + h], &cfg);
+        }
+    }
+    let last = bank.sc_notes_frame(3, 0);
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert!((last[0].f0_hz / 330.0 - 1.0).abs() < 0.01);
+    assert_eq!(bank.sc_notes_frame(3, 1)[0].id, last[0].id);
+    // The index clamps to the last stored hop.
+    assert_eq!(bank.sc_notes_frame(99, 0)[0].id, last[0].id);
+
+    // Mono -> Stereo restarts the sidechain trackers and their notes.
+    let id_before = last[0].id;
+    cfg.sc_mode = ScTrackMode::Stereo;
+    bank.begin_block(true, true);
+    bank.begin_block_notes(true, true);
+    bank.process_sc(0, &frames[24], &cfg);
+    bank.process_sc(1, &frames[24], &cfg);
+    assert!(bank.sc_notes_frame(0, 0).is_empty(), "stale notes after the mode switch");
+    let _ = id_before;
+}
+
+/// Publishes what `ctx.notes` / `ctx.sc_notes` look like: id + 1 of the first note, 0xFFFF_FFFF
+/// when `Some` but empty, 0 when `None`; same for the sidechain in `seen_sc`.
+struct NotesProbe {
+    seen: Arc<AtomicU32>,
+    seen_sc: Arc<AtomicU32>,
+}
+
+impl SpectralModule for NotesProbe {
+    fn process(
+        &mut self,
+        _channel: usize,
+        _stereo_link: StereoLink,
+        _target: FxChannelTarget,
+        _bins: &mut [Complex<f32>],
+        _sidechain: Option<&[f32]>,
+        _curves: &[&[f32]],
+        suppression_out: &mut [f32],
+        _physics: Option<&mut spectral_forge::dsp::bin_physics::BinPhysics>,
+        ctx: &ModuleContext<'_>,
+    ) {
+        let enc = |n: Option<&[Note]>| match n {
+            Some(n) => n.first().map(|n| n.id + 1).unwrap_or(0xFFFF_FFFF),
+            None => 0,
+        };
+        self.seen.store(enc(ctx.notes), Ordering::SeqCst);
+        self.seen_sc.store(enc(ctx.sc_notes), Ordering::SeqCst);
+        suppression_out.fill(0.0);
+    }
+
+    fn reset(&mut self, _sample_rate: f32, _fft_size: usize) {}
+    fn module_type(&self) -> ModuleType { ModuleType::Gain }
+    fn num_curves(&self) -> usize { 0 }
+}
+
+fn run_notes_probe(notes: Option<&[Note]>, sc_notes: Option<&[Note]>) -> (u32, u32) {
+    let (fft_size, sample_rate) = (2048usize, 48_000.0f32);
+    let num_bins = fft_size / 2 + 1;
+    let (seen, seen_sc) = (Arc::new(AtomicU32::new(SENTINEL)), Arc::new(AtomicU32::new(SENTINEL)));
+    let mut types = [ModuleType::Empty; 9];
+    types[8] = ModuleType::Master;
+    let mut fm = FxMatrix::new(sample_rate, fft_size, &types);
+    fm.slots[0] = Some(Box::new(NotesProbe { seen: seen.clone(), seen_sc: seen_sc.clone() }));
+    let mut rm = RouteMatrix::default();
+    rm.send = [[0.0f32; MAX_SLOTS]; MAX_MATRIX_ROWS];
+    rm.send[0][8] = 1.0;
+    let mut ctx = ModuleContext::new(sample_rate, fft_size, num_bins, 10.0, 100.0, 0.0, 0.0, false, false);
+    ctx.notes = notes;
+    ctx.sc_notes = sc_notes;
+    let curves: Vec<Vec<Vec<f32>>> = (0..9)
+        .map(|_| (0..7).map(|_| vec![1.0f32; MAX_NUM_BINS]).collect())
+        .collect();
+    let sc: [Option<&[f32]>; 9] = [None; 9];
+    let targets = [FxChannelTarget::All; 9];
+    let mut supp = vec![0.0f32; num_bins];
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
+    fm.process_hop(
+        0, StereoLink::Linked, &mut bins, &sc, &targets, &curves, &rm, &ctx, &mut supp, num_bins,
+        true,
+    );
+    (seen.load(Ordering::SeqCst), seen_sc.load(Ordering::SeqCst))
+}
+
+#[test]
+fn ctx_notes_none_when_ungated_some_when_gated() {
+    // Ungated: `None` for both.
+    assert_eq!(run_notes_probe(None, None), (0, 0));
+    // Gated, nothing found: `Some(&[])` (distinct from `None`).
+    assert_eq!(run_notes_probe(Some(&[]), Some(&[])), (0xFFFF_FFFF, 0xFFFF_FFFF));
+    // Gated with notes: the first note's id is visible, per input.
+    let mut a = Note::EMPTY;
+    a.id = 6;
+    let mut b = Note::EMPTY;
+    b.id = 9;
+    assert_eq!(run_notes_probe(Some(&[a]), Some(&[b])), (7, 10));
+}
+
+#[test]
+fn context_new_has_no_notes() {
+    let ctx = ModuleContext::new(48_000.0, 2048, 1025, 10.0, 100.0, 0.0, 0.0, false, false);
+    assert!(ctx.notes.is_none());
+    assert!(ctx.sc_notes.is_none());
+    let _ = NoteConfig::default();
 }

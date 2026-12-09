@@ -1,10 +1,12 @@
 //! Note layer on top of the causal partial tracker: groups tracked partials into harmonic series.
 //! Analysis only (no separation, resynthesis or editing; design §8).
 
+pub mod sc_ring;
 pub mod series;
 pub mod tracker;
 pub mod types;
 
+pub use sc_ring::ScNoteRing;
 pub use series::SeriesFinder;
 pub use tracker::NoteTracker;
 pub use types::{

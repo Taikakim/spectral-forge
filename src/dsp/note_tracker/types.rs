@@ -42,6 +42,10 @@ pub struct NoteConfig {
     pub coast_hops: u32,
     /// Hops a dying note is still reported (state `Dying`) before it is removed.
     pub fade_hops: u32,
+    /// The series finder runs on every `finder_every`-th hop (the first hop after a reset
+    /// included); on the hops in between the notes coast on their Kalman prediction, see
+    /// `NoteTracker::process_hop`. 1 = every hop. 0 is treated as 1.
+    pub finder_every: u32,
 }
 
 impl Default for NoteConfig {
@@ -59,6 +63,7 @@ impl Default for NoteConfig {
             profile_tau_s: 0.5,
             coast_hops: 2,
             fade_hops: 2,
+            finder_every: 2,
         }
     }
 }

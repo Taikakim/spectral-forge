@@ -169,3 +169,63 @@ fn overlay_fill_and_push_do_not_allocate() {
     let f = rx.pop().unwrap();
     assert_eq!((f.source, f.sc_mode), (OverlaySource::Main1 as u8, 1));
 }
+
+/// The pipeline's path with the notes gate open: the bank runs both main channels' partials and
+/// notes, the sidechain (Mono and Stereo, with a mode switch and gate edges, which reset the
+/// trackers) fills the note ring, and the contexts' slices are read back. None of it allocates.
+#[test]
+fn bank_with_notes_gate_open_does_not_allocate() {
+    use spectral_forge::dsp::partial_tracker::{PartialTrackerBank, ScTrackMode};
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let len = (n / 4) * 120 + n;
+    // Two voices (a saw-like stack at 220 Hz and 330 Hz) plus a little noise: the finder, linking,
+    // births and deaths all run.
+    let mut s = 777u32;
+    let sig: Vec<f32> = (0..len)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let t = i as f32 / sr;
+            let v: f32 = (1..=10)
+                .map(|h| {
+                    0.05 / h as f32
+                        * ((std::f32::consts::TAU * 220.0 * h as f32 * t).sin()
+                            + (std::f32::consts::TAU * 330.0 * h as f32 * t).sin())
+                })
+                .sum();
+            v + 0.002 * (2.0 * (s as f32 / u32::MAX as f32) - 1.0)
+        })
+        .collect();
+    let frames = common::stft_frames(&sig, n);
+    assert!(frames.len() >= 100);
+    let mut cfg = TrackerConfig::default();
+    let mut bank = PartialTrackerBank::new();
+    bank.reset(sr, n);
+    let mut seen = 0usize;
+    let allocs = allocs_in(|| {
+        for (i, fr) in frames.iter().take(100).enumerate() {
+            // A gate edge and a sidechain mode switch mid-run exercise the reset paths.
+            let gate = i % 40 < 30;
+            cfg.sc_mode = if i < 50 { ScTrackMode::Mono } else { ScTrackMode::Stereo };
+            bank.begin_block(true, true);
+            bank.begin_block_notes(gate, gate);
+            if cfg.sc_mode == ScTrackMode::Mono {
+                bank.process_sc_mono(fr, fr, &cfg);
+            } else {
+                bank.process_sc(0, fr, &cfg);
+                bank.process_sc(1, fr, &cfg);
+            }
+            for ch in 0..2 {
+                bank.process_main(ch, fr, &cfg);
+                if gate {
+                    seen += bank.process_main_notes(ch).len();
+                    seen += bank.main_notes(ch).len();
+                    seen += bank.sc_notes_frame(0, ch).len();
+                }
+            }
+        }
+    });
+    assert!(seen > 0, "no notes were produced");
+    assert_eq!(allocs, 0, "notes path allocated {allocs} times");
+}

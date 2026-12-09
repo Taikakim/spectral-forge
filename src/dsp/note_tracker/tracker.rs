@@ -32,6 +32,18 @@
 //! bins present in both; with no bin in common it is `timbre_max_db` (not an automatic match,
 //! not an automatic reject: the pair's cost is then `pitch_cost + 1`).
 //!
+//! **Finder throttling** (`NoteConfig::finder_every`, default 2): the series finder is the costly
+//! part, so steps 1, 3, 4 and 6 run only on every `finder_every`-th hop (the first hop after a
+//! `reset` included). On the hops in between (`coast_hop`) every note's Kalman filter predicts one
+//! hop and the note reports the prediction as its f0; state, members, profile, level and
+//! `harmonic_count` are held, `age` still counts hops, and the candidates wait. Ids are untouched
+//! (a note only ever starts or ends on a finder hop), and the finder hops are exactly the hops a
+//! `finder_every = 1` tracker would see, so the linking logic is unchanged: only its clock is
+//! slower. `coast_hops`, `fade_hops` and the `BIRTH_HOPS` confirmation therefore count finder
+//! hops (at the default, a note that stops sounding is reported for up to 2 + 2 finder hops =
+//! 8 hops, and a new note is born two finder hops = 3 hops after its series first appears).
+//! `finder_every = 1` is exactly the unthrottled behaviour.
+//!
 //! Partial ids: the partial tracker numbers its partials from 0, so `Note::members` stores
 //! `Partial::id + 1` (0 = absent).
 
@@ -165,6 +177,8 @@ pub struct NoteTracker {
     table: IdTable,
     out: [Note; MAX_NOTES],
     n_out: usize,
+    /// Hops since `reset` (wrapping); the finder runs when it is a multiple of `finder_every`.
+    hop_counter: u32,
 }
 
 impl Default for NoteTracker {
@@ -207,6 +221,7 @@ impl NoteTracker {
             table: IdTable::new(),
             out: [Note::EMPTY; MAX_NOTES],
             n_out: 0,
+            hop_counter: 0,
         };
         t.reset(48_000.0, 2048);
         t
@@ -221,6 +236,7 @@ impl NoteTracker {
         self.n_notes = 0;
         self.n_cands = 0;
         self.n_out = 0;
+        self.hop_counter = 0;
         self.table.clear();
     }
 
@@ -231,8 +247,14 @@ impl NoteTracker {
 
     /// Process one hop of the partial tracker's output. Returns the live notes (including
     /// coasting and dying ones, see `Note::state`) ordered by id ascending. The series finder
-    /// runs every hop. Never allocates.
+    /// runs every `cfg.finder_every`-th hop, the hops in between only predict (module doc).
+    /// Never allocates.
     pub fn process_hop(&mut self, partials: &[Partial], cfg: &NoteConfig) -> &[Note] {
+        let run_finder = self.hop_counter % cfg.finder_every.max(1) == 0;
+        self.hop_counter = self.hop_counter.wrapping_add(1);
+        if !run_finder {
+            return self.coast_hop();
+        }
         let dt = self.hop_s;
         let nyq = 0.5 * self.sample_rate;
         let gate = cfg.pitch_gate_cents.max(1e-3);
@@ -535,6 +557,33 @@ impl NoteTracker {
         std::mem::swap(&mut self.cands, &mut self.next_cands);
         self.n_cands = n_next;
 
+        self.emit()
+    }
+
+    /// A hop without the series finder: every note predicts one hop and reports the prediction;
+    /// everything else is held (module doc). A note whose prediction leaves `(0, nyquist)` is
+    /// dropped, as in the unmatched case.
+    fn coast_hop(&mut self) -> &[Note] {
+        let dt = self.hop_s;
+        let nyq = 0.5 * self.sample_rate;
+        let mut w = 0;
+        for r in 0..self.n_notes {
+            let mut sl = self.notes[r];
+            sl.pred = sl.kf.predict(dt);
+            if !(sl.pred.is_finite() && sl.pred > 0.0 && sl.pred < nyq) {
+                continue;
+            }
+            sl.note.f0_hz = sl.pred;
+            sl.note.age = sl.note.age.saturating_add(1);
+            self.notes[w] = sl;
+            w += 1;
+        }
+        self.n_notes = w;
+        self.emit()
+    }
+
+    /// Fills `out` from the live notes (level, confidence) and returns it.
+    fn emit(&mut self) -> &[Note] {
         // ── 7. Output ──────────────────────────────────────────────────────
         for i in 0..self.n_notes {
             let sl = &mut self.notes[i];

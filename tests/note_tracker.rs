@@ -518,7 +518,8 @@ fn dense_input_does_not_overflow_notes() {
 fn lifecycle(present: &[bool]) -> Vec<Option<(PartialState, u32)>> {
     let mut ps = Vec::new();
     stack(&mut ps, 220.0, 1..=8, 0.1);
-    let cfg = NoteConfig::default();
+    // The finder runs every hop here: the state sequence below is in hops (task 13 throttling).
+    let cfg = NoteConfig { finder_every: 1, ..NoteConfig::default() };
     let mut nt = NoteTracker::new();
     nt.reset(SR, N);
     present
@@ -576,4 +577,31 @@ fn level_db_is_always_finite() {
         assert_notes_valid(nt.process_hop(&ps, &NoteConfig::default()));
     }
     assert_eq!(nt.notes().len(), 1);
+}
+
+#[test]
+fn throttled_finder_keeps_one_id_and_notes_die() {
+    // Default `finder_every = 2`: a held stack is one note with one id on every hop once born
+    // (also on the hops without the finder), then dies after the sound stops.
+    let mut ps = Vec::new();
+    stack(&mut ps, 220.0, 1..=8, 0.1);
+    let cfg = NoteConfig::default();
+    assert_eq!(cfg.finder_every, 2);
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, N);
+    let mut ids = Vec::new();
+    let mut counts = Vec::new();
+    for hop in 0..40 {
+        let out = nt.process_hop(if hop < 20 { &ps } else { &[] }, &cfg);
+        assert_notes_valid(out);
+        counts.push(out.len());
+        ids.extend(out.iter().map(|n| n.id));
+        if let Some(n) = out.first() {
+            assert!((n.f0_hz / 220.0 - 1.0).abs() < 0.01, "{n:?}");
+        }
+    }
+    ids.dedup();
+    assert_eq!(ids, [0], "ids {ids:?}");
+    assert!(counts[8..20].iter().all(|&c| c == 1), "{counts:?}");
+    assert_eq!(counts[39], 0, "{counts:?}");
 }
