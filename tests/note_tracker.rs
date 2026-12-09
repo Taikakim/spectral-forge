@@ -79,6 +79,40 @@ fn chord(f0s: &[f32], nh: u32) -> Vec<Partial> {
     ps
 }
 
+/// Whether some series sits within 10 cents of `f0` and holds at least 4 harmonics.
+fn has_series_near(out: &[Series], f0: f32) -> bool {
+    out.iter().any(|s| cents(s.f0_hz, f0).abs() <= 10.0 && s.count >= 4)
+}
+
+/// A wide-band saw-like bass (harmonics 1..60, 0.1/h) plus a non-harmonic treble voice (harmonics
+/// 1..8, 0.05/h): the treble's partials sit on or near the bass's dense upper comb and must not
+/// be swallowed as "shared" with it. Observed: see `bass_plus_treble_report`.
+fn bass_treble(bass: f32, treble: f32) -> Vec<Partial> {
+    let mut ps = Vec::new();
+    stack(&mut ps, bass, 1..=60, 0.1);
+    stack(&mut ps, treble, 1..=8, 0.05);
+    ps
+}
+
+#[test]
+fn bass_plus_treble_both_found() {
+    // Pairs from the review probe. At a6e692d (no beyond-cap sharing) the first two found the
+    // treble and the last two did not; the first two are required, the others are recorded.
+    let mut f = SeriesFinder::new();
+    for (i, &(bass, treble)) in [(55.0f32, 700.0f32), (82.4, 1500.0), (55.0, 1234.0), (41.2, 987.0)].iter().enumerate() {
+        let ps = bass_treble(bass, treble);
+        let out = f.find(&ps, &NoteConfig::default()).to_vec();
+        let bass_found = has_series_near(&out, bass);
+        let treble_found = has_series_near(&out, treble);
+        eprintln!("bass {bass} treble {treble}: bass found {bass_found}, treble found {treble_found}, series f0 {:?}",
+            out.iter().map(|s| (s.f0_hz * 10.0).round() / 10.0).collect::<Vec<_>>());
+        assert!(bass_found, "bass {bass} lost");
+        if i < 2 {
+            assert!(treble_found, "treble {treble} over bass {bass} lost");
+        }
+    }
+}
+
 #[test]
 fn three_note_chord() {
     let notes = [261.626f32, 329.628, 391.995]; // C4 E4 G4 (equal temperament)
@@ -346,7 +380,11 @@ fn check_crossing(lo: f64, hi: f64, secs: f64) {
     let (fr1, fr2) = (f_of(rising, a1), f_of(rising, a2));
     let (ff1, ff2) = (f_of(falling, a1), f_of(falling, a2));
     eprintln!("crossing {lo}-{hi} Hz {secs} s: rising id {rising} {fr1:?}->{fr2:?}, falling id {falling} {ff1:?}->{ff2:?}");
-    eprintln!("crossing ids: {:?}", distinct_ids(&run.notes));
+    let ids = distinct_ids(&run.notes);
+    eprintln!("crossing ids: {ids:?}");
+    // Measured 7 ids at 400-800 Hz (two voices plus five junk notes; 4 before the beyond-cap
+    // narrowing); a regression towards the 18-id behaviour of the low register must fail here.
+    assert!(ids.len() <= 9, "{} distinct ids: {ids:?}", ids.len());
     let (fr1, fr2) = (fr1.expect("rising id alive after the crossing"), fr2.expect("rising id alive"));
     let (ff1, ff2) = (ff1.expect("falling id alive after the crossing"), ff2.expect("falling id alive"));
     assert!(fr2 > fr1, "rising id keeps rising after the crossing");
@@ -426,4 +464,68 @@ fn dense_input_does_not_overflow_notes() {
         assert_notes_valid(nt.process_hop(&ps, &cfg));
     }
     assert!(nt.process_hop(&ps, &cfg).len() <= MAX_NOTES);
+}
+
+/// Per-hop `(state, id)` of the single note of a hand-built run, `None` when there is none.
+fn lifecycle(present: &[bool]) -> Vec<Option<(PartialState, u32)>> {
+    let mut ps = Vec::new();
+    stack(&mut ps, 220.0, 1..=8, 0.1);
+    let cfg = NoteConfig::default();
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, N);
+    present
+        .iter()
+        .map(|&p| {
+            let out = nt.process_hop(if p { &ps } else { &[] }, &cfg);
+            assert!(out.len() <= 1, "{out:?}");
+            out.first().map(|n| (n.state, n.id))
+        })
+        .collect()
+}
+
+#[test]
+fn note_lifecycle_states() {
+    use PartialState::*;
+    let cfg = NoteConfig::default();
+    assert_eq!((cfg.coast_hops, cfg.fade_hops), (2, 2));
+    // 6 hops of sound, then silence: seen (candidate), Born, Active x4, Coasting x2, Dying x2, gone.
+    let mut present = vec![true; 6];
+    present.extend([false; 6]);
+    let seq = lifecycle(&present);
+    let states: Vec<Option<PartialState>> = seq.iter().map(|o| o.map(|(s, _)| s)).collect();
+    assert_eq!(
+        states,
+        [
+            None, Some(Born), Some(Active), Some(Active), Some(Active), Some(Active),
+            Some(Coasting), Some(Coasting), Some(Dying), Some(Dying), None, None
+        ]
+    );
+    // A 2-hop gap (Coasting twice) and the same partials back: same id, Active again.
+    let mut present = vec![true; 5];
+    present.extend([false; 2]);
+    present.extend([true; 3]);
+    let seq = lifecycle(&present);
+    let id = seq[1].expect("born at hop 1").1;
+    assert!(seq[5..7].iter().all(|o| matches!(o, Some((Coasting, i)) if *i == id)), "{seq:?}");
+    assert!(seq[7..].iter().all(|o| matches!(o, Some((Active, i)) if *i == id)), "{seq:?}");
+    // After the gap is longer than coast + fade the note is gone and a new id is born.
+    let mut present = vec![true; 5];
+    present.extend([false; 6]);
+    present.extend([true; 3]);
+    let seq = lifecycle(&present);
+    assert!(seq[10].is_none());
+    let new_id = seq.last().unwrap().expect("reborn").1;
+    assert_ne!(new_id, id);
+}
+
+#[test]
+fn level_db_is_always_finite() {
+    let mut ps = Vec::new();
+    stack(&mut ps, 220.0, 1..=8, 1.0e19);
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, N);
+    for _ in 0..4 {
+        assert_notes_valid(nt.process_hop(&ps, &NoteConfig::default()));
+    }
+    assert_eq!(nt.notes().len(), 1);
 }

@@ -53,6 +53,9 @@ const GHOST_FRACTION: f32 = 0.5;
 const BIRTH_HOPS: u32 = 2;
 /// Lower clamp of a real profile bin (dB relative to the strongest harmonic).
 const PROFILE_FLOOR_DB: f32 = -120.0;
+/// Cap on one member's power (amp^2, +120 dB re full scale) so a huge amplitude cannot make the
+/// power sum, and with it `level_db`, infinite.
+const MAX_POWER: f32 = 1.0e12;
 const NONE: u8 = u8::MAX;
 const INF: f32 = f32::INFINITY;
 
@@ -458,7 +461,7 @@ impl NoteTracker {
                 }
                 let mut ov: CostMatrix = [[0.0; MAX_NOTES]; MAX_NOTES];
                 for s in 0..ns {
-                    if series_match[s] != NONE {
+                    if series_match[s] != NONE || ghost[s] || too_quiet[s] {
                         continue;
                     }
                     for &m in self.series[s].members.iter().filter(|&&m| m != 0) {
@@ -470,7 +473,11 @@ impl NoteTracker {
                 for c in 0..self.n_cands {
                     let need = MEMBER_FRACTION * self.cands[c].total_pow;
                     for s in 0..ns {
-                        if series_match[s] != NONE || !(ov[c][s] > 0.0 && ov[c][s] >= need) {
+                        if series_match[s] != NONE
+                            || ghost[s]
+                            || too_quiet[s]
+                            || !(ov[c][s] > 0.0 && ov[c][s] >= need)
+                        {
                             continue;
                         }
                         let k = link_cost(
@@ -516,7 +523,7 @@ impl NoteTracker {
                         } else {
                             let p = &partials[m as usize - 1];
                             cd.members[h] = p.id.wrapping_add(1);
-                            cd.mem_pow[h] = p.amp * p.amp;
+                            cd.mem_pow[h] = (p.amp * p.amp).min(MAX_POWER);
                             total += cd.mem_pow[h];
                         }
                     }
@@ -531,7 +538,7 @@ impl NoteTracker {
         // ── 7. Output ──────────────────────────────────────────────────────
         for i in 0..self.n_notes {
             let sl = &mut self.notes[i];
-            sl.note.level_db = 10.0 * (sl.total_pow + 1e-12).log10();
+            sl.note.level_db = 10.0 * (sl.total_pow.min(MAX_POWER * MAX_NOTE_HARMONICS as f32) + 1e-12).log10();
             let q = if sl.score > 0.0 { sl.score / (sl.score + 4.0) } else { 0.0 };
             sl.note.confidence = (q * (sl.note.age as f32 / 8.0).min(1.0)).clamp(0.0, 1.0);
             self.out[i] = sl.note;
@@ -592,7 +599,7 @@ fn set_members(sl: &mut Slot, series: &Series, partials: &[Partial]) {
             sl.mem_pow[h] = 0.0;
         } else {
             let p = &partials[m as usize - 1];
-            let pow = p.amp * p.amp;
+            let pow = (p.amp * p.amp).min(MAX_POWER);
             sl.note.members[h] = p.id.wrapping_add(1);
             sl.mem_pow[h] = pow;
             total += pow;

@@ -35,7 +35,8 @@
 //!    "not made only of shared members"; for the defaults 3 >= 2). Shared bits are set on both
 //!    the later series and the series that first claimed the partial. A partial that no series
 //!    claimed but that lies on a harmonic above the 32-harmonic cap of a selected series counts as
-//!    shared too (task 12: otherwise a full-band saw spawns octave ghosts). The result is sorted
+//!    shared too when the later series is an integer-ratio (2..=8) ghost of that series (task 12:
+//!    otherwise a full-band saw spawns octave ghosts). The result is sorted
 //!    by final score, descending.
 
 use super::types::{NoteConfig, Series, MAX_NOTES, MAX_NOTE_HARMONICS};
@@ -339,18 +340,42 @@ impl SeriesFinder {
         }
     }
 
-    /// True when unclaimed partial `i` lies within `half_tol` cents of a harmonic number above
-    /// `MAX_NOTE_HARMONICS` of an already selected series: that series explains it, it just has no
-    /// slot for it. Without this a wide-band saw yields octave and twelfth ghosts (f0 x 2, x 3,
-    /// ...) whose upper members are the true series' harmonics 33 and up, which look unshared.
-    fn beyond_cap(&self, i: usize, half_tol: f32) -> bool {
+    /// True when unclaimed partial `i` of a later series at `f0_later` is explained by a harmonic
+    /// above `MAX_NOTE_HARMONICS` of an already selected series `o`, which has no slot for it.
+    /// Without this a wide-band saw yields ghosts (f0 x 2, x 3, or a comb of unrelated f0s)
+    /// whose upper members are the true series' harmonics 33 and up and look unshared.
+    ///
+    /// Above harmonic ~58 a +-`tol/2` window around every harmonic covers all frequencies, so a
+    /// plain window test would swallow an unrelated higher voice over a wide-band bass. Two
+    /// narrower conditions are used instead:
+    /// - the later series is an integer-ratio ghost of `o` (`f0_later / o.f0` within `tol/2` cents
+    ///   of an integer 2..=`MAX_SUBHARMONIC_CAP`: the octave, twelfth, ...), and the partial is
+    ///   within `tol/2` of a harmonic of `o`; or
+    /// - the partial is within `tol/6` (about the tracker's accuracy on a stationary partial, 5
+    ///   cents at the default) of a harmonic of `o`: a bass's own upper partials sit that close,
+    ///   a foreign partial does so only by chance (about 30 % at harmonic 50).
+    fn beyond_cap(&self, i: usize, f0_later: f32, tol: f32) -> bool {
         let f = self.fr[i];
+        let half_tol = 0.5 * tol;
         self.out.iter().any(|o| {
             if f < (MAX_NOTE_HARMONICS as f32 + 0.5) * o.f0_hz {
                 return false; // cheap reject: not above the cap
             }
             let hh = (f / o.f0_hz).round();
-            hh > MAX_NOTE_HARMONICS as f32 && abs_cents(f, hh * o.f0_hz) <= half_tol
+            // |cents| ~ 1731 |f / (hh f0) - 1| for small offsets (no log2 in this hot path).
+            let rel = (f / (hh * o.f0_hz) - 1.0).abs();
+            if rel * 1731.2 <= tol / 6.0 {
+                return true;
+            }
+            if rel * 1731.2 > half_tol * 1.05 {
+                return false;
+            }
+            let off = abs_cents(f, hh * o.f0_hz);
+            let k = (f0_later / o.f0_hz).round();
+            k >= 2.0
+                && k <= MAX_SUBHARMONIC_CAP as f32
+                && abs_cents(f0_later, k * o.f0_hz) <= half_tol
+                && off <= half_tol
         })
     }
 
@@ -368,7 +393,7 @@ impl SeriesFinder {
                 continue;
             }
             let i = m as usize - 1;
-            if self.owner[i] == 0 && !self.beyond_cap(i, half_tol) {
+            if self.owner[i] == 0 && !self.beyond_cap(i, s.f0_hz, cfg.tol_cents) {
                 count += 1;
                 unshared += 1;
             } else if abs_cents(self.fr[i], h as f32 * s.f0_hz) <= half_tol {
