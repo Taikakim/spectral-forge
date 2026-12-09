@@ -202,7 +202,7 @@ fed the same way. Estimates, recomputed at most a few times a second:
   Nothing extra is drawn when nothing is hovered (calm by default). The mockup of the first idea
   (`.superpowers/brainstorm/*/content/chord-rows.html`) is superseded by this: same rows, no arcs.
 - The key text is drawn at the bottom left of the curve area above the note line, small, with a
-  faint backing. The key text, the chord row and the arcs are all behind the one `show_harmony`
+  faint backing. The key text, the chord row and its hover effects are all behind the one `show_harmony`
   switch, off by default.
 
 Amendments the build makes to the UI spec: §10.2 (strip height with the note line, lighter drawing),
