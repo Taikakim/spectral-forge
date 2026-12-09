@@ -111,7 +111,8 @@ call.
 **As built (2026-12-09; the code and UI spec §10.9 are the source of truth where they differ from this text):**
 - **The memory survives closing and reopening the editor window** (the editor's user state lives
   as long as the plugin instance), unlike §4 approach 1's "starts empty when the editor opens". The
-  first update after a reopen ages it by at most 1 s of wall-clock time. A new plugin instance starts empty.
+  first update after a reopen ages it by the real elapsed time since the previous update, capped at
+  `TAU_KEY_S` = 20 s (later stalls: 1 s per GUI frame). A new plugin instance starts empty.
 - **Memory ageing source.** By hop clock while note frames flow; by wall clock only after
   `WALL_AGE_AFTER_S` = 0.25 s without a fed note frame (never both for the same span: the first feed
   afterwards calls `forget_hop`). A change of source, sidechain mode or stereo mode also clears it.
@@ -120,8 +121,19 @@ call.
   second"; the 300 ms chord dwell is fed the time those frames cover, so it is unaffected.
 - **Bar width.** Core half-width 5 px (the note outline radius), then a 12 px falloff: about 3.4
   outline radii to zero in all, against §5.3's "about 2.5 dot radii".
-- **Missing chord tones** are placed relative to *all* sounding semitones, not only the sounding chord
-  tones, so a far non-chord note can move a dashed block by an octave (parked minor).
+- **Chord reading uses its own 0.5 s accumulator** (`TAU_CHORD_S`, `NoteMemory::sounding_now`),
+  because the 6 s bar memory kept old chords for 14-20 s: Am -> C -> G7 held 2 s each never showed C
+  or G7. The key and the bars keep the slow memories. Tuned by a simulation test (0.3-0.8 s; 0.5 s
+  shows every change within about a second and still reads notes only 2 dB above the threshold).
+- **Missing chord tones** are placed relative to the sounding *chord tones* of the fast chord memory
+  only (an out-of-chord note does not move a dashed block), and a chord tone that still has a name
+  block is not also drawn dashed (`collect_chord_missing`).
+- **No `C6` template.** There are nine templates (maj, min, dim, aug, sus2, sus4, maj7, m7, 7); the
+  alternative readings of a note set come from those, e.g. C E G A with C in the bass reads
+  `Am7/C`, also `C`, `Am/C`.
+- **Name line:** clipped to its rectangle, with hysteresis between near-equal neighbours
+  (`PARTIAL_NOTE_NAME_HYSTERESIS`); the chord hover effects stand down while a note outline wins
+  the tooltip; key and chord are also refreshed while no note frames arrive (wall-clock ageing).
 - **Chord label font** is `FONT_SIZE_TINY` (8 px); the key text is `PARTIAL_KEY_TEXT_PX` (12 px) in the
   tonic's pitch-class hue (neutral for the unsure dash), on a faint backing.
 - **Wrong-typed settings.** The three new flags have serde defaults for a *missing* field; a field of
@@ -199,16 +211,17 @@ fed the same way. Estimates, recomputed at most a few times a second:
 - **Key:** correlate the histogram with the 24 Krumhansl-Kessler major and minor profiles; report
   `Tonic major|minor` with a confidence (best minus second best, normalised). Below a confidence
   floor, or with fewer than a minimum amount of evidence, show "—".
-- **Chord (one reading shown, alternatives on hover).** Input: the pitch classes of notes whose bar
+- **Chord (one reading shown, alternatives on hover).** Input: the pitch classes of notes whose
   strength is above a small threshold (so an arpeggio still reads as a chord, and a note that just
-  stopped does not vanish at once). Score every candidate (triads: maj, min, dim, aug, sus2, sus4;
+  stopped does not vanish at once). As built this is the fast 0.5 s chord memory, not the 6 s bar
+  memory (see "As built" above). Score every candidate (triads: maj, min, dim, aug, sus2, sus4;
   sevenths: maj7, m7, 7; a short fixed template table, no extensions beyond that) by: chord tones
   present, chord tones missing, sounding notes the chord does not explain, and whether the root is
   the lowest note. The best reading above a score floor is **the** chord; the others (up to two)
-  are kept only for the tooltip ("also reads as C6/A"). Fewer than two distinct pitch classes shows
+  are kept only for the tooltip ("also reads as C, Am/C"). Fewer than two distinct pitch classes shows
   nothing. The shown chord changes only after the same candidate has led for about 300 ms, so it
-  does not flicker. The same note set can legitimately give several readings (C E G A = `Am7/C`
-  and `C6`); that is expected. In practice one chord is present at a time, so one reading is shown.
+  does not flicker. The same note set can legitimately give several readings (C E G A with C in the
+  bass = `Am7/C`, `C` and `Am/C`; there is no `C6` template); that is expected. In practice one chord is present at a time, so one reading is shown.
 - **Chord label (Kim's idea: abbreviated names under each root).** In a row directly under the
   note-name line (inside the curve area, height `PARTIAL_CHORD_ROW_PX`, about 14, scaled) the
   chord's **abbreviated quality** (`m`, `m7`, `maj7`, `7`, `dim`, `aug`, `sus2`, `sus4`; nothing for
@@ -259,7 +272,7 @@ can be added as one more option without touching the memory.
 - `NoteMemory`: accumulation adds and saturates; decay halves as the time constant says; a pitch
   that returns relights; clears on a hop gap and on an FFT change; the semitone bin of a
   quarter-tone-detuned note is the nearest one.
-- Chord: a note set A C E G gives `Am7` as the shown reading, with `C6` among the alternatives; ranking prefers the reading with the root in the bass; an extra non-chord note lowers a reading but does not
+- Chord: a note set A C E G gives `Am7` as the shown reading, with `C` and `Am` among the alternatives; ranking prefers the reading with the root in the bass; an extra non-chord note lowers a reading but does not
   remove it; the sets of dimmed notes and of missing chord tones for a hovered reading are correct, and a missing tone is placed at the octave nearest the sounding chord notes.
 - Memory lifetime: a hop gap ages the memory by the gap instead of clearing it; an FFT-size change
   clears it.

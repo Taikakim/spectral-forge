@@ -1,5 +1,7 @@
 # Note aurora, steadier markers and harmony readout — Implementation Plan
 
+> **Status:** IMPLEMENTED-pending-Kim's-check (built 2026-12-09, all 11 tasks plus a final-review fix wave on `feature/next-gen-modules-plans`; see `docs/superpowers/STATUS.md`, where it is listed as IN PROGRESS until Kim has judged it in Bitwig: `docs/superpowers/2026-12-09-aurora-bitwig-checklist.md`). Where this plan and the code differ, the code, the design's "As built" notes and UI spec §10.9 win (for example the chord label reads a separate 0.5 s accumulator, not the 6 s bar memory, and there is no `C6` template).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make the Notes view glanceable: median-steadied markers, aurora bars with a decaying pitch memory, notes that fade instead of vanishing, a fixed note-name line, one chord label under its root, and an optional key readout.

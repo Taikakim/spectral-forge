@@ -675,8 +675,9 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
   (`partials_overlay`), not as host parameters. A saved view other than 0 (Partials) / 1 (Notes)
   loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c; an old
   save without `show_bars` / `show_note_line` / `show_harmony` loads true / true / false. A value of
-  the wrong type in any field makes the whole overlay blob fail to deserialise, so all overlay
-  settings load as the defaults (the same as for every other field). The Tune panel's open/closed state is not saved.
+  the wrong type in any field makes serde reject the whole overlay blob (there is no per-field
+  fallback, as for every other field): a fresh load then uses the defaults for all overlay settings,
+  and an existing instance keeps its previous value. The Tune panel's open/closed state is not saved.
   If a saved source is not offered in the current mode (for example `SC R` after switching to
   Mono), it falls back to the nearest button (`SC`).
 
@@ -722,13 +723,16 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_CHORD_TEXT_L` / `PARTIAL_CHORD_TEXT_C` | 0.78 / 0.12 | OKLCH lightness / chroma of the chord label, the missing-tone blocks and the key text |
 | `PARTIAL_CHORD_BACKING` | rgba(30, 30, 30, 30) premultiplied | faint backing of the hovered chord label |
 | `PARTIAL_MISSING_ALPHA` | 0.85 | stroke alpha of a missing chord tone's dashed block |
+| `PARTIAL_NOTE_NAME_HYSTERESIS` | 0.25 | a rival neighbouring semitone's name block replaces the one shown last frame only when stronger by this relative margin |
+| `PARTIAL_CHORD_GLYPH_W_FRAC` | 0.6 | glyph width as a fraction of the font size, for the chord label's estimated hit rectangle |
 | `PARTIAL_KEY_TEXT_PX` | 12.0 px | key readout font size |
 | `PARTIAL_KEY_PAD_PX` | 4.0 px | key readout inset from the left edge and from the note-name line; its backing grows by half of it |
 | `PARTIAL_KEY_BACKING` | rgba(20, 20, 20, 120) premultiplied | faint backing of the key readout |
 | `PARTIAL_TRAIL_AGE_MIN_ALPHA` | 0.25 | Notes-view trail alpha at the oldest end of the strip |
 
 The pure-logic constants of the pitch memory and the harmony readings are `pub const`s of
-`dsp/note_tracker/memory.rs` and `harmony.rs` (listed in §10.9), not theme constants.
+`dsp/note_tracker/memory.rs` (`TAU_BARS_S` 6 s, `TAU_KEY_S` 20 s, `TAU_CHORD_S` 0.5 s, `ACC_REF` 1)
+and `harmony.rs` (listed in §10.9), not theme constants.
 
 ### 10.7 Code reference
 
@@ -737,8 +741,9 @@ Overlay mapping helpers must match `bin_x` for the same frequency (checked withi
 
 - `src/editor/partial_overlay.rs`: `paint_partial_overlay` (dispatch), `paint_notes_view` (the
   Notes-view paint order, §10.9), `collect_aurora_bars` / `paint_aurora_bars` / `hit_test_bar`,
-  `note_line_layout` / `collect_note_line` / `resolve_block_overlaps` / `paint_note_line`,
-  `collect_chord_label` / `hit_test_chord_label` / `collect_missing_blocks` / `paint_chord_label`,
+  `note_line_layout` / `collect_note_line` / `resolve_block_overlaps(_with)` / `paint_note_line`,
+  `collect_chord_label` / `hit_test_chord_label` / `collect_missing_blocks` /
+  `collect_chord_missing` / `paint_chord_label`,
   `format_key_text` / `collect_key_text`, `NotesLayers` (the layers' state), `feed_note_memory`.
 - `src/dsp/note_tracker/memory.rs` and `harmony.rs`: the pure logic behind the layers (no egui).
 - Tests: `tests/partial_overlay.rs` (primitive collectors, hover, layout, settings), `tests/note_memory.rs`
@@ -818,8 +823,9 @@ of it is Notes view only: the Partials view draws none of it and a switch to Par
 `PARTIAL_CALM_MEDIAN_HOPS` (7, about 80 ms at 44.1 kHz and FFT 2048) hops of `log2(freq_hz)` as the
 input of its 1-euro glide, so a one-hop wrong value does not move a marker. While the ring fills the
 median is taken over the filled part (a single sample passes unchanged; an even count takes the
-lower-middle value). It applies to both views (the core is shared), adds about 3 hops of latency, and a
-take-over carries the ring with the entry. Levels are not medianed.
+lower-middle value). It applies to both views (the core is shared), and a take-over carries the ring
+with the entry. Levels are not medianed. A real step in pitch is followed once 4 of the 7 samples are
+new: after the 4th new sample, about 3-4 hops, roughly 35-46 ms at FFT 2048 (44.1 / 48 kHz).
 
 **Switches.** The Tune panel's **Layers** row (§10.5) holds `Bars`, `Names` and `Harmony`, saved as
 `show_bars` (default on), `show_note_line` (default on) and `show_harmony` (default off). Harmony
@@ -832,17 +838,25 @@ the Calm evidence weight of the note's level above the tracker threshold (`PARTI
 1); the bin also remembers the level and confidence of its latest contribution. Every hop the
 accumulators decay by `exp(-dt / TAU_BARS_S)`, `TAU_BARS_S` = 6 s. Strength is `s = 1 - exp(-acc /
 ACC_REF)` (`ACC_REF` = 1), so repeated notes saturate. A pitch-class histogram, fed the same way,
-decays with `TAU_KEY_S` = 20 s.
+decays with `TAU_KEY_S` = 20 s. A third accumulator per semitone, fed the same way with the same
+weight, decays with `TAU_CHORD_S` = 0.5 s (`1 - exp(-acc / ACC_REF)` read by `sounding_now`): it is
+the input of the chord reading (below). The 6 s bar memory would keep an old chord's notes for
+14-20 s after a change, so the chord label reads this fast one; the key and the bars keep the slow
+ones.
 
 **Lifetime of the memory.** It lives in the editor's user state, which nih-plug-egui keeps for the
-plugin instance, so closing and reopening the window keeps it (the first update after a reopen ages
-it by at most 1 s of wall-clock time; a new plugin instance starts empty). It ages
+plugin instance, so closing and reopening the window keeps it, aged by the time the window was closed
+(the first update after a reopen ages it by the real elapsed time, capped at `TAU_KEY_S` = 20 s: the
+bars are gone after a long close and the key history has faded; a new plugin instance starts empty).
+It ages
 by the **hop clock** while note frames flow: a hop gap (transport stop, seek, loop, a stalled GUI)
 ages it by the elapsed time of the gap (gap size capped at `TAU_KEY_S`) instead of clearing it, so
 the notes played lately stay across a looped section. Only after `WALL_AGE_AFTER_S` (0.25 s)
 without a fed note frame (overlay off, Partials view, audio stopped) does it age by **wall-clock
-time** (at most 1 s per GUI frame); the first note frame afterwards ignores its hop gap, so no span
-is aged twice. Turning the overlay off and on, and switching Partials/Notes, keep the memory. It is
+time** (at most `WALL_AGE_CAP_S` = 1 s per GUI frame, except the first frame after the editor opened,
+see above); each such step also refreshes the key and feeds the chord stabiliser, so a stopped host
+does not leave the key text or a chord label up. The first note frame afterwards ignores its hop
+gap, so no span is aged twice. Turning the overlay off and on, and switching Partials/Notes, keep the memory. It is
 cleared by a change of source, sidechain mode or stereo mode (the same key that clears the trail),
 and by a sample-rate or FFT-size change.
 
@@ -875,14 +889,18 @@ one tick per semitone on the axis (`PARTIAL_NOTE_TICK_PX`, `PARTIAL_NOTE_TICK_C_
 `C{oct}` label under every C tick, and for every semitone with a bar a coloured name block (pitch
 class name without octave, `PARTIAL_NOTE_BLOCK_HALF_PX` half-width, pitch-class hue, lightness and
 chroma `PARTIAL_NOTE_BLOCK_L` / `_C` times `0.4 + 0.6 * s`) at the semitone's x, hiding a C label
-under it. Where two blocks overlap, the stronger stays (the earlier on a tie). Nothing is drawn until
+under it. Where two blocks overlap, the stronger stays (the earlier on a tie), with hysteresis: a
+block shown last frame is replaced only by a rival stronger by the relative margin
+`PARTIAL_NOTE_NAME_HYSTERESIS`, so near-equal neighbours do not flip. Everything on the line is
+clipped to the line's rectangle (no overhang at the axis ends). Nothing is drawn until
 a sample rate is known. Only brightness and colour change; the positions never move. The line stays
 above the trail strip (§10.2).
 
 **Chord label** (Harmony layer; the chord row of `PARTIAL_CHORD_ROW_PX` directly under the note-name
 line, reserved only while `show_harmony` is on). Every 4th fed note frame the readings are recomputed
-from the memory: the pitch classes with bar strength at or above `CHORD_MIN_STRENGTH` (0.15) are
-scored against 12 roots times the 9 templates maj, min, dim, aug, sus2, sus4, maj7, m7, 7. Score
+from the fast chord memory (`TAU_CHORD_S` = 0.5 s, so a changed chord is read within about a second
+and the old notes are gone): the pitch classes with chord strength at or above `CHORD_MIN_STRENGTH`
+(0.15) are scored against 12 roots times the 9 templates maj, min, dim, aug, sus2, sus4, maj7, m7, 7. Score
 = strength-weighted share of chord tones present, minus `0.6` times the missing share, minus the share
 of sounding strength the chord does not explain, plus `0.1` if the root is the lowest sounding
 class; readings under `CHORD_SCORE_FLOOR` (0.5) are dropped, the best three kept. Qualities other
@@ -906,18 +924,24 @@ led for `CHORD_DWELL_S` (0.3 s).
      strength;
   2. each chord tone that is not sounding is drawn as a **dashed outline block** (dash
      `PARTIAL_DASH_ON_PX` / `_OFF_PX`, alpha `PARTIAL_MISSING_ALPHA`, name inside, no fill) in the
-     note-name line, at the octave nearest the sounding notes (inside their span if there is room,
-     else the nearest octave above or below). Nothing dashed is drawn in the curve area.
+     note-name line, at the octave nearest the sounding chord tones (chord memory at or above
+     `CHORD_MIN_STRENGTH`, pitch class in the chord: inside their span if there is room, else the
+     nearest octave above or below; an out-of-chord note does not move it). A chord tone that still
+     has a name block on the line is never also drawn dashed. Nothing dashed is drawn in the curve
+     area.
+  3. Both effects stand down while a note outline is under the cursor (the outline wins the
+     tooltip, so it wins the effects).
   Nothing extra is drawn when nothing is hovered. No connecting lines.
 - **Tooltip:** the best reading's full name (`Am7`, or `Am7/C` with a slash bass that is a chord
-  tone), then `" · also reads as C6, ..."` with the other readings' names (up to two), omitted when
-  there are none.
+  tone), then `" · also reads as C, Am/C"` with the other readings' names (up to two), omitted when
+  there are none. Example: C E G A with C in the bass reads `Am7/C · also reads as C, Am/C` (there
+  is no `C6` template; alternatives come from the nine templates).
 
 **Key readout** (Harmony layer). Text at the bottom left of the curve area directly above the
 note-name line (above the chord row if the line is off), font `PARTIAL_KEY_TEXT_PX`, inset
 `PARTIAL_KEY_PAD_PX` from the left edge and the line, on a faint backing `PARTIAL_KEY_BACKING`. Text
 `"{Tonic} {major|minor}"` (sharps: `A minor`, `C# major`) in the tonic's pitch-class hue, or an em dash
-`"—"` (neutral colour) while unsure. The key is the best Pearson correlation of the memory's
+`"—"` (`LABEL_DIM`) while unsure. The key is the best Pearson correlation of the memory's
 pitch-class histogram with the 24 Krumhansl-Kessler profiles; it is "unsure" when the histogram
 sums to less than `KEY_MIN_EVIDENCE` (1.0), is flat, or the winner leads the runner-up by less than
 `KEY_MIN_CONFIDENCE` (0.05). It is recomputed with the chords (every 4th fed note frame) and, with

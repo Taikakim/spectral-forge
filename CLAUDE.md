@@ -143,8 +143,9 @@ src/
       tracker.rs      — NoteTracker: links series into notes (membership overlap, then pitch
                         gate and timbre), Kalman f0, births/coasting/fades; finder every 2nd hop
       sc_ring.rs      — ScNoteRing: per-block ring of sidechain note frames, read by hop index
-      memory.rs       — NoteMemory: decaying per-semitone pitch memory (MIDI 16..=135, tau 6 s) and
-                        pitch-class histogram (tau 20 s); pure, GUI-side, fixed arrays
+      memory.rs       — NoteMemory: decaying per-semitone pitch memory (MIDI 16..=135, tau 6 s),
+                        pitch-class histogram (tau 20 s) and a fast chord accumulator (tau 0.5 s,
+                        read by `sounding_now` for the chord label); pure, GUI-side, fixed arrays
       harmony.rs      — estimate_key (Krumhansl-Kessler), rank_chords / ChordStabilizer (9 chord
                         qualities, 0.3 s dwell), missing_tones; pure, GUI-side
     utils.rs          — shared DSP helpers (linear_to_db, etc.)

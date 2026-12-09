@@ -37,8 +37,9 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 
 8. Hold one note for about 10 seconds. Look for: its bar gets brighter and longer over the first
    few seconds, then stops growing (it saturates).
-9. Release it. Look for: the bar shortens and dims by itself over several seconds (the time constant
-   is 6 s; a note held for a long time takes tens of seconds to vanish, a short blip a few seconds).
+9. Release it. Look for: the bar shortens and dims by itself (the time constant is 6 s); it falls
+   below the bar threshold after about ten to thirty seconds depending on how long the note was held
+   (a half-second blip about 14 s, a long hold about 29 s).
 10. Play the same note again before the bar is gone. Look for: the bar relights and grows again from
     where it was, not from nothing.
 11. Hold a chord, then a different chord. Look for: the first chord's bars fade while the second's
@@ -50,10 +51,14 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 13. Play a loud note and a quiet note. Look for: the loud one has the longer and brighter bar, and
     sits higher (a bar is centred on the note's level).
 14. Stop the transport and wait 30 seconds, then press play. Look for: the bars have faded while it
-    was stopped (the memory keeps ageing by the clock while no notes arrive).
+    was stopped (the memory keeps ageing by the clock while no notes arrive). With `Harmony` on, the
+    chord label has gone and the key text has dropped back to `—` after a while (they are refreshed
+    while no notes arrive, so a stopped host does not leave them up).
 15. Switch the view to Partials for about 10 seconds and back to Notes. Look for: the bars are still
-    there, a little fainter. Do the same with the overlay on/off button, and with closing and
-    reopening the plugin window. Look for: the same, the memory is kept.
+    there, a little fainter. Do the same with the overlay on/off button. Look for: the same. Then close
+    the plugin window for about 30 seconds and reopen it. Look for: the memory is kept but aged by the
+    time the window was closed (at most 20 s' worth): the bars of briefly played notes are gone, a
+    long-held note's bar is only fainter, and the key text has lost some of its history.
 16. Change the source (Ch 1 / Ch 2, M / S, SC), or the stereo mode. Look for: the bars start from
     nothing for the new source. Change the FFT size: same.
 
@@ -63,7 +68,9 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     never move; only the name blocks light up and change brightness. Every C has a label (`C2`,
     `C3`, ...) that a name block covers while that C sounds.
 18. Play two neighbouring semitones together. Look for: only the stronger name block shows where
-    they would overlap.
+    they would overlap. With two near-equal strengths the name shown first stays until the other
+    is about 25 % stronger (no flipping back and forth). At the lowest and highest notes the name
+    block is cut off at the edge of the curve area, not hanging over it.
 
 ## 4. Hover
 
@@ -76,26 +83,33 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 21. Hover a note circle that sits on a bar. Look for: the circle's own text
     (`A3 +0 c · 220.0 Hz · ...`), not the bar's.
 22. With `Harmony` on and a chord showing, hover its label (or the note block above it). Look for:
-    a text like `Am7/C · also reads as C6`.
+    a text like `Am7/C · also reads as C, Am/C` (for C E G A with C in the bass; the other readings of
+    the same notes follow `also reads as`).
 23. While still hovering the label. Look for: bars, name blocks, circles and dots of notes the chord
     does not explain drop to about a quarter brightness; chord tones stay bright; each chord tone that
     is not sounding appears as a dashed outline block with its name in the note-name line (and
-    nothing dashed in the curve area). Move off. Look for: everything returns, nothing is left
-    behind.
+    nothing dashed in the curve area). A far-away note that is not part of the chord does not move
+    the dashed blocks. If a note circle is under the cursor as well, its text shows and the dimming and
+    dashed blocks do not. Move off. Look for: everything returns, nothing is left behind.
 24. Hold only a chord's root and fifth (a power chord). Look for: no chord label (that is expected,
     see the limits).
 
 ## 5. Chord label
 
-25. Play Am, then C, then G7 as held chords, a second or two each. Look for: the label (`m`, nothing
-    for C major, `7`) appears under the chord's root block, in the chord row, a moment after the chord
-    starts (it waits about 0.3 s), and does not flicker while the chord is held.
+25. Play Am, then C, then G7 as held chords, two seconds each. Look for: the label (`m`, nothing for
+    C major, `7`) appears under the chord's root block, in the chord row, within about a second of the
+    chord starting (the chord reading has its own 0.5 s memory and the label waits about 0.3 s), the
+    previous chord's label is gone once the new one shows, and it does not flicker while the chord is
+    held. The bars still show the earlier chords' notes fading over seconds: that is the 6 s bar
+    memory, the label does not read it.
 26. Play the same chord in two octaves. Look for: the label sits under the lowest root.
 27. Play an arpeggio of a chord. Look for: the label still reads the chord once enough of its notes
     are in the memory.
 28. Play a chord with the third in the bass (for example Am over C). Look for: the label under the A
     block says `m` only; the full name with the bass (`Am/C`) is in the hover text, not on the label.
-29. Play a cluster or a very dense chord. Look for: no label rather than a wrong one.
+29. Play a cluster or a very dense chord. Look for: more than 8 sounding pitch classes, or an exact
+    tie between two readings, gives no label; a dense cluster of 5 to 8 classes can still read as a
+    chord (the best fit). Tell me if a label looks wrong.
 
 ## 6. Key readout
 
@@ -110,8 +124,8 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 ## 7. Steadier markers (median) and the fade
 
 33. Portamento lead, Notes view, Calm 1/32. Look for: the note circle glides without sudden hops; a
-    one-hop wrong value should not move it. It may follow a very fast step about 80 ms late; that is
-    expected.
+    one-hop wrong value should not move it. It may follow a very fast step a few hops late (the median
+    moves after the 4th new sample of its 7: about 35 to 46 ms at FFT 2048); that is expected.
 34. Partials view with the same lead. Look for: markers equally steady (the median applies to both
     views).
 35. Play a note and release it, with `Bars` off so the circle is easy to see. Look for: the note
@@ -143,10 +157,6 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 
 ## Known limits to expect (not bugs)
 
-- At the very lowest and highest notes the name block can hang a few pixels over the edge of the
-  curve area.
-- Two near-equal neighbouring semitones (a slightly detuned note between two pitches) can make the
-  shown name flip between them.
 - In a dense cluster of notes, only some name blocks are shown: of two overlapping blocks the
   stronger stays.
 - Dashed blocks of a hovered chord can overlap the name of a neighbouring sounding note.
@@ -154,6 +164,8 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
   opening it may be missing.
 - Power chords (root and fifth) show no chord label; the same goes for a pair that reads equally as
   major or minor. A bare third reads as a chord only when its root is the lowest note.
+- A chord tone that is less than about 2 dB above the tracker threshold is too weak for the chord
+  reading's 0.5 s memory to count it (its bar and name block still show).
 - A triad dominated by its root (weak third and fifth) may fall under the chord-score floor and show
   no label; the weights may need tuning on real material, tell me which chords you expected.
 - Stage 2 left one open decision about the take-over alpha: UI spec §10.1 says a take-over is drawn
