@@ -283,12 +283,22 @@ pub const PARTIAL_BAR_S_MIN: f32 = 0.05;
 pub const PARTIAL_BAR_L0: f32 = 0.05;
 /// Aurora bar half-length gained at strength 1, as a fraction of the rect height.
 pub const PARTIAL_BAR_L1: f32 = 0.34;
-/// Half-width (1x px) of an aurora bar's full-opacity core: the note marker radius.
-pub const PARTIAL_BAR_CORE_PX: f32 = 5.0;
-/// Width (1x px) of the soft horizontal falloff on each side of an aurora bar's core.
-pub const PARTIAL_BAR_FALLOFF_PX: f32 = 12.0;
+/// Half-width (1x px) of an aurora bar's full-opacity core at the "Bar width" setting 1.0 (half
+/// the note marker radius; the setting multiplies it).
+pub const PARTIAL_BAR_CORE_PX: f32 = 2.5;
+/// Width (1x px) of the soft horizontal falloff on each side of an aurora bar's core at "Bar
+/// width" 1.0 (the setting multiplies it).
+pub const PARTIAL_BAR_FALLOFF_PX: f32 = 6.0;
 /// Aurora bar hover: how far (1x px) beyond the full-opacity core the hit column reaches on each side.
 pub const PARTIAL_BAR_HIT_MARGIN_PX: f32 = 6.0;
+/// Notes view "now" outline: stroke width (1x px) around the name block of a note playing now.
+pub const PARTIAL_NOW_OUTLINE_PX: f32 = 2.0;
+/// "Now" outline: OKLCH lightness at full strength (brighter than the block, `PARTIAL_NOTE_BLOCK_L`).
+pub const PARTIAL_NOW_OUTLINE_L: f32 = 0.85;
+/// "Now" outline: OKLCH chroma (the hue is the block's pitch-class hue).
+pub const PARTIAL_NOW_OUTLINE_C: f32 = 0.10;
+/// Minimum strength in the fast "now" memory for a note to count as playing now (outline).
+pub const PARTIAL_NOW_MIN: f32 = 0.15;
 /// Aurora bar brightness at strength 0 (1.0 at strength 1).
 pub const PARTIAL_BAR_BRIGHT_MIN: f32 = 0.25;
 /// Alpha multiplier of everything of a pitch class the hovered chord does not explain: aurora

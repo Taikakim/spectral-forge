@@ -37,9 +37,10 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 
 8. Hold one note for about 10 seconds. Look for: its bar gets brighter and longer over the first
    few seconds, then stops growing (it saturates).
-9. Release it. Look for: the bar shortens and dims by itself (the time constant is 6 s); it falls
-   below the bar threshold after about ten to thirty seconds depending on how long the note was held
-   (a half-second blip about 14 s, a long hold about 29 s).
+9. Release it. Look for: the bar shortens and dims by itself (the time constant is 3 s by default,
+   the `Bar decay` slider); it falls below the bar threshold after about seven to twelve seconds
+   depending on how long the note was held (a half-second blip about 7 s, a long hold about 12 s;
+   these scale with the slider).
 10. Play the same note again before the bar is gone. Look for: the bar relights and grows again from
     where it was, not from nothing.
 11. Hold a chord, then a different chord. Look for: the first chord's bars fade while the second's
@@ -57,8 +58,8 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 15. Switch the view to Partials for about 10 seconds and back to Notes. Look for: the bars are still
     there, a little fainter. Do the same with the overlay on/off button. Look for: the same. Then close
     the plugin window for about 30 seconds and reopen it. Look for: the memory is kept but aged by the
-    time the window was closed (at most 20 s' worth): the bars of briefly played notes are gone, a
-    long-held note's bar is only fainter, and the key text has lost some of its history.
+    time the window was closed (at most the key window's worth, 60 s by default): after 30 s the bars
+    are gone (the bar memory is 3 s), and the key text has lost about 40 % of its history.
 16. Change the source (Ch 1 / Ch 2, M / S, SC), or the stereo mode. Look for: the bars start from
     nothing for the new source. Change the FFT size: same.
 
@@ -100,8 +101,8 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     C major, `7`) appears under the chord's root block, in the chord row, within about a second of the
     chord starting (the chord reading has its own 0.5 s memory and the label waits about 0.3 s), the
     previous chord's label is gone once the new one shows, and it does not flicker while the chord is
-    held. The bars still show the earlier chords' notes fading over seconds: that is the 6 s bar
-    memory, the label does not read it.
+    held. The bars still show the earlier chords' notes fading over seconds: that is the 3 s bar
+    memory (`Bar decay`), the label does not read it.
 26. Play the same chord in two octaves. Look for: the label sits under the lowest root.
 27. Play an arpeggio of a chord. Look for: the label still reads the chord once enough of its notes
     are in the memory.
@@ -113,13 +114,14 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 
 ## 6. Key readout
 
-30. With `Harmony` on, play music in one key (or loop your progression) for about 20 seconds. Look
+30. With `Harmony` on, play music in one key (or loop your progression) for about a minute. Look
     for: the key text at the bottom left (above the note-name line) goes from `—` to something like
-    `A minor`, and stays steady. It may take a few seconds to appear and the full 20 seconds to settle.
+    `A minor`, and stays steady. It may take a few seconds to appear and the full minute (the 60 s
+    `Key window`) to settle.
 31. Play noise, a single repeated note, or silence. Look for: `—` (it only states a key it is
     reasonably sure of).
-32. Change to a clearly different key and play on for 30 seconds. Look for: the text changes over
-    time, not at once.
+32. Change to a clearly different key and play on for a minute or two. Look for: the text changes over
+    time, not at once (a shorter `Key window` follows sooner).
 
 ## 7. Steadier markers (median) and the fade
 
@@ -155,6 +157,26 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 42. Change the window scale (if you use it). Look for: bars, the note line, name blocks, label and key
     text all scale with the window.
 
+## 10. Tuning sliders and the "now" outline (added after your first Bitwig test)
+
+43. Open Tune, look at the Layers group. Look for: four sliders under the Layers row: `Bar width`
+    (1.0x), `Bar decay` (3.0 s), `Key window` (60.0 s, logarithmic) and `Now window` (0.5 s). The bars are
+    now half as wide as in the first build (the slider's 1.0x is the new half width).
+44. Drag `Bar width` from 0.5x to 3.0x with a chord held. Look for: the bars get narrower and wider, the
+    soft falloff with them; hover still hits the bar over its whole visible width.
+45. Play a note, release it, and drag `Bar decay` to 1 s and to 12 s. Look for: at 1 s the bar is gone
+    within about two to four seconds, at 12 s it lingers for around half a minute. The change does not
+    make the bars jump, it only changes how fast they decay from then on.
+46. Hold a chord. Look for: the name blocks of the sounding notes have a brighter 2 px outline in their
+    colour (the notes playing now); release the chord. Look for: the outlines go within about a second
+    (the `Now window`), while the blocks and bars of those notes stay for the bar memory. That is the
+    long list of recently active notes, with the outline marking what sounds now. Hover the chord
+    label: the outlines of unexplained notes dim with their blocks.
+47. Drag `Now window` to 0.2 s and to 2 s. Look for: the outline (and the chord label's reading) follows
+    a changing chord faster or slower. Drag `Key window` to 5 s and to 600 s. Look for: the key text
+    follows a modulation within seconds at 5 s, and takes many minutes to move at 600 s.
+48. Close and reopen the plugin window, or reload the project. Look for: the four slider values are kept.
+
 ## Known limits to expect (not bugs)
 
 - In a dense cluster of notes, only some name blocks are shown: of two overlapping blocks the
@@ -173,7 +195,8 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
   is still open for you to decide (see the stage-2 checklist, "Things I could not check").
 - The paint order (bars over the spectrum, under everything else the overlay draws) is a first
   guess: judge it by feel (item 39).
-- The key readout knows major and minor only (no modes such as Dorian).
+- The key readout knows major and minor only (no modes such as Dorian). Mode-aware key estimation is
+  not part of this round.
 - The harmonic modules do not read any of this yet; it is display only.
 
 ## Decisions for you

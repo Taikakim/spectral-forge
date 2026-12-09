@@ -727,3 +727,80 @@ fn a_long_held_chord_replaces_the_old_one_too() {
     assert_eq!(shown(9.5), Some((0, Quality::Maj)));
     assert_eq!(shown(15.5), Some((0, Quality::Maj)));
 }
+
+// ---- Task 12: tunable decay constants ----
+
+use spectral_forge::dsp::note_tracker::memory::MemoryTaus;
+
+#[test]
+fn defaults_are_the_tuned_taus() {
+    let t = MemoryTaus::default();
+    assert_eq!((t.bars, t.key, t.chord), (3.0, 60.0, 0.5));
+    assert_eq!((TAU_BARS_S, TAU_KEY_S, TAU_CHORD_S), (3.0, 60.0, 0.5));
+    assert_eq!(NoteMemory::new().taus(), t);
+}
+
+#[test]
+fn set_taus_changes_decay_without_a_jump() {
+    let mut m = NoteMemory::new();
+    m.add(220.0, -20.0, 0.9, 1.0, 1.0);
+    let before = (snapshot(&m), m.chord_strength(57).to_bits());
+    m.set_taus(MemoryTaus { bars: 1.0, key: 10.0, chord: 2.0 });
+    assert_eq!(before, (snapshot(&m), m.chord_strength(57).to_bits()), "setting taus must not touch the memory");
+    assert_eq!(m.taus(), MemoryTaus { bars: 1.0, key: 10.0, chord: 2.0 });
+    let (a, h, c) = (m.bin(57).unwrap().acc, m.pitch_class_histogram()[9], -(1.0 - m.chord_strength(57)).ln());
+    m.advance(2.0);
+    assert!((m.bin(57).unwrap().acc - a * (-2.0f32 / 1.0).exp()).abs() < 1e-5);
+    assert!((m.pitch_class_histogram()[9] - h * (-2.0f32 / 10.0).exp()).abs() < 1e-5);
+    let c2 = -(1.0 - m.chord_strength(57)).ln();
+    assert!((c2 - c * (-2.0f32 / 2.0).exp()).abs() < 1e-4, "{c2} vs {c}");
+    // Clamped into [0.05, 3600] seconds.
+    m.set_taus(MemoryTaus { bars: 0.0, key: 1.0e9, chord: -3.0 });
+    assert_eq!(m.taus(), MemoryTaus { bars: 0.05, key: 3600.0, chord: 0.05 });
+    // clear() and a config change forget the memory but keep the configured taus.
+    m.clear();
+    assert_eq!(m.taus(), MemoryTaus { bars: 0.05, key: 3600.0, chord: 0.05 });
+    m.begin_hop(1, 48000., 2048);
+    m.begin_hop(2, 48000., 4096);
+    assert_eq!(m.taus().key, 3600.0);
+}
+
+#[test]
+fn hop_gap_cap_follows_the_key_window_but_never_below_the_default() {
+    let fed = |key: f32| {
+        let mut m = NoteMemory::new();
+        m.set_taus(MemoryTaus { bars: 12.0, key, chord: 0.5 });
+        let dt = m.begin_hop(10, 48000., 2048);
+        for _ in 0..200 {
+            m.add(220.0, -20.0, 0.9, 1.0, dt);
+        }
+        m
+    };
+    let aged = |key: f32| {
+        let mut m = fed(key);
+        let a0 = m.bin(57).unwrap().acc;
+        m.begin_hop(10 + 1_000_000, 48000., 2048);
+        m.bin(57).unwrap().acc / a0
+    };
+    let dt = 512.0 / 48000.0;
+    // A huge gap ages by the cap: max(key window, 60 s), plus the hop's own dt.
+    assert!((aged(5.0) - (-(60.0 + dt) / 12.0f32).exp()).abs() < 1e-6, "short key window: the default cap");
+    assert!((aged(120.0) - (-(120.0 + dt) / 12.0f32).exp()).abs() < 1e-6, "long key window: its own cap");
+    assert_eq!(fed(5.0).age_cap_s(), TAU_KEY_S);
+    assert_eq!(fed(300.0).age_cap_s(), 300.0);
+}
+
+#[test]
+fn non_finite_taus_are_ignored() {
+    let mut m = NoteMemory::new();
+    m.set_taus(MemoryTaus { bars: 2.0, key: 30.0, chord: 1.0 });
+    m.set_taus(MemoryTaus { bars: f32::NAN, key: f32::INFINITY, chord: f32::NEG_INFINITY });
+    assert_eq!(m.taus(), MemoryTaus { bars: 2.0, key: 30.0, chord: 1.0 });
+    // A mix: only the finite one applies.
+    m.set_taus(MemoryTaus { bars: f32::NAN, key: 45.0, chord: f32::NAN });
+    assert_eq!(m.taus(), MemoryTaus { bars: 2.0, key: 45.0, chord: 1.0 });
+    // The memory still ages finitely.
+    m.add(220.0, -20.0, 0.9, 1.0, 1.0);
+    m.advance(1.0);
+    assert!(m.bin(57).unwrap().acc.is_finite() && m.bin(57).unwrap().acc > 0.0);
+}

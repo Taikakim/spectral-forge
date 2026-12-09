@@ -12,7 +12,7 @@ pub use harmony::{
     estimate_key, missing_tones, rank_chords, ChordReading, ChordReadings, ChordStabilizer, KeyGuess,
     Quality,
 };
-pub use memory::NoteMemory;
+pub use memory::{MemoryTaus, NoteMemory};
 pub use sc_ring::ScNoteRing;
 pub use series::SeriesFinder;
 pub use tracker::NoteTracker;

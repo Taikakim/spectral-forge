@@ -103,6 +103,10 @@ fn partials_overlay_survives_save_load() {
         show_bars: false,
         show_note_line: false,
         show_harmony: true,
+        bar_width: 1.5,
+        bar_decay_s: 4.0,
+        key_window_s: 120.0,
+        now_window_s: 0.8,
     };
     *p1.partials_overlay.lock() = s;
     let serialized = p1.serialize_fields();
@@ -216,4 +220,44 @@ fn settings_roundtrip_keeps_layer_flags() {
         let got = *p2.partials_overlay.lock();
         assert_eq!((got.show_bars, got.show_note_line, got.show_harmony), (b, n, h));
     }
+}
+
+#[test]
+fn settings_new_fields_default_and_roundtrip() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    let d = PartialsOverlaySettings::default();
+    assert_eq!((d.bar_width, d.bar_decay_s, d.key_window_s, d.now_window_s), (1.0, 3.0, 60.0, 0.5));
+    // (The params struct is large: two instances only, to keep the test thread's stack small.)
+    let p = SpectralForgeParams::default();
+    let q = SpectralForgeParams::default();
+    let mut ser = p.serialize_fields();
+    let mut load = |json: &str| {
+        ser.insert("partials_overlay".into(), json.into());
+        q.deserialize_fields(&ser);
+        let got = *q.partials_overlay.lock();
+        got
+    };
+    // A save from before the fields existed loads the defaults and keeps the rest.
+    let got = load(r#"{"enabled":true,"view":1,"show_harmony":true}"#);
+    assert!(got.enabled && got.show_harmony && got.view == 1);
+    assert_eq!((got.bar_width, got.bar_decay_s, got.key_window_s, got.now_window_s), (1.0, 3.0, 60.0, 0.5));
+    // Values round-trip through serde_json.
+    let want = PartialsOverlaySettings {
+        bar_width: 2.5,
+        bar_decay_s: 7.5,
+        key_window_s: 240.0,
+        now_window_s: 1.25,
+        ..Default::default()
+    };
+    let got = load(&serde_json::to_string(&want).unwrap());
+    assert_eq!(got, want);
+    // Out-of-range values clamp; nothing panics.
+    let got = load(r#"{"bar_width":99.0,"bar_decay_s":0.0,"key_window_s":-5.0,"now_window_s":1e30}"#);
+    assert_eq!((got.bar_width, got.bar_decay_s, got.key_window_s, got.now_window_s), (3.0, 1.0, 5.0, 2.0));
+    let got = load(r#"{"bar_width":0.01,"bar_decay_s":100.0,"key_window_s":1e9,"now_window_s":0.0}"#);
+    assert_eq!((got.bar_width, got.bar_decay_s, got.key_window_s, got.now_window_s), (0.5, 12.0, 600.0, 0.2));
+    // A value of the wrong type fails the whole blob: the previous value stays, no panic.
+    let before = *q.partials_overlay.lock();
+    let got = load(r#"{"bar_width":"NaN"}"#);
+    assert_eq!(got, before);
 }

@@ -16,10 +16,10 @@ use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::harmony::{missing_tones, ChordReading, CHORD_MIN_STRENGTH};
 use crate::dsp::note_tracker::memory::{
-    freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_KEY_S,
+    freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_BARS_S, TAU_CHORD_S, TAU_KEY_S,
 };
 use crate::dsp::note_tracker::{
-    estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, NoteMemory, MAX_NOTES,
+    estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, MemoryTaus, NoteMemory, MAX_NOTES,
 };
 use crate::dsp::partial_tracker::{
     note_tol_from_live, CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource,
@@ -75,6 +75,48 @@ pub struct PartialsOverlaySettings {
     pub show_note_line: bool,
     /// Notes view layer: the chord label and key readout. A missing field loads as false.
     pub show_harmony: bool,
+    /// Aurora bar width multiplier of the core and falloff widths (`BAR_WIDTH_RANGE`, default 1).
+    #[serde(deserialize_with = "bar_width_from_saved")]
+    pub bar_width: f32,
+    /// Time constant of the bar memory, seconds (`BAR_DECAY_RANGE`, default 3).
+    #[serde(deserialize_with = "bar_decay_from_saved")]
+    pub bar_decay_s: f32,
+    /// Time constant of the key histogram, seconds (`KEY_WINDOW_RANGE`, default 60).
+    #[serde(deserialize_with = "key_window_from_saved")]
+    pub key_window_s: f32,
+    /// Time constant of the fast "now" memory (the chord accumulator), seconds
+    /// (`NOW_WINDOW_RANGE`, default 0.5).
+    #[serde(deserialize_with = "now_window_from_saved")]
+    pub now_window_s: f32,
+}
+
+/// Allowed range and default of `PartialsOverlaySettings::bar_width`.
+pub const BAR_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+pub const BAR_WIDTH_DEFAULT: f32 = 1.0;
+/// Allowed range of `bar_decay_s` (the default is `TAU_BARS_S`).
+pub const BAR_DECAY_RANGE: std::ops::RangeInclusive<f32> = 1.0..=12.0;
+/// Allowed range of `key_window_s` (the default is `TAU_KEY_S`).
+pub const KEY_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 5.0..=600.0;
+/// Allowed range of `now_window_s` (the default is `TAU_CHORD_S`).
+pub const NOW_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 0.2..=2.0;
+
+/// `v` clamped into `range`; `default` for a non-finite `v`.
+fn clamp_setting(v: f32, range: &std::ops::RangeInclusive<f32>, default: f32) -> f32 {
+    if v.is_finite() { v.clamp(*range.start(), *range.end()) } else { default }
+}
+
+/// Serde helpers: a saved value outside its range loads clamped, a non-finite one as the default.
+fn bar_width_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(clamp_setting(f32::deserialize(d)?, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT))
+}
+fn bar_decay_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(clamp_setting(f32::deserialize(d)?, &BAR_DECAY_RANGE, TAU_BARS_S))
+}
+fn key_window_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(clamp_setting(f32::deserialize(d)?, &KEY_WINDOW_RANGE, TAU_KEY_S))
+}
+fn now_window_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(clamp_setting(f32::deserialize(d)?, &NOW_WINDOW_RANGE, TAU_CHORD_S))
 }
 
 /// Serde helper: a saved `view` other than 0 / 1 loads as 0 (Partials).
@@ -101,6 +143,10 @@ impl Default for PartialsOverlaySettings {
             show_bars: true,
             show_note_line: true,
             show_harmony: false,
+            bar_width: BAR_WIDTH_DEFAULT,
+            bar_decay_s: TAU_BARS_S,
+            key_window_s: TAU_KEY_S,
+            now_window_s: TAU_CHORD_S,
         }
     }
 }
@@ -1391,8 +1437,8 @@ fn bar_falloff(u: f32) -> f32 {
 
 /// Paints `bars` as one `egui::Mesh` each, clipped to `rect`: a grid with per-vertex alpha, a
 /// smoothstep from 0 at the tips to full at the centre along the length, a flat core of
-/// `PARTIAL_BAR_CORE_PX` then a Gaussian-like falloff over `PARTIAL_BAR_FALLOFF_PX` across,
-/// narrowing toward the tips (soft rounded ends). The colour is the overlay colour of the bar's
+/// `PARTIAL_BAR_CORE_PX` then a Gaussian-like falloff over `PARTIAL_BAR_FALLOFF_PX` across (both
+/// times `width_mul`, the `bar_width` setting), narrowing toward the tips (soft rounded ends). The colour is the overlay colour of the bar's
 /// level with the bar's pitch-class hue; alpha is the overlay alpha times the bar's brightness.
 /// `dim` (indexed by `midi.rem_euclid(12)`) multiplies the alpha by `PARTIAL_BAR_DIM` for classes
 /// that are `false`. Draws no background, border or axis.
@@ -1405,11 +1451,13 @@ pub fn paint_aurora_bars(
     db_min: f32,
     db_max: f32,
     scale: f32,
+    width_mul: f32,
     dim: Option<&[bool; 12]>,
 ) {
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    let core = th::scaled(th::PARTIAL_BAR_CORE_PX, scale);
-    let fall = th::scaled(th::PARTIAL_BAR_FALLOFF_PX, scale);
+    let width_mul = clamp_setting(width_mul, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT);
+    let core = th::scaled(th::PARTIAL_BAR_CORE_PX * width_mul, scale);
+    let fall = th::scaled(th::PARTIAL_BAR_FALLOFF_PX * width_mul, scale);
     // Column offsets in units of the full half-width: core edge, then Gaussian samples.
     let cols: [f32; BAR_COLS] = {
         let w = core + fall;
@@ -1487,6 +1535,12 @@ pub fn note_line_layout(rect: Rect, scale: f32, show_note_line: bool, show_chord
     }
 }
 
+/// The `NoteBlock::now` value for a fast-memory strength: the strength itself from
+/// `PARTIAL_NOW_MIN` up, else 0 (not playing now).
+fn now_strength(chord_strength: f32) -> f32 {
+    if chord_strength.is_finite() && chord_strength >= th::PARTIAL_NOW_MIN { chord_strength.min(1.0) } else { 0.0 }
+}
+
 /// A sounding note's name block on the note-name line.
 #[derive(Clone, Copy, Debug)]
 pub struct NoteBlock {
@@ -1499,6 +1553,9 @@ pub struct NoteBlock {
     pub strength: f32,
     /// Pitch-class name without the octave (`NOTE_NAMES`, sharps).
     pub name: &'static str,
+    /// Strength of the semitone in the fast "now" memory (`NoteMemory::chord_strength`), or 0
+    /// when below `PARTIAL_NOW_MIN`: the note is playing now and gets the brighter outline.
+    pub now: f32,
 }
 
 /// `C0` ..= `C10` for the labels under the C ticks (index = octave, midi `12 * (oct + 1)`;
@@ -1548,6 +1605,7 @@ pub fn collect_note_line(
                 hue_deg: HueMode::PitchClass.hue(0, freq),
                 strength,
                 name: NOTE_NAMES[midi.rem_euclid(12) as usize],
+                now: now_strength(memory.chord_strength(midi)),
             });
         }
     }
@@ -1607,7 +1665,10 @@ pub fn trail_age_factor(y: f32, strip_top: f32, strip_h: f32) -> f32 {
 /// label under every C tick, then a coloured block with the pitch-class name per sounding note
 /// (brightness `0.4 + 0.6 * strength`; a block hides a C label under it). `dim` (indexed by
 /// `midi.rem_euclid(12)`) multiplies the alpha of the blocks of classes that are `false` by
-/// `PARTIAL_BAR_DIM`; `missing` are dashed outline blocks (no fill) drawn after the blocks, for
+/// `PARTIAL_BAR_DIM`; a block with `now > 0` also gets a `PARTIAL_NOW_OUTLINE_PX` rounded outline
+/// (inside the block rect, so inside the clip) in its hue at `PARTIAL_NOW_OUTLINE_L` /
+/// `PARTIAL_NOW_OUTLINE_C`, alpha `now` clamped to 0.35..=1, dimmed like the block;
+/// `missing` are dashed outline blocks (no fill) drawn after the blocks, for
 /// the chord hover; the whole line is clipped to `layout.line`. Static strings only; the few text shapes (C labels plus names of blocks) are
 /// the only per-frame allocations (plus the dashes of the hover).
 ///
@@ -1651,6 +1712,16 @@ fn paint_note_line(
         let fill = oklch_to_color32(th::PARTIAL_NOTE_BLOCK_L * k, th::PARTIAL_NOTE_BLOCK_C * k, b.hue_deg, f);
         painter.rect_filled(b.rect, rounding, fill);
         painter.text(b.rect.center(), egui::Align2::CENTER_CENTER, b.name, label_font.clone(), th::PARTIAL_NOTE_BLOCK_TEXT.gamma_multiply(f));
+        if b.now > 0.0 {
+            let a = b.now.clamp(0.35, 1.0) * f;
+            let col = oklch_to_color32(th::PARTIAL_NOW_OUTLINE_L, th::PARTIAL_NOW_OUTLINE_C, b.hue_deg, a);
+            painter.rect_stroke(
+                b.rect,
+                rounding,
+                Stroke::new(th::scaled_stroke(th::PARTIAL_NOW_OUTLINE_PX, scale), col),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     let stroke_w = th::scaled_stroke(1.0, scale);
     let (on, off) = (th::scaled(th::PARTIAL_DASH_ON_PX, scale), th::scaled(th::PARTIAL_DASH_OFF_PX, scale));
@@ -1782,6 +1853,7 @@ pub fn collect_missing_blocks(
             hue_deg: HueMode::PitchClass.hue(0, freq),
             strength: 1.0,
             name: NOTE_NAMES[pc as usize % 12],
+            now: 0.0,
         });
     }
 }
@@ -1924,7 +1996,7 @@ fn paint_notes_view(
     if settings.show_bars {
         let NotesLayers { memory, bar_scratch, .. } = layers;
         collect_aurora_bars(rect, memory, calm, db_min, db_max, scale, bar_scratch);
-        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, dim);
+        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, settings.bar_width, dim);
     } else {
         // No bars this frame: the bar hover must not read last frame's.
         layers.bar_scratch.clear();
@@ -2284,11 +2356,12 @@ pub fn should_wall_age(since_last_fed_s: f32) -> bool {
 pub const WALL_AGE_CAP_S: f32 = 1.0;
 
 /// The cap on the wall-clock time one `update` ages the memory by: `WALL_AGE_CAP_S` for a normal
-/// frame (a long gap between two calls is a stall, not time passing), but `TAU_KEY_S` on the
-/// first `update` after the editor was opened (`just_opened`), when the gap is the whole time the
-/// editor was closed: the bars are gone after a long close and the key history has faded.
-pub fn wall_age_cap(just_opened: bool) -> f32 {
-    if just_opened { TAU_KEY_S } else { WALL_AGE_CAP_S }
+/// frame (a long gap between two calls is a stall, not time passing), but `reopen_cap_s`
+/// (`NoteMemory::age_cap_s`: the key window, at least `TAU_KEY_S`) on the first `update` after
+/// the editor was opened (`just_opened`), when the gap is the whole time the editor was closed:
+/// the bars are gone after a long close and the key history has faded.
+pub fn wall_age_cap(just_opened: bool, reopen_cap_s: f32) -> f32 {
+    if just_opened { reopen_cap_s } else { WALL_AGE_CAP_S }
 }
 
 /// Note frames between two recomputations of the key and chord readings.
@@ -2333,6 +2406,8 @@ pub struct OverlayGui {
     /// (source, sidechain mode for SC sources, stereo mode): a change clears the trail.
     last_key: Option<(u8, u8, u8)>,
     last_tune: Option<(u32, u32, u32, u8, u8, u8, u32)>,
+    /// `bar_width` of the last `paint`, so the bar hover uses the width that was drawn.
+    bar_width: f32,
     last_source: Option<u8>,
     last_view: Option<u8>,
     tune_open: bool,
@@ -2367,6 +2442,7 @@ impl OverlayGui {
             just_opened: true,
             last_key: None,
             last_tune: None,
+            bar_width: BAR_WIDTH_DEFAULT,
             last_source: None,
             last_view: None,
             tune_open: false,
@@ -2399,7 +2475,7 @@ impl OverlayGui {
     /// A change of (source, sidechain mode, stereo mode) clears `layers`; a view switch and
     /// turning the overlay off and on do not. The memory ages by hops while note frames arrive;
     /// when none was fed for `WALL_AGE_AFTER_S` (Partials view, overlay off, audio stopped) it
-    /// ages by the wall-clock time since the previous call (capped at `WALL_AGE_CAP_S`, or at `TAU_KEY_S` on the first call after the editor opened, see `wall_age_cap`) via `age_layers`,
+    /// ages by the wall-clock time since the previous call (capped at `WALL_AGE_CAP_S`, or at the memory's `age_cap_s` on the first call after the editor opened, see `wall_age_cap`) via `age_layers`,
     /// and the first feed afterwards ignores the hop gap (`NoteMemory::forget_hop`).
     pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
         self.update_at(std::time::Instant::now(), h, s, stereo);
@@ -2407,9 +2483,16 @@ impl OverlayGui {
 
     /// `update` with the wall-clock time `now` supplied (the tests drive time with it).
     pub fn update_at(&mut self, now: std::time::Instant, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
-        let wall_dt = self
-            .last_update
-            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(wall_age_cap(self.just_opened)));
+        // The memory's decay constants follow the sliders (clamped to their ranges); cheap, so
+        // pushed every call. Changing one only changes later decay.
+        s.bar_width = clamp_setting(s.bar_width, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT);
+        s.bar_decay_s = clamp_setting(s.bar_decay_s, &BAR_DECAY_RANGE, TAU_BARS_S);
+        s.key_window_s = clamp_setting(s.key_window_s, &KEY_WINDOW_RANGE, TAU_KEY_S);
+        s.now_window_s = clamp_setting(s.now_window_s, &NOW_WINDOW_RANGE, TAU_CHORD_S);
+        self.layers.memory.set_taus(MemoryTaus { bars: s.bar_decay_s, key: s.key_window_s, chord: s.now_window_s });
+        let wall_dt = self.last_update.map_or(0.0, |t| {
+            now.duration_since(t).as_secs_f32().min(wall_age_cap(self.just_opened, self.layers.memory.age_cap_s()))
+        });
         self.last_update = Some(now);
         let wall_age = should_wall_age(self.last_fed.map_or(f32::INFINITY, |t| now.duration_since(t).as_secs_f32()));
         s.sc_mode = (s.sc_mode == 1) as u8;
@@ -2612,8 +2695,10 @@ impl OverlayGui {
             return None;
         }
         // `hit_test_bar` adds the 1x core itself; scale core + margin together.
+        // The hit column follows the drawn width: core * bar_width, plus the margin.
         let core = th::PARTIAL_BAR_CORE_PX;
-        let margin = th::scaled(core + th::PARTIAL_BAR_HIT_MARGIN_PX, scale) - core;
+        let wide = core * self.bar_width;
+        let margin = th::scaled(wide + th::PARTIAL_BAR_HIT_MARGIN_PX, scale) - core;
         let bars = &self.layers.bar_scratch;
         hit_test_bar(cursor, bars, rect, margin).map(|i| {
             let b = &bars[i];
@@ -2649,6 +2734,7 @@ impl OverlayGui {
         db_max: f32,
     ) {
         let cursor = cursor.filter(|c| !self.over_controls(*c));
+        self.bar_width = clamp_setting(settings.bar_width, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT);
         paint_partial_overlay(
             painter, rect, &self.trail, &self.calm, &self.note_trail, &self.note_calm, &mut self.layers, cursor, settings,
             db_min, db_max,
@@ -2855,6 +2941,35 @@ impl OverlayGui {
                                     s.show_harmony = !s.show_harmony;
                                 }
                             });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Bar width").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.bar_width, BAR_WIDTH_RANGE)
+                                    .custom_formatter(|v, _| format!("{:.1}x", v)),
+                            );
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Bar decay").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.bar_decay_s, BAR_DECAY_RANGE)
+                                    .custom_formatter(|v, _| format!("{:.1} s", v)),
+                            );
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Key window").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.key_window_s, KEY_WINDOW_RANGE)
+                                    .logarithmic(true)
+                                    .custom_formatter(|v, _| format!("{:.1} s", v)),
+                            );
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Now window").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.now_window_s, NOW_WINDOW_RANGE)
+                                    .custom_formatter(|v, _| format!("{:.1} s", v)),
+                            );
                             ui.end_row();
                         });
                     });

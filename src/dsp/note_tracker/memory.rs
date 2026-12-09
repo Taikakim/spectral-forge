@@ -12,15 +12,38 @@ pub const MEMORY_MIDI_MAX: i32 = 135;
 /// Number of semitone bins.
 pub const MEMORY_BINS: usize = (MEMORY_MIDI_MAX - MEMORY_MIDI_MIN + 1) as usize;
 
-/// Decay time constant of a semitone's accumulator (the bars), seconds.
-pub const TAU_BARS_S: f32 = 6.0;
-/// Decay time constant of the pitch-class histogram (the key), seconds. Also the cap on how
-/// much a hop gap may age the memory.
-pub const TAU_KEY_S: f32 = 20.0;
-/// Decay time constant of the chord accumulator, seconds. The chord label reads this fast
-/// accumulator (`NoteMemory::sounding_now`), not the 6 s bar memory, which keeps an old chord's
-/// notes for 14-20 s after a change.
+/// Default decay time constant of a semitone's accumulator (the bars), seconds. The overlay's
+/// "Bar decay" slider sets it (`NoteMemory::set_taus`).
+pub const TAU_BARS_S: f32 = 3.0;
+/// Default decay time constant of the pitch-class histogram (the key), seconds (the "Key
+/// window" slider). The cap on how much a hop gap may age the memory is the configured value,
+/// but never below this default.
+pub const TAU_KEY_S: f32 = 60.0;
+/// Default decay time constant of the chord accumulator, seconds (the "Now window" slider). The
+/// chord label reads this fast accumulator (`NoteMemory::sounding_now`), not the bar memory,
+/// which keeps an old chord's notes for several seconds after a change; the "now" outline of
+/// the note line reads it too.
 pub const TAU_CHORD_S: f32 = 0.5;
+/// Smallest and largest decay time constant `NoteMemory::set_taus` accepts, seconds.
+pub const TAU_MIN_S: f32 = 0.05;
+pub const TAU_MAX_S: f32 = 3600.0;
+
+/// The three decay time constants of a [`NoteMemory`], seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemoryTaus {
+    /// Per-semitone accumulator (the bars).
+    pub bars: f32,
+    /// Pitch-class histogram (the key).
+    pub key: f32,
+    /// Fast chord accumulator (the chord label and the "now" outline).
+    pub chord: f32,
+}
+
+impl Default for MemoryTaus {
+    fn default() -> Self {
+        Self { bars: TAU_BARS_S, key: TAU_KEY_S, chord: TAU_CHORD_S }
+    }
+}
 /// Accumulator value at which a bin's strength reaches `1 - 1/e`.
 pub const ACC_REF: f32 = 1.0;
 
@@ -64,9 +87,10 @@ pub struct MemoryBin {
 /// Decaying per-semitone pitch memory plus a slower pitch-class histogram.
 pub struct NoteMemory {
     bins: [MemoryBin; MEMORY_BINS],
-    /// Per semitone, the same contributions as `bins[i].acc` decaying with `TAU_CHORD_S`.
+    /// Per semitone, the same contributions as `bins[i].acc`, decaying with the chord tau.
     chord_acc: [f32; MEMORY_BINS],
     histogram: [f32; 12],
+    taus: MemoryTaus,
     /// Hop index of the last `begin_hop`, `None` until the first one.
     last_hop: Option<u64>,
     /// `(sample_rate, fft_size)` of the last `begin_hop`.
@@ -85,6 +109,7 @@ impl NoteMemory {
             bins: [MemoryBin::default(); MEMORY_BINS],
             chord_acc: [0.0; MEMORY_BINS],
             histogram: [0.0; 12],
+            taus: MemoryTaus::default(),
             last_hop: None,
             config: None,
         }
@@ -95,15 +120,41 @@ impl NoteMemory {
         self.config.map(|c| c.0)
     }
 
-    /// Forget everything, including the hop and configuration bookkeeping.
+    /// Forget everything, including the hop and configuration bookkeeping. The configured decay
+    /// constants (`set_taus`) are kept.
     pub fn clear(&mut self) {
+        let taus = self.taus;
         *self = Self::new();
+        self.taus = taus;
+    }
+
+    /// The decay constants in use.
+    pub fn taus(&self) -> MemoryTaus {
+        self.taus
+    }
+
+    /// Set the decay constants, each clamped to `TAU_MIN_S..=TAU_MAX_S`; a non-finite value
+    /// leaves that constant as it was. The stored accumulators are untouched (no clear, no
+    /// jump): only the decay of later `advance` calls changes. Allocation-free.
+    pub fn set_taus(&mut self, t: MemoryTaus) {
+        let pick = |new: f32, old: f32| if new.is_finite() { new.clamp(TAU_MIN_S, TAU_MAX_S) } else { old };
+        self.taus = MemoryTaus {
+            bars: pick(t.bars, self.taus.bars),
+            key: pick(t.key, self.taus.key),
+            chord: pick(t.chord, self.taus.chord),
+        };
+    }
+
+    /// Cap (seconds) on how much one gap (skipped hops here, an editor reopen in the overlay) may
+    /// age the memory: the configured key window, never below `TAU_KEY_S`.
+    pub fn age_cap_s(&self) -> f32 {
+        self.taus.key.max(TAU_KEY_S)
     }
 
     /// Start a new hop. Returns the hop duration `dt = (fft_size / 4) / sample_rate` (0.0, with
     /// no other effect, for an unusable sample rate or FFT size). A changed
     /// `(sample_rate, fft_size)` clears the memory; skipped hops age it by the gap, capped at
-    /// `TAU_KEY_S`; then this hop's `dt` of ageing is applied.
+    /// `age_cap_s()`; then this hop's `dt` of ageing is applied.
     pub fn begin_hop(&mut self, hop: u64, sample_rate: f32, fft_size: u32) -> f32 {
         if !sample_rate.is_finite() || sample_rate <= 0.0 || fft_size == 0 {
             return 0.0;
@@ -116,7 +167,7 @@ impl NoteMemory {
         if let Some(last) = self.last_hop {
             if hop > last + 1 {
                 let gap = (hop - last - 1) as f32 * dt;
-                self.advance(gap.min(TAU_KEY_S));
+                self.advance(gap.min(self.age_cap_s()));
             }
         }
         self.advance(dt);
@@ -136,9 +187,9 @@ impl NoteMemory {
         if !dt_s.is_finite() || dt_s < 0.0 {
             return;
         }
-        let bars = (-dt_s / TAU_BARS_S).exp();
-        let key = (-dt_s / TAU_KEY_S).exp();
-        let chord = (-dt_s / TAU_CHORD_S).exp();
+        let bars = (-dt_s / self.taus.bars).exp();
+        let key = (-dt_s / self.taus.key).exp();
+        let chord = (-dt_s / self.taus.chord).exp();
         for b in self.bins.iter_mut() {
             b.acc *= bars;
         }
@@ -188,7 +239,7 @@ impl NoteMemory {
     }
 
     /// Strength of a semitone in the fast chord accumulator (`1 - exp(-acc / ACC_REF)`, decaying
-    /// with `TAU_CHORD_S`); 0 outside the range.
+    /// with the chord tau); 0 outside the range.
     pub fn chord_strength(&self, midi: i32) -> f32 {
         match bin_index(midi) {
             Some(i) => 1.0 - (-self.chord_acc[i] / ACC_REF).exp(),
@@ -212,7 +263,7 @@ impl NoteMemory {
         self.sounding_by(min_strength, |m| self.strength(m))
     }
 
-    /// `sounding` read from the fast chord accumulator (`TAU_CHORD_S`): what is sounding now, the
+    /// `sounding` read from the fast chord accumulator (the chord tau): what is sounding now, the
     /// input of the chord label. The key and the bars keep the slow memory.
     pub fn sounding_now(&self, min_strength: f32) -> ([f32; 12], Option<u8>) {
         self.sounding_by(min_strength, |m| self.chord_strength(m))

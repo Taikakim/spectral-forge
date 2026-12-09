@@ -2134,8 +2134,9 @@ mod note_layers {
         feed_triad(&mut gui, &mut sh, &h, &mut s, 0, 375);
         assert!(gui.layers.key.is_some() && !gui.layers.chord.is_empty());
         // No more note frames: only the wall-clock ageing runs.
+        // 270 s = 4.5 key windows (the old 90 s of a 20 s window): the histogram is down to ~1 %.
         for _ in 0..3 {
-            gui.age_layers(30.0);
+            gui.age_layers(90.0);
         }
         assert!(gui.layers.key.is_none(), "{:?}", gui.layers.key);
         assert!(gui.layers.chord.is_empty());
@@ -2144,13 +2145,14 @@ mod note_layers {
     #[test]
     fn wall_age_cap_is_long_only_for_the_first_update_after_open() {
         use spectral_forge::editor::partial_overlay::{wall_age_cap, WALL_AGE_CAP_S};
-        assert_eq!(wall_age_cap(false), WALL_AGE_CAP_S);
+        assert_eq!(wall_age_cap(false, 60.0), WALL_AGE_CAP_S);
         assert_eq!(WALL_AGE_CAP_S, 1.0);
-        assert_eq!(wall_age_cap(true), spectral_forge::dsp::note_tracker::memory::TAU_KEY_S);
+        assert_eq!(wall_age_cap(true, 60.0), spectral_forge::dsp::note_tracker::memory::TAU_KEY_S);
+        assert_eq!(wall_age_cap(true, 300.0), 300.0);
     }
 
     #[test]
-    fn twenty_seconds_remove_the_bars_but_leave_key_evidence() {
+    fn a_key_window_removes_the_bars_but_leaves_key_evidence() {
         use spectral_forge::editor::theme as th;
         let mut sh = SharedState::new(2048, SR);
         let h = OverlayGuiHandles::from_shared(&sh);
@@ -2160,7 +2162,8 @@ mod note_layers {
         feed_gui(&mut gui, &mut sh, &h, &mut s, 1..=40, 2048);
         let hist0 = gui.layers.memory.pitch_class_histogram()[9];
         assert!(gui.layers.memory.strength(57) > th::PARTIAL_BAR_S_MIN);
-        gui.age_layers(20.0);
+        // One key window (60 s): the bar (3 s tau) is gone, the key histogram is down to 1/e.
+        gui.age_layers(spectral_forge::dsp::note_tracker::memory::TAU_KEY_S);
         assert!(gui.layers.memory.strength(57) < th::PARTIAL_BAR_S_MIN, "the bar is gone");
         let hist1 = gui.layers.memory.pitch_class_histogram()[9];
         assert!(hist1 > 0.0 && (hist1 / hist0 - (-1.0f32).exp()).abs() < 0.01, "{hist1} vs {hist0}");
@@ -2181,20 +2184,21 @@ mod note_layers {
         gui.update_at(t0, &h, &mut s, StereoLink::Linked);
         let a0 = acc57(&gui);
         assert!(a0 > 0.0);
-        // The editor is closed for 30 s, then reopened: one update ages by TAU_KEY_S, not 1 s.
+        // The editor is closed for 90 s, then reopened: one update ages by TAU_KEY_S (60 s, the
+        // cap), not by the whole 90 s and not by 1 s.
         gui.on_editor_open();
-        gui.update_at(t0 + Duration::from_secs(30), &h, &mut s, StereoLink::Linked);
+        gui.update_at(t0 + Duration::from_secs(90), &h, &mut s, StereoLink::Linked);
         let a1 = acc57(&gui);
         let want = a0 * (-spectral_forge::dsp::note_tracker::memory::TAU_KEY_S / TAU_BARS_S).exp();
         assert!((a1 / want - 1.0).abs() < 0.05, "{a1} vs {want} (a0 {a0})");
         // The next stall is a normal frame: one second at most.
-        gui.update_at(t0 + Duration::from_secs(90), &h, &mut s, StereoLink::Linked);
+        gui.update_at(t0 + Duration::from_secs(150), &h, &mut s, StereoLink::Linked);
         let a2 = acc57(&gui);
         let want2 = a1 * (-1.0f32 / TAU_BARS_S).exp();
         assert!((a2 / want2 - 1.0).abs() < 0.05, "{a2} vs {want2}");
         // And a fed frame afterwards does not age the span a second time.
         sh.overlay_tx.push(OverlayItem::Notes(note_frame(5000, 2048, &[]))).ok().unwrap();
-        gui.update_at(t0 + Duration::from_secs(91), &h, &mut s, StereoLink::Linked);
+        gui.update_at(t0 + Duration::from_secs(151), &h, &mut s, StereoLink::Linked);
         let a3 = acc57(&gui);
         let want3 = a2 * (-(512.0 / SR) / TAU_BARS_S).exp();
         assert!((a3 / want3 - 1.0).abs() < 0.05, "{a3} vs {want3}");
@@ -2416,7 +2420,7 @@ mod aurora_bars {
         let ctx = egui::Context::default();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            paint_aurora_bars(&painter, bars, rect(), DB_MIN, DB_MAX, 1.0, None);
+            paint_aurora_bars(&painter, bars, rect(), DB_MIN, DB_MAX, 1.0, 1.0, None);
         });
         let mut meshes = 0;
         let mut verts = 0;
@@ -2574,9 +2578,9 @@ mod bar_hover {
         // Top quarter of the column, inside the core.
         assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 60.0), &b, r, 6.0), Some(0));
         assert_eq!(hit_test_bar(pos2(103.0, 200.0 + 70.0), &b, r, 6.0), Some(0));
-        // Within core + margin sideways, but past it misses.
-        assert_eq!(hit_test_bar(pos2(100.0 + 10.0, 200.0), &b, r, 6.0), Some(0));
-        assert_eq!(hit_test_bar(pos2(100.0 + 12.0, 200.0), &b, r, 6.0), None);
+        // Within core (2.5 px) + margin (6 px) sideways, but past it misses.
+        assert_eq!(hit_test_bar(pos2(100.0 + 8.0, 200.0), &b, r, 6.0), Some(0));
+        assert_eq!(hit_test_bar(pos2(100.0 + 9.0, 200.0), &b, r, 6.0), None);
         // 30 px beside: miss. Beyond the length: miss.
         assert_eq!(hit_test_bar(pos2(130.0, 200.0), &b, r, 6.0), None);
         assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 81.0), &b, r, 6.0), None);
@@ -3636,6 +3640,7 @@ mod chord_label {
             hue_deg: 0.0,
             strength,
             name: "n",
+            now: 0.0,
         }
     }
 
@@ -3833,5 +3838,368 @@ mod key_readout {
         };
         assert_eq!(dash_colour(None), Some(th::LABEL_DIM));
         assert_eq!(dash_colour(Some(a_minor())), None, "a known key draws its name, not the dash");
+    }
+}
+
+// ---- Note aurora Task 12: bar width, tunable memories, "now" outline ----
+
+mod aurora_tuning {
+    use nih_plug_egui::egui::{self, pos2, Rect, Shape};
+    use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+    use spectral_forge::dsp::note_tracker::harmony::{ChordReading, ChordReadings, Quality};
+    use spectral_forge::dsp::note_tracker::memory::{freq_of_midi, TAU_BARS_S, TAU_CHORD_S, TAU_KEY_S};
+    use spectral_forge::dsp::note_tracker::NoteMemory;
+    use spectral_forge::dsp::partial_tracker::{
+        CompactNote, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
+    };
+    use spectral_forge::editor::partial_overlay::{
+        collect_note_line, freq_to_x, note_line_layout, paint_aurora_bars, paint_partial_overlay, AuroraBar, CalmMarkers,
+        NoteTrail, NotesLayers, OverlayGui, PartialsOverlaySettings, TrailHistory,
+    };
+    use spectral_forge::editor::theme as th;
+    use spectral_forge::params::StereoLink;
+
+    const SR: f32 = 48_000.0;
+    const DB_MIN: f32 = -100.0;
+    const DB_MAX: f32 = 0.0;
+    const A3: f32 = 220.0;
+    const C4: f32 = 261.6256;
+    const E4: f32 = 329.6276;
+    const G4: f32 = 391.9954;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(10.0, 20.0), pos2(1610.0, 420.0))
+    }
+
+    fn x_of(midi: i32) -> f32 {
+        freq_to_x(freq_of_midi(midi), rect(), SR / 2.0).unwrap()
+    }
+
+    // ---- bar width ----
+
+    fn one_bar() -> AuroraBar {
+        AuroraBar {
+            midi: 57,
+            x: 400.0,
+            y_centre: 200.0,
+            half_len: 100.0,
+            strength: 1.0,
+            brightness: 1.0,
+            live_cents: None,
+            hue_deg: 0.0,
+            level_db: -20.0,
+        }
+    }
+
+    /// (full x extent, x extent of the full-opacity core) of the vertices of the one bar painted
+    /// with width multiplier `mul`, over the rows nearest the centre.
+    fn bar_extents(mul: f32) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_aurora_bars(&painter, &[one_bar()], rect(), DB_MIN, DB_MAX, 1.0, mul, None);
+        });
+        let mut verts = Vec::new();
+        for cs in &out.shapes {
+            if let Shape::Mesh(m) = &cs.shape {
+                verts.extend(m.vertices.iter().filter(|v| (v.pos.y - 200.0).abs() < 100.0 / 11.0 + 0.01).copied());
+            }
+        }
+        assert!(!verts.is_empty());
+        let (lo, hi) = verts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.pos.x), hi.max(v.pos.x)));
+        let amax = verts.iter().map(|v| v.color.a()).max().unwrap();
+        let core: Vec<f32> = verts.iter().filter(|v| v.color.a() == amax).map(|v| v.pos.x).collect();
+        let (clo, chi) = core.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        (hi - lo, chi - clo)
+    }
+
+    #[test]
+    fn bar_width_scales_core_and_falloff() {
+        assert_eq!((th::PARTIAL_BAR_CORE_PX, th::PARTIAL_BAR_FALLOFF_PX), (2.5, 6.0), "half the old widths");
+        // The rows nearest the centre are at t = +-1/11: the bar is narrowed by sqrt(1 - t^2).
+        let narrow = (1.0f32 - 1.0 / 121.0).sqrt();
+        let (full1, core1) = bar_extents(1.0);
+        assert!((full1 - 2.0 * (2.5 + 6.0) * narrow).abs() < 0.05, "{full1}");
+        assert!((core1 - 2.0 * 2.5 * narrow).abs() < 0.05, "{core1}");
+        for mul in [0.5, 2.0, 3.0] {
+            let (full, core) = bar_extents(mul);
+            assert!((full / full1 - mul).abs() < 0.01, "full width x{mul}: {full} vs {full1}");
+            assert!((core / core1 - mul).abs() < 0.01, "core width x{mul}: {core} vs {core1}");
+        }
+        // Out of range / non-finite multipliers are clamped, never a panic.
+        let (wide, _) = bar_extents(50.0);
+        assert!((wide / full1 - 3.0).abs() < 0.01);
+        let (nan, _) = bar_extents(f32::NAN);
+        assert!((nan / full1 - 1.0).abs() < 0.01);
+    }
+
+    fn calm_note(id: u32) -> CompactNote {
+        CompactNote { id, f0_hz: A3, level_db: -50.0, state: PartialState::Active, ..CompactNote::EMPTY }
+    }
+
+    #[test]
+    fn bar_hover_hit_width_follows_bar_width() {
+        let r = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0));
+        let hover = |bar_width: f32, dx: f32| {
+            let mut gui = OverlayGui::new();
+            for hop in 1..=30 {
+                let mut f = Box::new(OverlayNoteFrame::EMPTY);
+                f.hop = hop;
+                f.sample_rate = SR;
+                f.fft_size = 2048;
+                f.source = OverlaySource::Main0 as u8;
+                f.count = 1;
+                f.notes[0] = calm_note(1);
+                let thr = spectral_forge::editor::partial_overlay::note_frame_threshold_db(&f, -60.0);
+                gui.note_calm.push_notes(&f, spectral_forge::editor::partial_overlay::calm_seconds(32, 120.0), thr);
+            }
+            for _ in 0..200 {
+                gui.layers.memory.add(A3, -50.0, 1.0, 1.0, 0.05);
+            }
+            let s = PartialsOverlaySettings { enabled: true, view: 1, bar_width, ..Default::default() };
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                gui.paint(&painter, r, None, &s, DB_MIN, DB_MAX);
+            });
+            let b = gui.layers.bar_scratch[0];
+            let on = pos2(b.x + dx, b.y_centre - b.half_len * 0.75);
+            gui.hovered_text(r, on, DB_MIN, DB_MAX, 1.0, 1).is_some()
+        };
+        // Hit half-width is core * width + 6 px: 8.5 px at 1x, 13.5 at 3x, 7.25 at 0.5x.
+        assert!(hover(1.0, 8.0) && !hover(1.0, 9.0));
+        assert!(hover(3.0, 13.0), "3x hit");
+        assert!(!hover(3.0, 14.0), "3x miss");
+        assert!(hover(0.5, 7.0) && !hover(0.5, 7.6));
+    }
+
+    // ---- settings -> memory ----
+
+    fn note_frame(hop: u64, notes: &[(u32, f32, f32)]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = 2048;
+        f.source = OverlaySource::Main0 as u8;
+        f.count = notes.len() as u16;
+        for (i, &(id, f0, lvl)) in notes.iter().enumerate() {
+            f.notes[i] = CompactNote {
+                id,
+                f0_hz: f0,
+                level_db: lvl,
+                state: PartialState::Active,
+                confidence: 0.9,
+                ..CompactNote::EMPTY
+            };
+        }
+        *f
+    }
+
+    fn settings_with(bar_decay_s: f32) -> PartialsOverlaySettings {
+        PartialsOverlaySettings {
+            enabled: true,
+            view: 1,
+            source: OverlaySource::Main0 as u8,
+            bar_decay_s,
+            ..Default::default()
+        }
+    }
+
+    /// Plays A3 for 40 hops, then 300 silent hops (3.2 s), under `bar_decay_s`. Returns the
+    /// accumulator of A3 before and after the silence.
+    fn run_with_decay(bar_decay_s: f32) -> (f32, f32, f32) {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings_with(bar_decay_s);
+        gui.update(&h, &mut s, StereoLink::Linked);
+        for hop in 1..=40 {
+            sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, &[(7, A3, -20.0)]))).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let before = gui.layers.memory.bin(57).unwrap().acc;
+        for hop in 41..=340 {
+            sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, &[]))).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let after = gui.layers.memory.bin(57).unwrap().acc;
+        (before, after, gui.layers.memory.strength(57))
+    }
+
+    #[test]
+    fn bar_decay_slider_value_reaches_the_memory_through_update() {
+        let dt = (2048.0 / 4.0) / SR;
+        let silent = 300.0 * dt;
+        let (b1, a1, s1) = run_with_decay(1.0);
+        let (b12, a12, s12) = run_with_decay(12.0);
+        // The memory decayed over the silence by exp(-t / tau) for the slider's tau.
+        assert!((a1 / b1 - (-silent / 1.0).exp()).abs() < 1e-3, "{} vs {}", a1 / b1, (-silent).exp());
+        assert!((a12 / b12 - (-silent / 12.0).exp()).abs() < 1e-3, "{}", a12 / b12);
+        assert!(s1 < s12, "a faster decay leaves less: {s1} vs {s12}");
+        // The default is the 3 s tau.
+        assert_eq!(PartialsOverlaySettings::default().bar_decay_s, TAU_BARS_S);
+        let (bd, ad, _) = run_with_decay(TAU_BARS_S);
+        assert!((ad / bd - (-silent / 3.0).exp()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn update_pushes_all_four_settings_clamped() {
+        let sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings {
+            bar_width: 9.0,
+            bar_decay_s: f32::NAN,
+            key_window_s: 1.0,
+            now_window_s: 0.2,
+            ..Default::default()
+        };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!((s.bar_width, s.bar_decay_s, s.key_window_s, s.now_window_s), (3.0, TAU_BARS_S, 5.0, 0.2));
+        let t = gui.layers.memory.taus();
+        assert_eq!((t.bars, t.key, t.chord), (TAU_BARS_S, 5.0, 0.2));
+        s.now_window_s = TAU_CHORD_S;
+        s.key_window_s = TAU_KEY_S;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let t = gui.layers.memory.taus();
+        assert_eq!((t.key, t.chord), (TAU_KEY_S, TAU_CHORD_S));
+        // The layer state clears (source change etc.) without resetting the configured taus.
+        gui.layers.clear();
+        assert_eq!(gui.layers.memory.taus().chord, TAU_CHORD_S);
+    }
+
+    // ---- "now" outline ----
+
+    fn mem_with(adds: &[(f32, f32)], silence_s: f32) -> NoteMemory {
+        // Each (f0, seconds) is fed, then `silence_s` passes; the rest is fed after the silence
+        // when its `seconds` is negative (a note playing now).
+        let mut m = NoteMemory::new();
+        m.begin_hop(1, SR, 2048);
+        for &(f, secs) in adds.iter().filter(|a| a.1 > 0.0) {
+            for _ in 0..200 {
+                m.add(f, -20.0, 1.0, 1.0, secs / 200.0);
+            }
+        }
+        m.advance(silence_s);
+        for &(f, secs) in adds.iter().filter(|a| a.1 < 0.0) {
+            for _ in 0..200 {
+                m.add(f, -20.0, 1.0, 1.0, -secs / 200.0);
+            }
+        }
+        m
+    }
+
+    fn settings() -> PartialsOverlaySettings {
+        PartialsOverlaySettings { enabled: true, view: 1, show_bars: true, show_note_line: true, ..Default::default() }
+    }
+
+    /// (centre x, stroke width, alpha, clip rect) of every "now" outline of a painted frame.
+    fn outlines(layers: &mut NotesLayers, cursor: Option<egui::Pos2>, s: PartialsOverlaySettings) -> Vec<(f32, f32, u8, Rect)> {
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let notes = (NoteTrail::new(), CalmMarkers::new());
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_partial_overlay(&painter, rect(), &empty.0, &empty.1, &notes.0, &notes.1, layers, cursor, &s, DB_MIN, DB_MAX);
+        });
+        let mut v: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Rect(r) if r.stroke.width > 0.0 => {
+                    assert_eq!(r.stroke_kind, egui::StrokeKind::Inside);
+                    Some((r.rect.center().x, r.stroke.width, r.stroke.color.a(), c.clip_rect))
+                }
+                _ => None,
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    }
+
+    fn blocks_of(layers: &NotesLayers) -> Vec<(i32, f32)> {
+        let layout = note_line_layout(rect(), 1.0, true, false);
+        let (mut b, mut t) = (Vec::new(), Vec::new());
+        collect_note_line(&layout, &layers.memory, rect(), SR, &mut b, &mut t);
+        b.iter().map(|b| (b.midi, b.now)).collect()
+    }
+
+    #[test]
+    fn now_outline_only_for_notes_playing_now() {
+        assert_eq!(
+            (th::PARTIAL_NOW_OUTLINE_PX, th::PARTIAL_NOW_OUTLINE_L, th::PARTIAL_NOW_OUTLINE_C, th::PARTIAL_NOW_MIN),
+            (2.0, 0.85, 0.10, 0.15)
+        );
+        // A3 was fed 5 s ago (a block from the 3 s bar memory, no longer in the 0.5 s one); C4 now.
+        let mut layers = NotesLayers::new();
+        layers.memory = mem_with(&[(A3, 10.0), (C4, -10.0)], 5.0);
+        let blocks = blocks_of(&layers);
+        assert!(layers.memory.strength(57) > th::PARTIAL_BAR_S_MIN && layers.memory.chord_strength(57) < th::PARTIAL_NOW_MIN);
+        assert_eq!(blocks.iter().map(|b| b.0).collect::<Vec<_>>(), vec![57, 60], "both have a name block");
+        assert_eq!(blocks[0].1, 0.0, "A3 is not playing now");
+        assert!(blocks[1].1 >= th::PARTIAL_NOW_MIN);
+        let o = outlines(&mut layers, None, settings());
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert!((o[0].0 - x_of(60)).abs() < 0.01);
+        assert_eq!(o[0].1, th::PARTIAL_NOW_OUTLINE_PX);
+        // Without the note line there is no outline either.
+        let o = outlines(&mut layers, None, PartialsOverlaySettings { show_note_line: false, ..settings() });
+        assert!(o.is_empty());
+    }
+
+    #[test]
+    fn now_outline_alpha_follows_now() {
+        // chord strength 1 - exp(-acc): acc 0.51 -> 0.40, acc 0.17 -> 0.16 (just above the 0.15 minimum),
+        // acc 0.1 -> 0.095 (below it), a long note -> 1.0.
+        let mut layers = NotesLayers::new();
+        let mut m = NoteMemory::new();
+        m.begin_hop(1, SR, 2048);
+        for (f, acc) in [(A3, 0.5108), (C4, 0.17), (E4, 0.1), (G4, 20.0)] {
+            m.add(f, -20.0, 1.0, 1.0, acc);
+        }
+        layers.memory = m;
+        let o = outlines(&mut layers, None, settings());
+        let a = |midi: i32| o.iter().find(|r| (r.0 - x_of(midi)).abs() < 0.01).map(|r| r.2);
+        assert_eq!(a(64), None, "0.095 is below PARTIAL_NOW_MIN");
+        // Alpha is `now` clamped to 0.35..=1: 0.40 -> 102, 0.16 -> clamped to 0.35 -> 89, 1.0 -> 255.
+        assert!((a(57).unwrap() as i32 - 102).abs() <= 2, "{:?}", a(57));
+        assert!((a(60).unwrap() as i32 - 89).abs() <= 2, "{:?}", a(60));
+        assert_eq!(a(67), Some(255));
+        assert_eq!(o.len(), 3);
+    }
+
+    #[test]
+    fn now_outline_is_dimmed_by_the_chord_hover_mask() {
+        // C major C4 E4 G4 plus an A3 that the chord does not explain, all playing now.
+        let mut layers = NotesLayers::new();
+        layers.memory = mem_with(&[(A3, -10.0), (C4, -10.0), (E4, -10.0), (G4, -10.0)], 0.0);
+        layers.chord = {
+            let mut r = ChordReadings::default();
+            r.list[0] = Some(ChordReading { root_pc: 0, quality: Quality::Maj, bass_pc: None, score: 1.0 });
+            r
+        };
+        let s = PartialsOverlaySettings { show_harmony: true, ..settings() };
+        let calm = outlines(&mut layers, None, s);
+        assert_eq!(calm.len(), 4);
+        assert!(calm.iter().all(|r| r.2 == 255));
+        let l = layers.chord_label.expect("a chord label");
+        let hov = outlines(&mut layers, Some(l.pos), s);
+        let a = |midi: i32| hov.iter().find(|r| (r.0 - x_of(midi)).abs() < 0.01).unwrap().2;
+        assert_eq!((a(60), a(64), a(67)), (255, 255, 255), "chord tones keep their outline");
+        assert!((a(57) as i32 - 64).abs() <= 1, "A3 is dimmed to PARTIAL_BAR_DIM: {}", a(57));
+    }
+
+    #[test]
+    fn outline_inside_line_clip() {
+        // E0 sits at the left axis end and its block overhangs the curve area; the top-end note too.
+        let mut layers = NotesLayers::new();
+        layers.memory = mem_with(&[(freq_of_midi(16), -10.0), (A3, -10.0), (freq_of_midi(114), -10.0)], 0.0);
+        let line = note_line_layout(rect(), 1.0, true, false).line;
+        let o = outlines(&mut layers, None, settings());
+        assert_eq!(o.len(), 3);
+        for r in &o {
+            assert!(line.contains_rect(r.3), "outline clip {:?} not inside the line {:?}", r.3, line);
+        }
+        assert!(o.iter().any(|r| r.0 - 11.0 < line.left()), "one block overhangs the line without the clip");
     }
 }

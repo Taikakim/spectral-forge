@@ -112,17 +112,19 @@ call.
 - **The memory survives closing and reopening the editor window** (the editor's user state lives
   as long as the plugin instance), unlike §4 approach 1's "starts empty when the editor opens". The
   first update after a reopen ages it by the real elapsed time since the previous update, capped at
-  `TAU_KEY_S` = 20 s (later stalls: 1 s per GUI frame). A new plugin instance starts empty.
+  `TAU_KEY_S` (now the key window, at least 60 s; later stalls: 1 s per GUI frame). A new plugin
+  instance starts empty.
 - **Memory ageing source.** By hop clock while note frames flow; by wall clock only after
   `WALL_AGE_AFTER_S` = 0.25 s without a fed note frame (never both for the same span: the first feed
   afterwards calls `forget_hop`). A change of source, sidechain mode or stereo mode also clears it.
 - **Estimate cadence.** Key and chord readings are recomputed every 4th fed note frame
   (`LAYER_ESTIMATE_EVERY`, about 46 ms at FFT 2048 / 44.1 kHz), more often than §5.6's "a few times a
   second"; the 300 ms chord dwell is fed the time those frames cover, so it is unaffected.
-- **Bar width.** Core half-width 5 px (the note outline radius), then a 12 px falloff: about 3.4
-  outline radii to zero in all, against §5.3's "about 2.5 dot radii".
+- **Bar width.** First build: core half-width 5 px (the note outline radius), then a 12 px falloff:
+  about 3.4 outline radii to zero in all, against §5.3's "about 2.5 dot radii". Halved after Kim's
+  Bitwig test (see "After the first Bitwig test" below): 2.5 px core, 6 px falloff at the slider's 1.0.
 - **Chord reading uses its own 0.5 s accumulator** (`TAU_CHORD_S`, `NoteMemory::sounding_now`),
-  because the 6 s bar memory kept old chords for 14-20 s: Am -> C -> G7 held 2 s each never showed C
+  because the original 6 s bar memory kept old chords for 14-20 s: Am -> C -> G7 held 2 s each never showed C
   or G7. The key and the bars keep the slow memories. Tuned by a simulation test (0.3-0.8 s; 0.5 s
   shows every change within about a second and still reads notes only 2 dB above the threshold).
 - **Missing chord tones** are placed relative to the sounding *chord tones* of the fast chord memory
@@ -139,6 +141,28 @@ call.
 - **Wrong-typed settings.** The three new flags have serde defaults for a *missing* field; a field of
   the wrong type makes the whole overlay blob fail to load (all overlay settings default), as for the
   existing fields.
+
+**After the first Bitwig test (Task 12, 2026-12-09).** Kim found the bars too wide and too
+long-lived, and wanted both a long-term list of recently active notes and a transient "playing now"
+view. What changed, and why:
+- **Bars half as wide:** `PARTIAL_BAR_CORE_PX` 5 -> 2.5 and `PARTIAL_BAR_FALLOFF_PX` 12 -> 6, times a
+  new `bar_width` slider (0.5..3, default 1) so the width can be tuned live. The bar hover follows
+  the drawn width.
+- **Faster memories, as sliders "for now":** defaults `TAU_BARS_S` 6 -> 3 s (`bar_decay_s`, 1..12 s)
+  and `TAU_KEY_S` 20 -> 60 s (`key_window_s`, 5..600 s, logarithmic: Kim wants the key to be able to
+  follow a longer span), `TAU_CHORD_S` stays 0.5 s (`now_window_s`, 0.2..2 s). The constants are now
+  the defaults; `NoteMemory::set_taus(MemoryTaus)` takes the values (each clamped to 0.05..3600 s,
+  non-finite ignored) and the overlay pushes them every `update`. A change never clears or jumps the
+  memory. The cap on a hop gap and on the first update after a reopen is the configured key window
+  (never below 60 s; `NoteMemory::age_cap_s`). The settings are saved with serde defaults and
+  clamped on load.
+- **The "now" outline.** The name blocks are the long list of recently active notes (the bar
+  memory); the notes sounding *now* are marked by a 2 px brighter outline round their block, decided
+  by Kim without a mockup. "Now" is the fast chord accumulator (the same memory that drives the chord
+  label): a note with strength `>= PARTIAL_NOW_MIN` (0.15) in it gets the outline, alpha = that
+  strength clamped to 0.35..1, hue = the block's, lightness 0.85, dimmed by the chord-hover mask like
+  the block. It is one more field on `NoteBlock` (`now`), no new layer or switch.
+- Not changed: the key estimator and the chord scoring (mode-aware key estimation is a separate item).
 
 ### 5.1 Median before Calm
 
@@ -160,8 +184,8 @@ A new file `src/dsp/note_tracker/memory.rs` (pure; used GUI-side now) defines `N
   `acc[bin] += dt * w`, with `w` from the note's confidence and its level above the display
   threshold (same shape as `calm_weight`); `level_db` / `conf` refreshed. Bin = nearest semitone to
   the **median-filtered** f0.
-- **Decay:** every bin, every hop: `acc *= exp(-dt / tau_bars)`, `tau_bars` default **6 s** (a tunable
-  constant). Strength `s = 1 - exp(-acc / acc_ref)`, so repeated notes saturate rather than grow
+- **Decay:** every bin, every hop: `acc *= exp(-dt / tau_bars)`, `tau_bars` default **3 s** (6 s in the
+  first build; the "Bar decay" slider, 1..12 s). Strength `s = 1 - exp(-acc / acc_ref)`, so repeated notes saturate rather than grow
   forever.
 - Cleared on a hop gap or a sample-rate / FFT change, as Calm is. Display only.
 
@@ -205,7 +229,8 @@ display does not clutter (my call).
 
 ### 5.6 Harmony readout and UI spec amendments
 
-`NoteMemory` also holds a **pitch-class histogram** with a longer decay (`tau_key` default 20 s),
+`NoteMemory` also holds a **pitch-class histogram** with a longer decay (`tau_key` default 60 s, 20 s in
+the first build; the "Key window" slider),
 fed the same way. Estimates, recomputed at most a few times a second:
 
 - **Key:** correlate the histogram with the 24 Krumhansl-Kessler major and minor profiles; report
