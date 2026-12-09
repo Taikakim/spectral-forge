@@ -1757,13 +1757,59 @@ fn paint_chord_label(painter: &Painter, layout: &NoteLineLayout, label: &ChordLa
     }
 }
 
+/// Key readout text (Harmony layer): `"A minor"`, `"C# major"` (sharps), or an em dash `"—"` while
+/// the key is unsure (`None`): the readout never states a key it is not sure of.
+pub fn format_key_text(key: Option<&KeyGuess>) -> String {
+    key.map_or_else(|| "\u{2014}".to_string(), KeyGuess::name)
+}
+
+/// The key readout of the Notes view: the text and the bottom-left anchor of its box, directly above
+/// the note-name line (above the chord row when the line is hidden) at the left edge of the layout.
+/// `None` unless `settings.view` is the Notes view and `settings.show_harmony` is on (and the
+/// layout has its chord row, which exists exactly when the Harmony layer is on). The anchor is for
+/// `Align2::LEFT_BOTTOM`; scale is read back from the chord row height.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_key_text(layout: &NoteLineLayout, layers: &NotesLayers, settings: &PartialsOverlaySettings) -> Option<(Pos2, String)> {
+    if settings.view != 1 || !settings.show_harmony || !(layout.chord_row.height() > 0.0) {
+        return None;
+    }
+    let scale = layout.chord_row.height() / th::PARTIAL_CHORD_ROW_PX;
+    let pad = th::scaled(th::PARTIAL_KEY_PAD_PX, scale);
+    let pos = pos2(layout.line.left() + pad, layout.line.top() - pad);
+    Some((pos, format_key_text(layers.key.as_ref())))
+}
+
+/// Paints the key readout of `collect_key_text` with a faint backing; the text takes the
+/// pitch-class hue of the tonic (neutral while the key is unsure).
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyGuess>, scale: f32) {
+    let col = match key {
+        Some(k) => oklch_to_color32(
+            th::PARTIAL_CHORD_TEXT_L,
+            th::PARTIAL_CHORD_TEXT_C,
+            HueMode::PitchClass.hue(0, freq_of_midi(60 + (k.tonic_pc % 12) as i32)),
+            1.0,
+        ),
+        None => th::GRID_TEXT,
+    };
+    let font = egui::FontId::proportional(th::scaled(th::PARTIAL_KEY_TEXT_PX, scale));
+    let galley = painter.layout_no_wrap(text.to_owned(), font, col);
+    let pad = th::scaled(th::PARTIAL_KEY_PAD_PX, scale);
+    let rect = egui::Align2::LEFT_BOTTOM.anchor_size(pos, galley.size());
+    painter.rect_filled(rect.expand(0.5 * pad), th::scaled(2.0, scale), th::PARTIAL_KEY_BACKING);
+    painter.galley(rect.min, galley, col);
+}
+
 /// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, note outlines, then the
 /// note-name line and the chord label, all in the
 /// note's colour (hue by note id or by f0 pitch class, lightness / chroma from the note's level).
 /// While `cursor` is on the chord label (Harmony layer), the bars, name blocks, outlines and
 /// dots of pitch classes the chord does not explain are drawn at `PARTIAL_BAR_DIM` of their
 /// alpha and the chord tones that do not sound get a dashed outline block in the note-name line.
-/// The label found this frame is kept in `layers.chord_label` for the hover text.
+/// The label found this frame is kept in `layers.chord_label` for the hover text. The key readout
+/// (Harmony layer) is painted last, bottom left above the note-name line.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 fn paint_notes_view(
@@ -1846,6 +1892,10 @@ fn paint_notes_view(
     }
     if let Some(l) = layers.chord_label {
         paint_chord_label(painter, &layout, &l, hovered.is_some(), scale);
+    }
+    // The key readout, last: bottom left, directly above the note-name line.
+    if let Some((pos, text)) = collect_key_text(&layout, layers, settings) {
+        paint_key_text(painter, pos, &text, layers.key.as_ref(), scale);
     }
 }
 

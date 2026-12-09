@@ -3134,7 +3134,13 @@ mod chord_label {
         let s = PartialsOverlaySettings { show_bars: false, ..settings() };
         let calm = paint_at(&mut layers, None, s);
         let hov = paint_at(&mut layers, Some(l.pos), s);
-        let fresh: Vec<&Shape> = hov.iter().filter(|s| !calm.contains(s)).collect();
+        // The key readout (unsure here: an em dash) is a fresh text shape each frame whatever the
+        // hover is, so it is not part of the comparison.
+        let fresh: Vec<&Shape> = hov
+            .iter()
+            .filter(|s| !calm.contains(s))
+            .filter(|s| !matches!(s, Shape::Text(t) if t.galley.text() == "\u{2014}"))
+            .collect();
         let segs: Vec<&Shape> = fresh.iter().copied().filter(|s| matches!(s, Shape::LineSegment { .. })).collect();
         assert!(!segs.is_empty(), "dashed outline segments");
         let lay = layout();
@@ -3329,5 +3335,105 @@ mod chord_label {
         });
         assert!(gui.layers.chord_label.is_none());
         assert!(gui.hovered_text(rect(), pos2(100.0, 100.0), DB_MIN, DB_MAX, 1.0, 0).is_none());
+    }
+}
+
+mod key_readout {
+    use nih_plug_egui::egui::{self, pos2, Rect, Shape};
+    use spectral_forge::dsp::note_tracker::KeyGuess;
+    use spectral_forge::editor::partial_overlay::{
+        collect_key_text, format_key_text, note_line_layout, paint_partial_overlay, CalmMarkers, NoteTrail,
+        NotesLayers, PartialsOverlaySettings, TrailHistory,
+    };
+    use spectral_forge::editor::theme as th;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 420.0))
+    }
+
+    fn layers_with_key(key: Option<KeyGuess>) -> NotesLayers {
+        let mut l = NotesLayers::new();
+        l.key = key;
+        l
+    }
+
+    fn a_minor() -> KeyGuess {
+        KeyGuess { tonic_pc: 9, minor: true, confidence: 0.5 }
+    }
+
+    fn settings(view: u8, show_harmony: bool) -> PartialsOverlaySettings {
+        PartialsOverlaySettings { enabled: true, view, show_harmony, ..PartialsOverlaySettings::default() }
+    }
+
+    #[test]
+    fn format_key_text_some_and_none() {
+        assert_eq!(format_key_text(Some(&a_minor())), "A minor");
+        let c_sharp = KeyGuess { tonic_pc: 1, minor: false, confidence: 0.3 };
+        assert_eq!(format_key_text(Some(&c_sharp)), "C# major");
+        assert_eq!(format_key_text(None), "\u{2014}");
+    }
+
+    #[test]
+    fn key_text_only_with_show_harmony_in_notes_view() {
+        let layers = layers_with_key(Some(a_minor()));
+        let on = settings(1, true);
+        let layout = note_line_layout(rect(), 1.0, on.show_note_line, on.show_harmony);
+        let (pos, text) = collect_key_text(&layout, &layers, &on).expect("key text with Harmony on in the Notes view");
+        assert_eq!(text, "A minor");
+        // Bottom left of the curve area, directly above the note line.
+        assert!(pos.x >= rect().left() && pos.x < rect().left() + 40.0, "x {}", pos.x);
+        assert!(pos.y <= layout.line.top() && pos.y > layout.line.top() - 6.0, "y {} line top {}", pos.y, layout.line.top());
+        // Unsure shows the dash, still drawn.
+        let none = layers_with_key(None);
+        assert_eq!(collect_key_text(&layout, &none, &on).unwrap().1, "\u{2014}");
+        // Harmony off: nothing, whatever the layout.
+        let off = settings(1, false);
+        assert!(collect_key_text(&layout, &layers, &off).is_none());
+        let off_layout = note_line_layout(rect(), 1.0, off.show_note_line, off.show_harmony);
+        assert!(collect_key_text(&off_layout, &layers, &off).is_none());
+        // Partials view: nothing.
+        let partials = settings(0, true);
+        assert!(collect_key_text(&layout, &layers, &partials).is_none());
+        // With the note line hidden the text sits above the chord row.
+        let no_line = PartialsOverlaySettings { show_note_line: false, ..on };
+        let l2 = note_line_layout(rect(), 1.0, false, true);
+        let (p2, _) = collect_key_text(&l2, &layers, &no_line).unwrap();
+        assert!(p2.y <= l2.chord_row.top());
+    }
+
+    #[test]
+    fn layout_reserves_chord_row_only_with_harmony() {
+        let r = rect();
+        for show_harmony in [true, false] {
+            let s = settings(1, show_harmony);
+            let l = note_line_layout(r, 1.0, s.show_note_line, s.show_harmony);
+            if show_harmony {
+                assert_eq!(l.chord_row.height(), th::PARTIAL_CHORD_ROW_PX);
+                assert_eq!(l.trail_rect.bottom(), r.bottom() - th::PARTIAL_CHORD_ROW_PX - th::PARTIAL_NOTE_LINE_PX);
+            } else {
+                assert_eq!(l.chord_row.height(), 0.0);
+                assert_eq!(l.trail_rect.bottom(), r.bottom() - th::PARTIAL_NOTE_LINE_PX);
+            }
+        }
+        // The key text constant sits in theme.rs.
+        assert_eq!(th::PARTIAL_KEY_TEXT_PX, 12.0);
+    }
+
+    #[test]
+    fn paint_draws_the_key_text_only_with_harmony_on() {
+        let has_key_text = |s: PartialsOverlaySettings| {
+            let mut layers = layers_with_key(Some(a_minor()));
+            let (trail, calm) = (TrailHistory::new(), CalmMarkers::new());
+            let (nt, nc) = (NoteTrail::new(), CalmMarkers::new());
+            let ctx = egui::Context::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_partial_overlay(&painter, rect(), &trail, &calm, &nt, &nc, &mut layers, None, &s, -100.0, 0.0);
+            });
+            out.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == "A minor"))
+        };
+        assert!(has_key_text(settings(1, true)));
+        assert!(!has_key_text(settings(1, false)));
+        assert!(!has_key_text(settings(0, true)));
     }
 }

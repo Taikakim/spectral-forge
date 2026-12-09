@@ -320,6 +320,14 @@ pub const PARTIAL_CHORD_TEXT_C: f32 = 0.12;
 pub const PARTIAL_CHORD_BACKING: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
 /// Chord label hover: stroke alpha (0..1) of the dashed outline of a missing chord tone.
 pub const PARTIAL_MISSING_ALPHA: f32 = 0.85;
+/// Key readout (Harmony layer): font size (1x px) of the key text at the bottom left of the
+/// curve area, directly above the note-name line.
+pub const PARTIAL_KEY_TEXT_PX: f32 = 12.0;
+/// Key readout: gap (1x px) between the text's left edge and the curve area, and between its
+/// bottom edge and the note-name line, and the padding of its backing.
+pub const PARTIAL_KEY_PAD_PX: f32 = 4.0;
+/// Key readout: faint backing drawn behind the text so it stays legible over bars and curves.
+pub const PARTIAL_KEY_BACKING: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 120);
 /// Notes view trail: alpha multiplier of the oldest end of the strip (1.0 at the newest end).
 pub const PARTIAL_TRAIL_AGE_MIN_ALPHA: f32 = 0.25;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.

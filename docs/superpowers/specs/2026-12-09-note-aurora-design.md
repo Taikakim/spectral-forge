@@ -1,6 +1,6 @@
 # Note aurora, steadier markers and harmony readout — design
 
-**Status:** APPROVED by Kim 2026-12-09 (look confirmed on the mockups: aurora bars, note-name line, one chord label under its root with dim-and-dashed hover). · **Date:** 2026-12-09
+**Status:** APPROVED by Kim 2026-12-09 (look confirmed on the mockups: aurora bars, note-name line, one chord label under its root with dim-and-dashed hover). BUILT 2026-12-09 (plan `2026-12-09-note-aurora.md`, 11 tasks); small deviations from this text are recorded under "As built" in §5, so it is not marked IMPLEMENTED until Kim has judged it in Bitwig (`../2026-12-09-aurora-bitwig-checklist.md`). · **Date:** 2026-12-09
 **Builds on:** [`2026-12-09-tracker-stage2-calm-notes-design.md`](2026-12-09-tracker-stage2-calm-notes-design.md)
 (implemented; Calm and the Notes view are its deliverables). Display behaviour lands in the UI spec
 [`2026-04-23-ui-parameter-spec-design.md`](2026-04-23-ui-parameter-spec-design.md) §10 (new §10.9, with
@@ -107,6 +107,26 @@ call.
   every retrigger. The dots keep their own hue mode.
 - **"The dot"** for the bar's centre and width is the note's **f0 outline** (position at f0 and note
   level, `PARTIAL_NOTE_MARKER_RADIUS`), not a member dot and not the loudest member.
+
+**As built (2026-12-09; the code and UI spec §10.9 are the source of truth where they differ from this text):**
+- **The memory survives closing and reopening the editor window** (the editor's user state lives
+  as long as the plugin instance), unlike §4 approach 1's "starts empty when the editor opens". The
+  first update after a reopen ages it by at most 1 s of wall-clock time. A new plugin instance starts empty.
+- **Memory ageing source.** By hop clock while note frames flow; by wall clock only after
+  `WALL_AGE_AFTER_S` = 0.25 s without a fed note frame (never both for the same span: the first feed
+  afterwards calls `forget_hop`). A change of source, sidechain mode or stereo mode also clears it.
+- **Estimate cadence.** Key and chord readings are recomputed every 4th fed note frame
+  (`LAYER_ESTIMATE_EVERY`, about 46 ms at FFT 2048 / 44.1 kHz), more often than §5.6's "a few times a
+  second"; the 300 ms chord dwell is fed the time those frames cover, so it is unaffected.
+- **Bar width.** Core half-width 5 px (the note outline radius), then a 12 px falloff: about 3.4
+  outline radii to zero in all, against §5.3's "about 2.5 dot radii".
+- **Missing chord tones** are placed relative to *all* sounding semitones, not only the sounding chord
+  tones, so a far non-chord note can move a dashed block by an octave (parked minor).
+- **Chord label font** is `FONT_SIZE_TINY` (8 px); the key text is `PARTIAL_KEY_TEXT_PX` (12 px) in the
+  tonic's pitch-class hue (neutral for the unsure dash), on a faint backing.
+- **Wrong-typed settings.** The three new flags have serde defaults for a *missing* field; a field of
+  the wrong type makes the whole overlay blob fail to load (all overlay settings default), as for the
+  existing fields.
 
 ### 5.1 Median before Calm
 

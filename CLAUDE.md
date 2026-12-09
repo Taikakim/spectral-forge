@@ -79,7 +79,8 @@ Test files live in `tests/`. They use the library crate (`rlib` target) — the 
 Tracker tests: `tests/partial_tracker.rs` (incl. `mod continuity`), `partial_tracker_alloc.rs`,
 `partial_tracker_bench.rs` (p99 CPU budgets), `partials_pipeline.rs`; note layer:
 `tests/note_tracker.rs` (finder, linking, lifecycle) and `note_tracker_alloc.rs`
-(no allocation in `SeriesFinder::find` / `NoteTracker`). `examples/track_stats.rs` is the
+(no allocation in `SeriesFinder::find` / `NoteTracker`); `tests/note_memory.rs` (pitch memory,
+key and chord logic), overlay layers in `tests/partial_overlay.rs`. `examples/track_stats.rs` is the
 churn yardstick (births/s, track life, end reasons) run on real bounces.
 
 ## Architecture overview
@@ -104,7 +105,11 @@ src/
     partial_overlay.rs — dev partial-tracker overlay: markers, trail strip, controls row,
                         hover (UI spec §10). Calm filter (CalmMarkers over the shared CalmCore:
                         1€ glide, evidence-based appear, hold/fade, take-over; GUI only, never
-                        touches ctx.partials) and the Notes view (outlines, member dots, f0 trail)
+                        touches ctx.partials) and the Notes view (outlines, member dots, f0 trail,
+                        2 s fade). Notes-view layers over the GUI-side `NotesLayers` (pitch memory,
+                        key, chord; fed from the Calm note frames by `OverlayGui::update`): aurora
+                        bars, note-name line, chord label + hover, key readout; switches
+                        `show_bars` / `show_note_line` / `show_harmony` (UI spec §10.9)
     partial_colors.rs — overlay colour maths (OKLCH, track-ID / pitch-class hue)
     module_popup.rs   — right-click module assignment popup
     theme.rs          — ALL visual constants (colours, sizes). Edit only here.
@@ -138,6 +143,10 @@ src/
       tracker.rs      — NoteTracker: links series into notes (membership overlap, then pitch
                         gate and timbre), Kalman f0, births/coasting/fades; finder every 2nd hop
       sc_ring.rs      — ScNoteRing: per-block ring of sidechain note frames, read by hop index
+      memory.rs       — NoteMemory: decaying per-semitone pitch memory (MIDI 16..=135, tau 6 s) and
+                        pitch-class histogram (tau 20 s); pure, GUI-side, fixed arrays
+      harmony.rs      — estimate_key (Krumhansl-Kessler), rank_chords / ChordStabilizer (9 chord
+                        qualities, 0.3 s dwell), missing_tones; pure, GUI-side
     utils.rs          — shared DSP helpers (linear_to_db, etc.)
     engines/
       mod.rs          — SpectralEngine trait + BinParams<'_> struct + EngineSelection enum

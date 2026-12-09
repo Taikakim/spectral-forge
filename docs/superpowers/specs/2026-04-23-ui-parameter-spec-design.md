@@ -515,7 +515,8 @@ The `tests/curve_calibration_matrix.rs` test verifies offset_fn endpoints (v=±1
 
 > **Status: APPROVED 2026-11-24 (Kim); marker smoothing and minimum age (§10.1) approved
 > 2026-12-03 after the Bitwig review. Calm (§10.1) approved 2026-12-09, replacing the 2026-12-03
-> glide and minimum age.** Values marked *(proposal)* are approved starting points,
+> glide and minimum age. The note aurora (§10.9: median before Calm, fading notes, aurora bars, note-name
+> line, chord label, key readout) is approved and built 2026-12-09.** Values marked *(proposal)* are approved starting points,
 > tunable by eye after Kim tries the overlay; everything else is the intended behaviour. Design background:
 > [`2026-11-22-partial-tracker-design.md`](2026-11-22-partial-tracker-design.md) §7.
 
@@ -549,7 +550,9 @@ line are drawn, and when it is off nothing on screen differs from today.
     `theme::PARTIAL_CALM_DCUTOFF_HZ`), with `fc_min = 3 / (2 pi T)`, so a steady value settles
     to about 95 % in `T` while a fast glide is followed. `beta` is `theme::PARTIAL_CALM_BETA_OCT`
     for `log2(freq_hz)` (per octave/s) and `theme::PARTIAL_CALM_BETA_DB` for `amp_db` (per dB/s).
-    A track's first hop starts at its raw values.
+    A track's first hop starts at its raw values. The frequency input of the filter is the median
+    of the last `theme::PARTIAL_CALM_MEDIAN_HOPS` hops of `log2(freq_hz)` (§10.9); levels are not
+    medianed.
   - **Appear by evidence:** a track accumulates `e += hop_s * w` per hop, where `w` is 1 at
     `theme::PARTIAL_CALM_W_FULL_DB` or more above the tracker's threshold for that frame, falling
     linearly to `theme::PARTIAL_CALM_W_MIN` at the threshold. Its marker is drawn once `e >= T`
@@ -583,6 +586,12 @@ line are drawn, and when it is off nothing on screen differs from today.
   *(proposal 4 / 3 px)*). Born segments fade in and Dying segments fade out: alpha ramps linearly
   across the track's consecutive Born (resp. Dying) frames between 0 and full.
 - The strip draws no background, border, or axis. The curves behind it stay visible.
+- **Notes view (§10.8, §10.9):** the strip keeps `PARTIAL_TRAIL_FRAC` of the *trail rect*, the curve
+  area with the note-name line and, when the Harmony layer is on, the chord row cut off its bottom
+  (`PARTIAL_NOTE_LINE_PX` and `PARTIAL_CHORD_ROW_PX`, scaled, each only while its layer is on), so
+  it sits directly above them. The note trail's alpha also falls with age, linearly from 1 at the
+  newest (top) edge to `theme::PARTIAL_TRAIL_AGE_MIN_ALPHA` at the oldest (bottom) edge. The
+  Partials view is unchanged: full-height bottom strip, no age fade.
 - **Trail clears** (history dropped, nothing stale drawn) when the overlay is opened, when the
   source changes (including the Mono/Stereo sidechain switch), and when the FFT size or sample
   rate changes. After a clear the strip refills from the next hop.
@@ -602,6 +611,9 @@ line are drawn, and when it is off nothing on screen differs from today.
   - *Pitch:* `hue = 360 * ((1200 * log2(f / C)) mod 1200) / 1200` degrees, `C = 440 * 2^(-9/12)` Hz
     (A4 = 440 Hz). Continuous, so a detuned partial sits between the twelve semitone hues.
 - A marker and its trail line use the same colour.
+- **Notes-view aurora layers (§10.9) always use the pitch-class hue**, whatever the Hue buttons
+  say: a bar and a note-line block belong to a semitone, not to a note id, so an id colour would
+  change at every retrigger. The note outlines, member dots and trail keep the chosen hue mode.
 
 ### 10.4 Hover
 
@@ -649,6 +661,7 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
     | Pruning | `[Level | Mask]` | Level | buttons (Level = relative threshold, Mask = Bark signal-to-mask) |
     | Note tol | 10 .. 60 cents | 30 | `{:.0} c` (slider; applies to the note layer whenever it runs, so also to `ctx.notes` for any slot that needs notes, §10.8) |
     | Calm | `1/128 1/64 1/32 1/16 1/8 1/4` | 1/32 | `calm_label` (`1/32`; ms at 120 BPM when the host gives no tempo) |
+| Layers | `Bars`, `Names`, `Harmony` (three independent on/off buttons) | Bars on, Names on, Harmony off | lit = on; the layers act in the Notes view only (§10.9) |
 
     These are dev controls, not automatable plugin params. They apply to every tracker (SC mode to
     the sidechain only) and take effect live. Matcher and Pruning are an A/B switch between the
@@ -660,7 +673,10 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
   Inside their rects they take pointer priority over curve nodes.
 - **Persistence:** toggle, view, hue, source, and the Tune values are saved with the editor state
   (`partials_overlay`), not as host parameters. A saved view other than 0 (Partials) / 1 (Notes)
-  loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c. The Tune panel's open/closed state is not saved.
+  loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c; an old
+  save without `show_bars` / `show_note_line` / `show_harmony` loads true / true / false. A value of
+  the wrong type in any field makes the whole overlay blob fail to deserialise, so all overlay
+  settings load as the defaults (the same as for every other field). The Tune panel's open/closed state is not saved.
   If a saved source is not offered in the current mode (for example `SC R` after switching to
   Mono), it falls back to the nearest button (`SC`).
 
@@ -687,11 +703,46 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_CALM_TAKEOVER_CENTS` | 50 c | Calm take-over range |
 | `PARTIAL_L_MIN` / `PARTIAL_L_MAX` | 0.45 / 0.72 | OKLCH lightness ramp |
 | `PARTIAL_C_MIN` / `PARTIAL_C_MAX` | 0.04 / 0.14 | OKLCH chroma ramp |
+| `PARTIAL_CALM_MEDIAN_HOPS` | 7 | hops of `log2(freq_hz)` medianed before the Calm glide (§10.9) |
+| `PARTIAL_NOTE_FADE_S` | 2.0 s | Notes view: a vanished note fades linearly over this (§10.8) |
+| `PARTIAL_NOTE_RELIGHT_S` | 0.15 s | Notes view: a faded note taken over relights over this |
+| `PARTIAL_BAR_S_MIN` | 0.05 | memory strength at or below which a semitone has no bar and no name block |
+| `PARTIAL_BAR_L0` / `PARTIAL_BAR_L1` | 0.05 / 0.34 | bar half-length at strength 0 / gained at strength 1, fraction of `curve_rect` height |
+| `PARTIAL_BAR_CORE_PX` | 5.0 px | half-width of a bar's full-opacity core |
+| `PARTIAL_BAR_FALLOFF_PX` | 12.0 px | width of the soft falloff on each side of the core |
+| `PARTIAL_BAR_HIT_MARGIN_PX` | 6.0 px | bar hover reach beyond the core on each side |
+| `PARTIAL_BAR_BRIGHT_MIN` | 0.25 | bar brightness at strength 0 (1.0 at strength 1) |
+| `PARTIAL_BAR_DIM` | 0.25 | alpha multiplier of what a hovered chord does not explain |
+| `PARTIAL_NOTE_LINE_PX` | 16.0 px | height of the note-name line |
+| `PARTIAL_CHORD_ROW_PX` | 14.0 px | height of the chord row (Harmony layer only) |
+| `PARTIAL_NOTE_BLOCK_HALF_PX` | 6.0 px | half-width of a name block |
+| `PARTIAL_NOTE_TICK_PX` / `PARTIAL_NOTE_TICK_C_PX` | 3.0 / 6.0 px | semitone tick / C tick length |
+| `PARTIAL_NOTE_BLOCK_L` / `PARTIAL_NOTE_BLOCK_C` | 0.55 / 0.12 | OKLCH lightness / chroma of a name block at full strength |
+| `PARTIAL_NOTE_BLOCK_TEXT` | `#EEEEEE` | name text inside a block |
+| `PARTIAL_CHORD_TEXT_L` / `PARTIAL_CHORD_TEXT_C` | 0.78 / 0.12 | OKLCH lightness / chroma of the chord label, the missing-tone blocks and the key text |
+| `PARTIAL_CHORD_BACKING` | rgba(30, 30, 30, 30) premultiplied | faint backing of the hovered chord label |
+| `PARTIAL_MISSING_ALPHA` | 0.85 | stroke alpha of a missing chord tone's dashed block |
+| `PARTIAL_KEY_TEXT_PX` | 12.0 px | key readout font size |
+| `PARTIAL_KEY_PAD_PX` | 4.0 px | key readout inset from the left edge and from the note-name line; its backing grows by half of it |
+| `PARTIAL_KEY_BACKING` | rgba(20, 20, 20, 120) premultiplied | faint backing of the key readout |
+| `PARTIAL_TRAIL_AGE_MIN_ALPHA` | 0.25 | Notes-view trail alpha at the oldest end of the strip |
+
+The pure-logic constants of the pitch memory and the harmony readings are `pub const`s of
+`dsp/note_tracker/memory.rs` and `harmony.rs` (listed in §10.9), not theme constants.
 
 ### 10.7 Code reference
 
 Every function that paints or hit-tests the overlay carries the opening comment required by §5.
 Overlay mapping helpers must match `bin_x` for the same frequency (checked within 0.5 px by test).
+
+- `src/editor/partial_overlay.rs`: `paint_partial_overlay` (dispatch), `paint_notes_view` (the
+  Notes-view paint order, §10.9), `collect_aurora_bars` / `paint_aurora_bars` / `hit_test_bar`,
+  `note_line_layout` / `collect_note_line` / `resolve_block_overlaps` / `paint_note_line`,
+  `collect_chord_label` / `hit_test_chord_label` / `collect_missing_blocks` / `paint_chord_label`,
+  `format_key_text` / `collect_key_text`, `NotesLayers` (the layers' state), `feed_note_memory`.
+- `src/dsp/note_tracker/memory.rs` and `harmony.rs`: the pure logic behind the layers (no egui).
+- Tests: `tests/partial_overlay.rs` (primitive collectors, hover, layout, settings), `tests/note_memory.rs`
+  (memory, key, chords).
 
 ### 10.8 Notes view
 
@@ -718,10 +769,17 @@ editing, and never separates or resynthesises a note. Design:
   A **held** note (Calm's hold and fade, no longer in the newest frame) keeps stale member data,
   so it draws only its fading outline and no dots.
 - **Non-member partials are not drawn.** Neither are partial markers or the partial trail.
+- **Layers first:** the aurora bars (§10.9) are the first thing the Notes view paints, so they sit
+  under the trail, the member dots and the outlines; the note-name line, the chord label and the key
+  readout come after the outlines.
 - **Trail:** the §10.2 strip over the note trail, one polyline per note id at f0 (same style:
   Active solid, Coasting dashed, Born / Dying alpha ramps, decimated to one physical pixel).
 - **Calm:** notes go through the same Calm filter as partial markers (§10.1), keyed by note id,
-  smoothing f0 and level: appear by evidence, glide, hold, fade, take-over. The outline's alpha is
+  smoothing f0 and level: appear by evidence, glide (with the median of §10.9), fade, take-over.
+  **Fading, not hold-then-fade:** a vanished note's outline fades linearly from alpha 1 to 0 over
+  `PARTIAL_NOTE_FADE_S` (2 s), with no hold. A new note id within the take-over range (50 c) of a
+  fading note inherits it and relights over `PARTIAL_NOTE_RELIGHT_S` (0.15 s) from the alpha the note
+  had, so it does not pop. (The Partials view keeps its hold-then-fade.) The outline's alpha is
   the Born / Dying ramp of the newest hop times the Calm alpha, as for partial markers. Calm's
   threshold for a note frame is taken from the loudest member level (the frame carries members
   only).
@@ -730,7 +788,8 @@ editing, and never separates or resynthesises a note. Design:
   trail line of a note share the colour.
 - **Hover:** the §10.4 rules apply unchanged (cursor inside `curve_rect`, not over the controls
   row or the open Tune panel, not over a node hit target, not while a node is dragged; nearest
-  wins; replaces the §3 tooltip; through `paint_hover_text_str`). The target is the note outline
+  wins; replaces the §3 tooltip; through `paint_hover_text_str`). §10.9 adds two lower-priority
+  hover targets, the chord label and the aurora bars. The target is the note outline
   (held and fading ones included) within the hit radius of its centre. The hit radius is the
   larger of `PARTIAL_HIT_RADIUS` and `PARTIAL_NOTE_MARKER_RADIUS`, scaled by `scaled()`. Member dots are not targets, so a note wins over
   its own dots. Text, one line:
@@ -742,3 +801,137 @@ editing, and never separates or resynthesises a note. Design:
 - **Note tol:** the Tune row of §10.5 (10..60 c, default 30, `{:.0} c`).
 - **Cost:** while the overlay is closed or in Partials view the note layer does not run on the
   audio side (unless a slot needs notes), and no note frames are sent.
+
+### 10.9 Note aurora
+
+> **Status: APPROVED 2026-12-09 (Kim; look confirmed on mockups), built 2026-12-09.** Design:
+> [`2026-12-09-note-aurora-design.md`](2026-12-09-note-aurora-design.md). Paint order ("drawn under
+> everything") is a first guess that Kim judges by feel in Bitwig.
+
+The Notes view (§10.8) gains a calm, glanceable memory of recent notes: soft vertical **bars** at the
+detected pitches, a fixed **note-name line**, and an optional **chord label** and **key readout**. All of
+it is GUI-side display (no change on the audio thread, the overlay ring, `ctx` or the tracker), and all
+of it is Notes view only: the Partials view draws none of it and a switch to Partials keeps the memory
+(see Lifetime). Nothing here is an editing surface: no note boxes, no separation or resynthesis.
+
+**Median before Calm.** The Calm filter (§10.1) takes the median of the last
+`PARTIAL_CALM_MEDIAN_HOPS` (7, about 80 ms at 44.1 kHz and FFT 2048) hops of `log2(freq_hz)` as the
+input of its 1-euro glide, so a one-hop wrong value does not move a marker. While the ring fills the
+median is taken over the filled part (a single sample passes unchanged; an even count takes the
+lower-middle value). It applies to both views (the core is shared), adds about 3 hops of latency, and a
+take-over carries the ring with the entry. Levels are not medianed.
+
+**Switches.** The Tune panel's **Layers** row (§10.5) holds `Bars`, `Names` and `Harmony`, saved as
+`show_bars` (default on), `show_note_line` (default on) and `show_harmony` (default off). Harmony
+switches the chord label, its hover effects and the key readout together.
+
+**Pitch memory** (`NoteMemory`, `dsp/note_tracker/memory.rs`). One bin per semitone, MIDI 16..=135
+(E0 to about 20 kHz), fixed arrays. Each hop, every *live* (not held, not fading) note of the Notes
+view's Calm credits the bin nearest its Calm-smoothed f0 with `dt * w`, `dt` the hop duration and `w`
+the Calm evidence weight of the note's level above the tracker threshold (`PARTIAL_CALM_W_MIN` ..
+1); the bin also remembers the level and confidence of its latest contribution. Every hop the
+accumulators decay by `exp(-dt / TAU_BARS_S)`, `TAU_BARS_S` = 6 s. Strength is `s = 1 - exp(-acc /
+ACC_REF)` (`ACC_REF` = 1), so repeated notes saturate. A pitch-class histogram, fed the same way,
+decays with `TAU_KEY_S` = 20 s.
+
+**Lifetime of the memory.** It lives in the editor's user state, which nih-plug-egui keeps for the
+plugin instance, so closing and reopening the window keeps it (the first update after a reopen ages
+it by at most 1 s of wall-clock time; a new plugin instance starts empty). It ages
+by the **hop clock** while note frames flow: a hop gap (transport stop, seek, loop, a stalled GUI)
+ages it by the elapsed time of the gap (gap size capped at `TAU_KEY_S`) instead of clearing it, so
+the notes played lately stay across a looped section. Only after `WALL_AGE_AFTER_S` (0.25 s)
+without a fed note frame (overlay off, Partials view, audio stopped) does it age by **wall-clock
+time** (at most 1 s per GUI frame); the first note frame afterwards ignores its hop gap, so no span
+is aged twice. Turning the overlay off and on, and switching Partials/Notes, keep the memory. It is
+cleared by a change of source, sidechain mode or stereo mode (the same key that clears the trail),
+and by a sample-rate or FFT-size change.
+
+**Aurora bars.** One bar per semitone whose strength exceeds `PARTIAL_BAR_S_MIN`, painted first in
+the Notes view (under the trail, dots and outlines, over the spectrum; the whole overlay is under
+the curves and nodes), one `egui::Mesh` each, clipped to `curve_rect`.
+- **x:** the semitone's centre on the §10.1 frequency axis (the dot shows the true pitch, the trail
+  the drift). A semitone off the axis has no bar.
+- **y centre:** the live note's smoothed (f0, level) mapped as in §10.1 (so a level below `db_min`
+  omits the bar); for a semitone without a live note, the bin's last level.
+- **Half-length:** `rect.height() * (PARTIAL_BAR_L0 + PARTIAL_BAR_L1 * s) * (0.5 + 0.5 * conf)`,
+  capped so the bar stays inside the rect. Ends are soft: the alpha follows a smoothstep to 0 at the
+  tips and the width narrows toward them.
+- **Width:** a flat core of half-width `PARTIAL_BAR_CORE_PX`, then a Gaussian-like falloff over
+  `PARTIAL_BAR_FALLOFF_PX` to exactly 0.
+- **Colour and brightness:** the §10.3 colour of the bar's level with the semitone's pitch-class hue
+  (whatever the Hue buttons say); alpha is the overlay alpha times the brightness
+  `PARTIAL_BAR_BRIGHT_MIN + (1 - PARTIAL_BAR_BRIGHT_MIN) * s`.
+- **Life:** a note that stops no longer adds, so the bar shortens and dims by itself over a few
+  `TAU_BARS_S`; a pitch that returns adds again and relights.
+- **Hover:** a bar is a target over its whole length and over the half-width `PARTIAL_BAR_CORE_PX +
+  PARTIAL_BAR_HIT_MARGIN_PX` (scaled), cursor inside `curve_rect`; the nearest by horizontal
+  distance wins. Text: `"{note}{oct} · {cents:+} c · strength {s:.2}"`, e.g. `A3 · +4 c · strength
+  0.62` (cents of the live note's smoothed f0 from the semitone, whole cents, ASCII minus), or
+  `"{note}{oct} · strength {s:.2}"` when no live note sounds.
+
+**Note-name line.** A strip of height `PARTIAL_NOTE_LINE_PX` (scaled) along the bottom of the curve
+area (above the chord row when that is on), shown while `show_note_line` is on. Fixed positions:
+one tick per semitone on the axis (`PARTIAL_NOTE_TICK_PX`, `PARTIAL_NOTE_TICK_C_PX` on C), a
+`C{oct}` label under every C tick, and for every semitone with a bar a coloured name block (pitch
+class name without octave, `PARTIAL_NOTE_BLOCK_HALF_PX` half-width, pitch-class hue, lightness and
+chroma `PARTIAL_NOTE_BLOCK_L` / `_C` times `0.4 + 0.6 * s`) at the semitone's x, hiding a C label
+under it. Where two blocks overlap, the stronger stays (the earlier on a tie). Nothing is drawn until
+a sample rate is known. Only brightness and colour change; the positions never move. The line stays
+above the trail strip (§10.2).
+
+**Chord label** (Harmony layer; the chord row of `PARTIAL_CHORD_ROW_PX` directly under the note-name
+line, reserved only while `show_harmony` is on). Every 4th fed note frame the readings are recomputed
+from the memory: the pitch classes with bar strength at or above `CHORD_MIN_STRENGTH` (0.15) are
+scored against 12 roots times the 9 templates maj, min, dim, aug, sus2, sus4, maj7, m7, 7. Score
+= strength-weighted share of chord tones present, minus `0.6` times the missing share, minus the share
+of sounding strength the chord does not explain, plus `0.1` if the root is the lowest sounding
+class; readings under `CHORD_SCORE_FLOOR` (0.5) are dropped, the best three kept. Qualities other
+than maj and min need three sounding chord tones. If the two best readings score within `TIE_MARGIN`
+(0.03) the result is empty (unsure shows nothing); so does fewer than two or more than eight sounding
+classes. The shown chord changes only after the same best chord (root, quality, slash bass) has
+led for `CHORD_DWELL_S` (0.3 s).
+- **Label:** the best reading's **abbreviated quality** (`m`, `m7`, `maj7`, `7`, `dim`, `aug`,
+  `sus2`, `sus4`; empty for a major triad) in the chord row, centred under the root's name block, at
+  the **lowest** sounding semitone of the root's pitch class (strength above `PARTIAL_BAR_S_MIN`);
+  tiny font, `PARTIAL_CHORD_TEXT_L` / `_C` in the root's pitch-class hue. The label moves only
+  when the chord changes. It **never spells the slash bass** (the note line already shows the
+  lowest lit note); the tooltip does. A major triad's label is empty but still hoverable (its
+  target is at least a block wide). Power chords (a root and its fifth, a tie of major and minor)
+  and most dyads show no label: a bare two-note interval reads as major or minor only when its root is
+  the lowest note.
+- **Hover** (cursor on the label or on the root's name block): the label gets a faint backing
+  (`PARTIAL_CHORD_BACKING`), and
+  1. everything of a pitch class the reading does not explain (aurora bars, name blocks, note
+     outlines, member dots) is drawn at `PARTIAL_BAR_DIM` of its alpha, chord tones stay at full
+     strength;
+  2. each chord tone that is not sounding is drawn as a **dashed outline block** (dash
+     `PARTIAL_DASH_ON_PX` / `_OFF_PX`, alpha `PARTIAL_MISSING_ALPHA`, name inside, no fill) in the
+     note-name line, at the octave nearest the sounding notes (inside their span if there is room,
+     else the nearest octave above or below). Nothing dashed is drawn in the curve area.
+  Nothing extra is drawn when nothing is hovered. No connecting lines.
+- **Tooltip:** the best reading's full name (`Am7`, or `Am7/C` with a slash bass that is a chord
+  tone), then `" · also reads as C6, ..."` with the other readings' names (up to two), omitted when
+  there are none.
+
+**Key readout** (Harmony layer). Text at the bottom left of the curve area directly above the
+note-name line (above the chord row if the line is off), font `PARTIAL_KEY_TEXT_PX`, inset
+`PARTIAL_KEY_PAD_PX` from the left edge and the line, on a faint backing `PARTIAL_KEY_BACKING`. Text
+`"{Tonic} {major|minor}"` (sharps: `A minor`, `C# major`) in the tonic's pitch-class hue, or an em dash
+`"—"` (neutral colour) while unsure. The key is the best Pearson correlation of the memory's
+pitch-class histogram with the 24 Krumhansl-Kessler profiles; it is "unsure" when the histogram
+sums to less than `KEY_MIN_EVIDENCE` (1.0), is flat, or the winner leads the runner-up by less than
+`KEY_MIN_CONFIDENCE` (0.05). It is recomputed with the chords (every 4th fed note frame) and, with
+`TAU_KEY_S` = 20 s, firms up over about 20 s of music. The readout never states a key it is not
+sure of. No mode names beyond major and minor.
+
+**Hover priority** in the Notes view, and the tooltip: note outline, then chord label, then aurora
+bar, all under the §10.4 exclusions (cursor inside `curve_rect`, not over the controls row or the
+open Tune panel, not over a node hit target, not while a node is dragged). The hovered text replaces
+the §3 curve tooltip, so a **bar hover replaces the curve tooltip across the whole bar column**
+(the bar's whole length): the marker text wins unless a node is hovered or dragged. A bar tooltip
+shows only when no outline and no chord label is hit.
+
+**Paint order** inside the overlay slot (after the spectrum, before the curves and nodes), Notes view:
+aurora bars, trail strip (age-faded), member dots, note outlines, note-name line (with the dashed
+missing-tone blocks while hovering), chord label, key readout. The bar paint is one call, from
+`paint_notes_view`, so it is easy to move.
