@@ -1,6 +1,6 @@
 # Note aurora, steadier markers and harmony readout — design
 
-**Status:** DRAFT 2026-12-09, awaiting Kim's approval. · **Date:** 2026-12-09
+**Status:** APPROVED by Kim 2026-12-09 (look confirmed on the mockups: aurora bars, note-name line, one chord label under its root with dim-and-dashed hover). · **Date:** 2026-12-09
 **Builds on:** [`2026-12-09-tracker-stage2-calm-notes-design.md`](2026-12-09-tracker-stage2-calm-notes-design.md)
 (implemented; Calm and the Notes view are its deliverables). Display behaviour lands in the UI spec
 [`2026-04-23-ui-parameter-spec-design.md`](2026-04-23-ui-parameter-spec-design.md) §10 (new §10.9, with
