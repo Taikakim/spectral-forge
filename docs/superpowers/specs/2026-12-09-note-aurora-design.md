@@ -39,7 +39,7 @@ trails and hover stay; the new layers are options.
    on every C and on every lit note. Positions never move.
 5. **Harmony readout** (option): stationary text at the bottom left of the curve area with the
    estimated key and mode, and a **chord row** under the note-name line listing up to three chord
-   readings, best first; hovering a reading joins its notes to it.
+   readings, best first; hovering a reading dims the notes it does not explain and marks its missing chord tones.
 6. **Every new layer is switchable** (bars, note names, readout). The trail strip stays, drawn
    lighter.
 
@@ -71,7 +71,7 @@ trails and hover stay; the new layers are options.
 - **Theme constants** go in `src/editor/theme.rs` only.
 - **Compatibility.** New persisted settings fields have serde defaults, so old saves load. A saved
   value out of range loads as the default for that field only.
-- **Paint order.** The overlay is painted after the spectrum and before the curves and nodes
+- **Paint order** (Kim on "drawn under everything": "I'll have to see how it feels", so this is a first guess to try in Bitwig; keep the bar paint call easy to move, e.g. one function called from one place). The overlay is painted after the spectrum and before the curves and nodes
   (`src/editor_ui.rs`, "2b. Partial overlay"). Bars are drawn first within that slot, then trail,
   dots, outlines, note line, readout. So bars sit over the spectrum and **under the curves, nodes,
   trail and dots**. This is the reading of "drawn under everything" (my call: Kim to confirm).
@@ -189,11 +189,18 @@ fed the same way. Estimates, recomputed at most a few times a second:
   several readings (C E G A = `C6` and `Am7/C`); that is expected, not an error.
 - **Chord row.** A fixed row directly under the note-name line (height `PARTIAL_CHORD_ROW_PX`,
   about 16, scaled), inside the curve area. The three readings sit in **fixed slots** from the left
-  (they never follow their notes); the best is brightest, the others fainter. Hovering a reading
-  highlights it and lights the note-line blocks of its member notes, joined to the name by thin
-  arcs in the notes' colours; notes the reading does not explain get a dashed grey ring and no
-  arc. Nothing is drawn between readings when nothing is hovered (calm by default). Mockup:
-  `.superpowers/brainstorm/*/content/chord-rows.html`.
+  (they never follow their notes); the best is brightest, the others fainter. **No connecting
+  lines or arcs** (Kim: the lines run almost horizontally and read as one line). Hovering a reading
+  highlights it and does two things to the picture instead:
+  1. **Dims what the reading does not explain:** the note-line blocks, bars and dots of sounding
+     notes that are not chord tones of that reading drop to a low opacity (about 25 %); the chord's
+     own notes stay at full strength.
+  2. **Shows the assumed missing chord tones:** each chord tone that is not sounding is drawn as a
+     **dashed outline block** in the note line (name inside, no fill) at the position nearest to the
+     sounding chord notes: inside their span if there is room, otherwise the nearest octave above
+     or below. No dashed shape is drawn in the curve area itself, only in the note line.
+  Nothing extra is drawn when nothing is hovered (calm by default). The mockup of the first idea
+  (`.superpowers/brainstorm/*/content/chord-rows.html`) is superseded by this: same rows, no arcs.
 - The key text is drawn at the bottom left of the curve area above the note line, small, with a
   faint backing. The key text, the chord row and the arcs are all behind the one `show_harmony`
   switch, off by default.
@@ -231,7 +238,7 @@ can be added as one more option without touching the memory.
   quarter-tone-detuned note is the nearest one.
 - Chord readings: a note set C E G A gives both `C6` and `Am7/C` among the top three; ranking puts
   the reading with the root in the bass first; an extra non-chord note lowers a reading but does not
-  remove it; the arc / unexplained-note sets for a hovered reading are correct.
+  remove it; the sets of dimmed notes and of missing chord tones for a hovered reading are correct, and a missing tone is placed at the octave nearest the sounding chord notes.
 - Memory lifetime: a hop gap ages the memory by the gap instead of clearing it; an FFT-size change
   clears it.
 - Key estimate: a C major scale gives C major, an A natural-minor scale gives A minor, noise or an
