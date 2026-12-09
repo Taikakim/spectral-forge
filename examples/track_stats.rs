@@ -1,6 +1,7 @@
 //! Scratch diagnostic (not part of the plugin): run the stage-1 partial tracker over a raw
 //! mono f32le file and report track churn. Usage:
-//!   cargo run --release --example track_stats -- <file.f32[,more.f32...]> <sample_rate> [fft_size] [gate_sigma]
+//!   cargo run --release --example track_stats -- <file.f32[,more.f32...]> <sample_rate> [fft_size] [gate_sigma|-] [masking]
+//! (`-` keeps the default gate_sigma; `masking` selects `Pruning::Masking` instead of the relative threshold.)
 //! Several comma-separated files are analysed one by one, then their counts are summed and the
 //! stage-2 selection rules R1-R3 (design spec 4.1; R1 is the excess over a shifted-window control) are evaluated on the sums.
 //! Besides churn metrics it reports why tracks ended (`PartialTracker::ended`), re-births and
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 
 use num_complex::Complex;
 use realfft::RealFftPlanner;
-use spectral_forge::dsp::partial_tracker::{CoastCause, EndReason, PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{CoastCause, EndReason, PartialTracker, Pruning, TrackerConfig};
 
 /// Counts for the Step 0 tables; `[all, loud]` pairs where a loud subset exists.
 #[derive(Default, Clone, Copy)]
@@ -110,14 +111,14 @@ fn threshold_jump(base: &[f32], h: usize) -> bool {
     lo.is_finite() && base[h] - lo >= 6.0
 }
 
-fn analyse(path: &str, sr: f32, n: usize, sigma: Option<f32>) -> Counts {
+fn analyse(path: &str, sr: f32, n: usize, sigma: Option<f32>, pruning: Pruning) -> Counts {
     let bytes = std::fs::read(path).unwrap();
     let sig: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let hop = n / 4;
     let hop_ms = hop as f32 / sr * 1000.0;
     let win: Vec<f32> = (0..n).map(|i| (0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / n as f64).cos())) as f32).collect();
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
-    let mut cfg = TrackerConfig::default();
+    let mut cfg = TrackerConfig { pruning, ..TrackerConfig::default() };
     if let Some(s) = sigma {
         cfg.gate_sigma = s;
     }
@@ -240,14 +241,16 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let sr: f32 = a[2].parse().unwrap();
     let n: usize = a.get(3).map_or(2048, |s| s.parse().unwrap());
-    let sigma: Option<f32> = a.get(4).map(|s| s.parse().unwrap());
+    let sigma: Option<f32> = a.get(4).filter(|s| s.as_str() != "-").map(|s| s.parse().unwrap());
+    let pruning = if a.get(5).is_some_and(|s| s == "masking") { Pruning::Masking } else { Pruning::Threshold };
+    println!("pruning: {pruning:?}");
     let files: Vec<&str> = a[1].split(',').collect();
     let mut sum = Counts::default();
     for f in &files {
         if files.len() > 1 {
             println!("== clip {} ==", f.rsplit('/').next().unwrap_or(f));
         }
-        sum.add(&analyse(f, sr, n, sigma));
+        sum.add(&analyse(f, sr, n, sigma, pruning));
     }
     if files.len() > 1 {
         println!("== combined ({} clips, N={n}) ==", files.len());

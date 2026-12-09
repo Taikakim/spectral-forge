@@ -2093,3 +2093,202 @@ fn hungarian_sigma0_golden() {
     let (h, count) = golden_hash(&cfg);
     assert_eq!((h, count), (0x9d24_16c9_d46d_7e8b, 37914), "hash {h:#018x}, {count} partials");
 }
+
+// ── Bark masking pruning (stage 2, Task 9) ─────────────────────────────────
+
+use spectral_forge::dsp::partial_tracker::{bark, mask_db, Pruning};
+
+fn masking_cfg() -> TrackerConfig {
+    TrackerConfig { pruning: Pruning::Masking, ..TrackerConfig::default() }
+}
+
+/// Number of distinct ids ever seen within 30 Hz of `f_hz`.
+fn ids_near(parts: &[Vec<Partial>], f_hz: f32) -> usize {
+    let mut ids = std::collections::BTreeSet::new();
+    for hop in parts {
+        for p in hop {
+            if (p.freq_hz - f_hz).abs() < 30.0 {
+                ids.insert(p.id);
+            }
+        }
+    }
+    ids.len()
+}
+
+#[test]
+fn bark_scale_traunmuller() {
+    assert!((bark(1000.0) - (26.81 * 1000.0 / 2960.0 - 0.53)).abs() < 1e-5);
+    assert!((bark(100.0) - (26.81 * 100.0 / 2060.0 - 0.53)).abs() < 1e-5);
+    assert!(bark(200.0) > bark(100.0) && bark(8000.0) > bark(4000.0));
+}
+
+#[test]
+fn mask_db_matches_brute_force() {
+    // Deterministic pseudo-random peaks in ascending Bark order with mixed gaps (including
+    // equal Bark values and gaps wide enough to underflow the decay).
+    let mut s = 4242u32;
+    let mut rnd = move || {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s as f32 / u32::MAX as f32
+    };
+    for n in [0usize, 1, 2, 3, 17, 200] {
+        let mut b = 0.0f32;
+        let peaks: Vec<(f32, f32)> = (0..n)
+            .map(|_| {
+                b += if rnd() < 0.15 { 0.0 } else { 3.0 * rnd() * rnd() };
+                (b, -90.0 + 90.0 * rnd())
+            })
+            .collect();
+        let mut out = vec![f32::NAN; n];
+        mask_db(&peaks, &mut out);
+        for i in 0..n {
+            let mut sum = 0.0f64;
+            for (j, &(bj, lj)) in peaks.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let d = (peaks[i].0 - bj) as f64;
+                let slope = if d >= 0.0 { 10.0 } else { 27.0 }; // target above j: 10 dB/Bark
+                let c = lj as f64 - 10.0 - slope * d.abs();
+                sum += 10f64.powf(c / 10.0);
+            }
+            let want = if sum > 1e-20 { 10.0 * sum.log10() } else { -200.0 };
+            assert!(out[i].is_finite(), "n {n} i {i}");
+            if want > -150.0 {
+                assert!((out[i] as f64 - want).abs() < 0.02, "n {n} i {i}: {} vs {want}", out[i]);
+            } else {
+                assert!(out[i] <= -150.0, "n {n} i {i}: {} vs {want}", out[i]);
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_db_slopes() {
+    // One masker at 0 dB, Bark 10. A target 1 Bark above gets 0 - 10 - 10, below 0 - 10 - 27.
+    let peaks = [(9.0f32, -30.0), (10.0, 0.0), (11.0, -30.0)];
+    let mut out = [0.0f32; 3];
+    mask_db(&peaks, &mut out);
+    // Peak 0 (1 Bark below the masker): -10 - 27 = -37 dB; peak 2 (1 Bark above): -10 - 10 = -20.
+    // The two -30 dB peaks mask each other 2 Bark apart far more weakly (about -60 and -94 dB).
+    assert!((out[0] - (-37.0)).abs() < 0.1, "{}", out[0]);
+    assert!((out[2] - (-20.0)).abs() < 0.1, "{}", out[2]);
+    // A lone peak has no mask: the documented sentinel.
+    let mut one = [0.0f32];
+    mask_db(&[(5.0, -20.0)], &mut one);
+    assert_eq!(one[0], -200.0);
+}
+
+#[test]
+fn masked_neighbour_pruned() {
+    // 1 kHz at 0 dBFS beside 1.1 kHz at -40 dBFS: SMR about -24 dB. The relative -60 dB rule
+    // keeps the quiet one; masking must not birth it. N = 4096 so the two lines are 8.5 bins
+    // apart (at N = 2048 the loud line's Hann leakage hides the quiet one's local maximum).
+    let (sr, n) = (48_000.0f32, 4096usize);
+    let len = n / 4 * 60 + n;
+    let sig: Vec<f32> = sine(1000.0, sr as f64, 1.0, len)
+        .iter()
+        .zip(sine(1100.0, sr as f64, 0.01, len))
+        .map(|(a, b)| a + b)
+        .collect();
+    let (thr, _) = track(&sig, n, sr, &TrackerConfig::default());
+    let (msk, _) = track(&sig, n, sr, &masking_cfg());
+    assert_eq!(ids_near(&thr, 1100.0), 1, "Threshold keeps the quiet neighbour");
+    assert_eq!(ids_near(&msk, 1100.0), 0, "Masking prunes it");
+    assert_eq!(ids_near(&msk, 1000.0), 1, "the masker itself survives");
+}
+
+#[test]
+fn distant_quiet_kept() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let len = n / 4 * 60 + n;
+    let sig: Vec<f32> = sine(1000.0, sr as f64, 1.0, len)
+        .iter()
+        .zip(sine(4000.0, sr as f64, 10f64.powf(-50.0 / 20.0), len))
+        .map(|(a, b)| a + b)
+        .collect();
+    let (msk, _) = track(&sig, n, sr, &masking_cfg());
+    assert_eq!(ids_near(&msk, 4000.0), 1, "4 kHz is 9 Bark away");
+    assert_eq!(ids_near(&msk, 1000.0), 1);
+}
+
+#[test]
+fn isolated_low_level_kept() {
+    let (sr, n) = (48_000.0f32, 2048usize);
+    let len = n / 4 * 60 + n;
+    let sig = sine(1500.0, sr as f64, 10f64.powf(-75.0 / 20.0), len);
+    let (msk, _) = track(&sig, n, sr, &masking_cfg());
+    let all: std::collections::BTreeSet<u32> = msk.iter().flatten().map(|p| p.id).collect();
+    assert_eq!(all.len(), 1, "one track at -75 dBFS, got {all:?}");
+    assert!(msk.last().unwrap().iter().any(|p| p.state == PartialState::Active));
+}
+
+/// A 1 kHz masker at 0 dBFS and a quiet 1.1 kHz sine whose level follows `smr_db[hop / hold]`
+/// (dB above the masker's mask at the quiet sine). Returns (ids at 1.1 kHz, end events of those
+/// ids), using the tracker directly so `ended()` can be read per hop.
+fn smr_run(smr_db: &[f32], hold: usize) -> (std::collections::BTreeSet<u32>, Vec<(u32, EndReason)>) {
+    let (sr, n) = (48_000.0f32, 4096usize);
+    let hop = n / 4;
+    let mask_at_quiet = -10.0 - 10.0 * (bark(1100.0) - bark(1000.0));
+    let len = hop * hold * smr_db.len() + n;
+    let loud = sine(1000.0, sr as f64, 1.0, len);
+    // Phase-continuous quiet sine; its level (dB) is piecewise constant over blocks of `hold`
+    // hops with raised-cosine transitions of one hop (a hard step would splatter).
+    let blk_len = hop * hold;
+    let sig: Vec<f32> = (0..len)
+        .map(|i| {
+            let blk = (i / blk_len).min(smr_db.len() - 1);
+            let into = i - blk * blk_len;
+            let prev = if blk == 0 { smr_db[0] } else { smr_db[blk - 1] };
+            let w = if into < hop {
+                0.5 * (1.0 - (std::f64::consts::PI * into as f64 / hop as f64).cos())
+            } else {
+                1.0
+            } as f32;
+            let lvl = prev + w * (smr_db[blk] - prev);
+            let amp = 10f64.powf((mask_at_quiet + lvl) as f64 / 20.0);
+            loud[i] + (amp * (std::f64::consts::TAU * 1100.0 * i as f64 / sr as f64).sin()) as f32
+        })
+        .collect();
+    let frames = common::stft_frames(&sig, n);
+    let cfg = masking_cfg();
+    let mut tr = PartialTracker::new();
+    tr.reset(sr, n);
+    let (mut ids, mut ends) = (std::collections::BTreeSet::new(), Vec::new());
+    for fr in &frames {
+        for p in tr.process_hop(fr, &cfg) {
+            if (p.freq_hz - 1100.0).abs() < 30.0 {
+                ids.insert(p.id);
+            }
+        }
+        ends.extend(tr.ended().iter().copied().filter(|(id, _)| ids.contains(id)));
+    }
+    (ids, ends)
+}
+
+#[test]
+fn smr_hysteresis() {
+    // Born at SMR +4, then the SMR swings between +1 and -3 (inside the +2 / -4 dead band):
+    // the one id survives and never dies.
+    let mut levels = vec![4.0f32; 1];
+    for _ in 0..6 {
+        levels.push(1.0);
+        levels.push(-3.0);
+    }
+    let (ids, ends) = smr_run(&levels, 8);
+    assert_eq!(ids.len(), 1, "one id through the oscillation, got {ids:?}");
+    assert!(ends.is_empty(), "no deaths expected, got {ends:?}");
+    // A track whose SMR stays at -5 dB dies, and is not reborn (birth needs > +2).
+    let (ids, ends) = smr_run(&[4.0, -5.0, -5.0, -5.0, -5.0], 8);
+    assert_eq!(ids.len(), 1, "born once, got {ids:?}");
+    assert_eq!(ends.len(), 1, "dies at -5 dB: {ends:?}");
+    assert_eq!(ends[0].1, EndReason::Level);
+}
+
+#[test]
+fn threshold_pruning_is_default() {
+    assert_eq!(TrackerConfig::default().pruning, Pruning::Threshold);
+    assert_eq!(spectral_forge::dsp::partial_tracker::tracker_config_from_live(-60.0, 0.03, 2, 0).pruning, Pruning::Threshold);
+}

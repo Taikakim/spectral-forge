@@ -13,7 +13,7 @@ mod common;
 use std::f64::consts::TAU;
 use std::time::Instant;
 
-use spectral_forge::dsp::partial_tracker::{MatcherKind, PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{MatcherKind, PartialTracker, Pruning, TrackerConfig};
 
 const SR: f32 = 48_000.0;
 const PERIOD: usize = 1 << 18; // 262 144 samples (5.46 s); multiple of every hop
@@ -89,8 +89,8 @@ struct BenchResult {
     tracks_mean: f64,
 }
 
-fn bench(frames: &[Vec<num_complex::Complex<f32>>], n: usize, matcher: MatcherKind) -> BenchResult {
-    let cfg = TrackerConfig { matcher, ..TrackerConfig::default() };
+fn bench(frames: &[Vec<num_complex::Complex<f32>>], n: usize, matcher: MatcherKind, pruning: Pruning) -> BenchResult {
+    let cfg = TrackerConfig { matcher, pruning, ..TrackerConfig::default() };
     let mut tr = PartialTracker::new();
     tr.reset(SR, n);
     let nf = frames.len();
@@ -128,14 +128,14 @@ fn p99_hop_time() {
          signals periodic over {PERIOD} samples (frame list looped)"
     );
     println!(
-        "{:<22} {:<9} {:>5} {:>7} {:>8} {:>8} {:>9} {:>11} {:>12} {:>9}",
-        "signal", "matcher", "N", "frames", "p50 us", "p99 us", "max us", "tracks max", "tracks mean", "p99 cpu%"
+        "{:<22} {:<9} {:<9} {:>5} {:>7} {:>8} {:>8} {:>9} {:>11} {:>12} {:>9}",
+        "signal", "matcher", "pruning", "N", "frames", "p50 us", "p99 us", "max us", "tracks max", "tracks mean", "p99 cpu%"
     );
     // (label, N, gate applies?)  The gate applies to the worst row per N: noise+tone (every
     // track slot busy with churning, coasting tracks, the widest uncertainty gates) and the sines
     // case with the most tracks (N != 512, where the sines rows are cheap). Every case runs with
-    // both matchers. The gate applies to the Greedy rows only (the default matcher); Hungarian
-    // rows (dev A/B option) are informational, so a Hungarian miss cannot mask a Greedy
+    // both matchers and both prunings. The gate applies to the Greedy + Threshold rows only (the
+    // defaults); Hungarian and Masking rows (dev A/B options) are informational, so a Hungarian miss cannot mask a Greedy
     // regression.
     let mut gate_failures = Vec::new();
     for &n in &[512usize, 2048, 8192] {
@@ -153,15 +153,22 @@ fn p99_hop_time() {
         }
         for (label, sig, gated) in cases {
             let frames = common::stft_frames(&sig, n);
-            for matcher in [MatcherKind::Greedy, MatcherKind::Hungarian] {
-                let r = bench(&frames, n, matcher);
+            for (matcher, pruning) in [
+                (MatcherKind::Greedy, Pruning::Threshold),
+                (MatcherKind::Hungarian, Pruning::Threshold),
+                (MatcherKind::Greedy, Pruning::Masking),
+                (MatcherKind::Hungarian, Pruning::Masking),
+            ] {
+                let r = bench(&frames, n, matcher, pruning);
                 let hop_us = (n / 4) as f64 / SR as f64 * 1e6;
                 let cpu_pct = 100.0 * r.p99_us / hop_us;
                 let mname = format!("{matcher:?}");
+                let pname = if pruning == Pruning::Masking { "Masking" } else { "Threshold" };
                 println!(
-                    "{:<22} {:<9} {:>5} {:>7} {:>8.2} {:>8.2} {:>9.2} {:>11} {:>12.1} {:>9.3}{}",
+                    "{:<22} {:<9} {:<9} {:>5} {:>7} {:>8.2} {:>8.2} {:>9.2} {:>11} {:>12.1} {:>9.3}{}",
                     label,
                     mname,
+                    pname,
                     n,
                     frames.len(),
                     r.p50_us,
@@ -170,13 +177,13 @@ fn p99_hop_time() {
                     r.tracks_max,
                     r.tracks_mean,
                     cpu_pct,
-                    match (gated, matcher) {
-                        (false, _) => "",
-                        (true, MatcherKind::Greedy) => "   [gate <= 0.5 % cpu]",
-                        (true, _) => "   [info: budget 0.5 % cpu, not gated]",
+                    match (gated, matcher, pruning) {
+                        (false, _, _) => "",
+                        (true, MatcherKind::Greedy, Pruning::Threshold) => "   [gate <= 0.5 % cpu]",
+                        (true, _, _) => "   [info: budget 0.5 % cpu, not gated]",
                     }
                 );
-                if gated && matcher == MatcherKind::Greedy && cpu_pct > BUDGET_CPU_PCT {
+                if gated && matcher == MatcherKind::Greedy && pruning == Pruning::Threshold && cpu_pct > BUDGET_CPU_PCT {
                     gate_failures.push(format!(
                         "{label} {mname} N={n}: p99 {:.2} us = {cpu_pct:.3} % cpu",
                         r.p99_us

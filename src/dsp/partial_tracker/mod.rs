@@ -5,6 +5,7 @@ pub mod bank;
 pub mod freq_est;
 pub mod hungarian;
 pub mod kalman;
+pub mod masking;
 pub mod matcher;
 pub mod overlay_msg;
 pub mod sc_ring;
@@ -15,6 +16,7 @@ pub use bank::{partials_gate, sc_partials_gate, PartialTrackerBank};
 pub use freq_est::{bin_if_hz, estimate_freq, estimate_freq_bins, parabolic_peak};
 pub use hungarian::{HungarianMatcher, HUNGARIAN_AMP_LAMBDA, HUNGARIAN_COMPONENT_CAP};
 pub use kalman::Kalman2;
+pub use masking::{bark, mask_db, mask_power, MASK_NONE_DB};
 pub use matcher::{GreedyMatcher, NO_PEAK};
 pub use tracker::PartialTracker;
 pub use overlay_msg::{
@@ -22,4 +24,4 @@ pub use overlay_msg::{
     OverlayHopClock, OverlaySource, OVERLAY_RING_FRAMES,
 };
 pub use sc_ring::{ScPartialRing, SC_RING_HOPS};
-pub use types::{CoastCause, EndReason, MatcherKind, Partial, PartialState, ScTrackMode, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS};
+pub use types::{CoastCause, EndReason, MatcherKind, Partial, PartialState, Pruning, ScTrackMode, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS};

@@ -8,7 +8,7 @@
 
 mod common;
 
-use spectral_forge::dsp::partial_tracker::{MatcherKind, PartialTracker, TrackerConfig};
+use spectral_forge::dsp::partial_tracker::{MatcherKind, PartialTracker, Pruning, TrackerConfig};
 
 #[cfg(not(debug_assertions))]
 mod counting {
@@ -75,6 +75,17 @@ fn process_hop_does_not_allocate() {
 #[test]
 fn process_hop_hungarian_does_not_allocate() {
     hops_do_not_allocate(TrackerConfig { matcher: MatcherKind::Hungarian, ..TrackerConfig::default() });
+}
+
+/// Bark masking (peak detection at the floor, mask sweep, SMR flags) on both matchers.
+#[test]
+fn process_hop_masking_does_not_allocate() {
+    hops_do_not_allocate(TrackerConfig { pruning: Pruning::Masking, ..TrackerConfig::default() });
+    hops_do_not_allocate(TrackerConfig {
+        pruning: Pruning::Masking,
+        matcher: MatcherKind::Hungarian,
+        ..TrackerConfig::default()
+    });
 }
 
 fn hops_do_not_allocate(cfg: TrackerConfig) {

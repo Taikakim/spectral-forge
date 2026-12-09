@@ -24,7 +24,8 @@ pub enum PartialState {
 /// Why a track entered `Dying` (see `PartialTracker::ended`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndReason {
-    /// Matched to a peak whose amplitude fell below the death threshold.
+    /// Matched to a peak whose amplitude fell below the death threshold (under
+    /// `Pruning::Masking`: below the absolute floor, or signal-to-mask ratio under -4 dB).
     Level,
     /// No peak in the gate for more than `coast_hops` hops.
     CoastExpired,
@@ -88,6 +89,18 @@ pub enum MatcherKind {
     Hungarian,
 }
 
+/// How peaks become and stay tracks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pruning {
+    /// Stage 1: a threshold `rel_threshold_db` below the (release-limited) loudest peak.
+    #[default]
+    Threshold,
+    /// Psychoacoustic: peaks are detected at the absolute floor and each is judged by its
+    /// signal-to-mask ratio against the other peaks in Bark bands (see `masking.rs`). Born at
+    /// SMR > +2 dB, dies at SMR < -4 dB (hysteresis); `floor_dbfs` still bounds both.
+    Masking,
+}
+
 /// Tracker tunables (dev controls, not automatable plugin params).
 #[derive(Clone, Copy, Debug)]
 pub struct TrackerConfig {
@@ -116,6 +129,8 @@ pub struct TrackerConfig {
     pub sc_mode: ScTrackMode,
     /// Peak-to-track assignment algorithm.
     pub matcher: MatcherKind,
+    /// Birth/death rule: relative threshold or Bark masking.
+    pub pruning: Pruning,
 }
 
 impl Default for TrackerConfig {
@@ -132,6 +147,7 @@ impl Default for TrackerConfig {
             fade_hops: 2,
             sc_mode: ScTrackMode::Mono,
             matcher: MatcherKind::Greedy,
+            pruning: Pruning::Threshold,
         }
     }
 }

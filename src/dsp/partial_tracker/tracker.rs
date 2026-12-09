@@ -4,7 +4,9 @@
 //! `reset` and `process_hop` never allocate (audio-thread safe).
 //!
 //! Per hop, in order:
-//! 1. amplitudes (`|X|·4/N`), peak detection at the death threshold;
+//! 1. amplitudes (`|X|·4/N`), peak detection at the death threshold (under
+//!    `Pruning::Masking`: at the absolute floor, then each peak's signal-to-mask ratio against
+//!    the other peaks, see `masking.rs`);
 //! 2. Kalman prediction of every live track;
 //! 3. matching (`cfg.matcher`). Greedy (`matcher::GreedyMatcher`): peaks in descending
 //!    amplitude each claim the nearest unclaimed track within its gate `|f_peak − f̂| ≤
@@ -14,7 +16,8 @@
 //! 4. matched tracks update with the midpoint-time IF shifted to frame time
 //!    (parabolic peak frequency when the in-window sweep exceeds 1 bin);
 //! 5. unmatched tracks coast on the prediction, then die;
-//! 6. unmatched peaks above the birth threshold are born, loudest first;
+//! 6. unmatched peaks above the birth threshold (Masking: and with SMR > +2 dB) are born,
+//!    loudest first;
 //! 7. birth/death fades (one continuous fade level per track); dead tracks are removed;
 //! 8. sort by frequency and assign Voronoi bin spans;
 //! 9. keep a copy of this frame's bins (phase is taken on demand at the IF bin only).
@@ -24,9 +27,11 @@ use num_complex::Complex;
 use super::freq_est::{estimate_freq_bins, parabolic_peak};
 use super::hungarian::HungarianMatcher;
 use super::kalman::Kalman2;
+use super::masking::{bark, mask_power, MASK_OFFSET_DB};
 use super::matcher::{GreedyMatcher, NO_PEAK};
 use super::types::{
-    CoastCause, EndReason, MatcherKind, Partial, PartialState, TrackerConfig, MAX_SIGMA_GATE_REL, MAX_TRACKS,
+    CoastCause, EndReason, MatcherKind, Partial, PartialState, Pruning, TrackerConfig, MAX_SIGMA_GATE_REL,
+    MAX_TRACKS,
 };
 use crate::dsp::modules::PeakInfo;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
@@ -47,6 +52,10 @@ const MAX_IF_SWEEP_BINS: f32 = 1.0;
 /// Hops of |slope| max-hold: one analysis window at 4× overlap, so vibrato turning
 /// points (small hop slope, large in-window sweep) stay flagged.
 const SLOPE_HOLD_HOPS: usize = OVERLAP;
+/// Masking hysteresis (dB): a peak needs SMR above `SMR_BIRTH_DB` to be born and a track dies
+/// when its peak's SMR falls below `SMR_DEATH_DB`.
+const SMR_BIRTH_DB: f32 = 2.0;
+const SMR_DEATH_DB: f32 = -4.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Track {
@@ -83,6 +92,10 @@ struct PeakMeas {
     /// Parabolic amplitude (amp scale).
     amp: f32,
     claimed: bool,
+    /// Masking only: SMR is at most `SMR_BIRTH_DB`, so the peak cannot be born.
+    no_birth: bool,
+    /// Masking only: SMR is below `SMR_DEATH_DB`, so a track on this peak dies.
+    masked_out: bool,
 }
 
 pub struct PartialTracker {
@@ -115,6 +128,11 @@ pub struct PartialTracker {
     /// Positions in `order` of the peaks in ascending frequency (`meas` order): the
     /// Hungarian matcher's sort hint.
     peak_by_freq: Vec<u32>,
+    /// Masking scratch, one entry per peak in `meas` (ascending frequency) order: Bark value,
+    /// masker power at zero distance, mask power at the peak.
+    mask_bark: Vec<f32>,
+    mask_src: Vec<f32>,
+    mask_pow: Vec<f32>,
     matcher: GreedyMatcher,
     hungarian: HungarianMatcher,
     out: Vec<Partial>,
@@ -159,6 +177,9 @@ impl PartialTracker {
             track_amp_db: vec![0.0; MAX_TRACKS],
             order_amp_db: vec![0.0; MAX_PEAKS],
             peak_by_freq: vec![0; MAX_PEAKS],
+            mask_bark: vec![0.0; MAX_PEAKS],
+            mask_src: vec![0.0; MAX_PEAKS],
+            mask_pow: vec![0.0; MAX_PEAKS],
             matcher: GreedyMatcher::new(),
             hungarian: HungarianMatcher::new(),
             out: Vec::with_capacity(MAX_TRACKS),
@@ -205,7 +226,8 @@ impl PartialTracker {
         &self.coast_starts
     }
 
-    /// This hop's base threshold `T` in dB (peak detection runs at `T − death_margin`).
+    /// This hop's base threshold `T` in dB (peak detection runs at `T − death_margin`). Under
+    /// `Pruning::Masking` it is the absolute floor `floor_dbfs + death_margin_db`.
     pub fn base_threshold_db(&self) -> f32 {
         self.base_db
     }
@@ -237,7 +259,10 @@ impl PartialTracker {
         let released = self.ref_db - cfg.ref_release_db_s.max(0.0) * dt;
         self.ref_db = if max_db >= self.ref_db { max_db } else { max_db.max(released) };
         // Base threshold T; the floor applies to the death threshold T − margin.
-        let base_db = (self.ref_db + cfg.rel_threshold_db).max(cfg.floor_dbfs + cfg.death_margin_db);
+        // Masking replaces the relative rule by the absolute floor; SMR then judges the peaks.
+        let masking = cfg.pruning == Pruning::Masking;
+        let floor_base_db = cfg.floor_dbfs + cfg.death_margin_db;
+        let base_db = if masking { floor_base_db } else { (self.ref_db + cfg.rel_threshold_db).max(floor_base_db) };
         self.base_db = base_db;
         let death_db = base_db - cfg.death_margin_db;
         let death_lin = db_to_lin(death_db);
@@ -247,8 +272,11 @@ impl PartialTracker {
         for i in 0..n_peaks {
             let k = self.peaks[i].k as usize;
             let (frac, amp) = parabolic_peak(&self.mags[..nb], k);
-            self.meas[i] = PeakMeas { k, freq: frac * bin_hz, amp, claimed: false };
+            self.meas[i] = PeakMeas { k, freq: frac * bin_hz, amp, claimed: false, no_birth: false, masked_out: false };
             self.order[i] = i as u32;
+        }
+        if masking {
+            self.judge_masking(n_peaks);
         }
         let meas = &self.meas[..n_peaks];
         self.order[..n_peaks]
@@ -348,7 +376,7 @@ impl PartialTracker {
                 };
                 t.kf.update(f_meas.clamp(0.5 * bin_hz, nyquist), dt);
                 t.freq = t.kf.freq().clamp(0.0, nyquist);
-                if pm.amp < death_lin {
+                if pm.amp < death_lin || pm.masked_out {
                     // Never louder than the previous hop while fading out.
                     t.amp = pm.amp.min(t.amp);
                     enter(t, PartialState::Dying);
@@ -398,7 +426,7 @@ impl PartialTracker {
                 break;
             }
             let pm = self.meas[self.order[oi] as usize];
-            if pm.claimed || pm.amp < birth_lin {
+            if pm.claimed || pm.amp < birth_lin || pm.no_birth {
                 continue;
             }
             let f = if self.have_prev {
@@ -470,6 +498,32 @@ impl PartialTracker {
         self.have_prev = true;
 
         &self.out
+    }
+}
+
+impl PartialTracker {
+    /// Masking: sets `no_birth` / `masked_out` on `meas[..n_peaks]` from each peak's
+    /// signal-to-mask ratio against all the other peaks. `meas` is in ascending frequency, hence
+    /// ascending Bark. Compared in the power domain (no `log10` per peak): the masker powers
+    /// are `amp²·10^(-offset/10)` and the mask `M` is their decayed sum, so SMR = 10·log10(amp² / M).
+    fn judge_masking(&mut self, n_peaks: usize) {
+        let off = 10.0f32.powf(-MASK_OFFSET_DB / 10.0);
+        for i in 0..n_peaks {
+            let m = &self.meas[i];
+            self.mask_bark[i] = bark(m.freq);
+            self.mask_src[i] = m.amp * m.amp * off;
+        }
+        mask_power(&self.mask_bark[..n_peaks], &self.mask_src[..n_peaks], &mut self.mask_pow[..n_peaks]);
+        // amp² <= M·10^(birth/10) cannot be born; amp² < M·10^(death/10) dies. M = 0 (no other
+        // peak, or none within the decay) passes both: amp² > 0 for every detected peak.
+        let birth = 10.0f32.powf(SMR_BIRTH_DB / 10.0);
+        let death = 10.0f32.powf(SMR_DEATH_DB / 10.0);
+        for i in 0..n_peaks {
+            let a2 = self.meas[i].amp * self.meas[i].amp;
+            let mask = self.mask_pow[i];
+            self.meas[i].no_birth = a2 <= mask * birth;
+            self.meas[i].masked_out = a2 < mask * death;
+        }
     }
 }
 
