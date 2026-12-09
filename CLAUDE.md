@@ -2,6 +2,13 @@
 
 This document is for AI assistants (Claude, etc.) working on this codebase.
 
+## Model use — Fable is paid use only
+
+Fable (`fable`, "Fable 5.2") is **paid use only** now. **Never use it — not as the session
+model, not as a subagent or reviewer model, not as an override — without a change notice from
+Kim first.** Pick Opus, Sonnet or Haiku instead. Ask before using Fable; an earlier approval
+does not carry over.
+
 ## Planning docs — CHECK STATUS BEFORE FOLLOWING ANY PLAN
 
 `docs/superpowers/` holds historical and current design specs and implementation plans.
