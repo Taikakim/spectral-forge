@@ -577,6 +577,13 @@ struct CalmEntry<T: Copy> {
     item: T,
     x: [f32; 2],
     dx: [f32; 2],
+    /// The last `PARTIAL_CALM_MEDIAN_HOPS` samples of `log2(freq_hz)` (circular; the median of
+    /// the filled part feeds the frequency filter, levels are not medianed).
+    ring: [f32; th::PARTIAL_CALM_MEDIAN_HOPS],
+    /// Filled slots of `ring`.
+    ring_len: u8,
+    /// Next slot of `ring` to write.
+    ring_pos: u8,
     /// Weighted seconds of evidence collected.
     evidence: f32,
     /// Sticky: set once `evidence` reaches the calm time.
@@ -595,6 +602,33 @@ struct CalmInput<T: Copy> {
     freq_hz: f32,
     level_db: f32,
     item: T,
+}
+
+impl<T: Copy> CalmEntry<T> {
+    /// Adds a `log2(freq)` sample to the ring (overwriting the oldest once full).
+    fn ring_push(&mut self, v: f32) {
+        self.ring[self.ring_pos as usize] = v;
+        self.ring_pos = ((self.ring_pos as usize + 1) % th::PARTIAL_CALM_MEDIAN_HOPS) as u8;
+        self.ring_len = (self.ring_len + 1).min(th::PARTIAL_CALM_MEDIAN_HOPS as u8);
+    }
+}
+
+/// Median of the first `len` values of `ring`: a single value passes unchanged, an even count
+/// takes the lower-middle value. Insertion sort on a stack copy, no allocation. `len` is
+/// clamped to `1..=ring.len()`.
+fn median_of(ring: &[f32; th::PARTIAL_CALM_MEDIAN_HOPS], len: u8) -> f32 {
+    let n = (len as usize).clamp(1, th::PARTIAL_CALM_MEDIAN_HOPS);
+    let mut v = *ring;
+    for i in 1..n {
+        let x = v[i];
+        let mut j = i;
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = x;
+    }
+    v[(n - 1) / 2]
 }
 
 /// One step of a 1-euro filter: derivative `dx = (raw - x)/dt` low-passed with `a_d`,
@@ -697,7 +731,9 @@ impl<T: Copy> CalmCore<T> {
                         continue; // duplicate id in one frame
                     }
                     e.seen = true;
-                    one_euro_step(&mut e.x[0], &mut e.dx[0], p.freq_hz.log2(), dt, a_d, fc_min, th::PARTIAL_CALM_BETA_OCT);
+                    e.ring_push(p.freq_hz.log2());
+                    let raw = median_of(&e.ring, e.ring_len);
+                    one_euro_step(&mut e.x[0], &mut e.dx[0], raw, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_OCT);
                     one_euro_step(&mut e.x[1], &mut e.dx[1], p.level_db, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_DB);
                     e.evidence += dt * calm_weight(p.level_db - threshold_db);
                     if e.evidence >= calm_s {
@@ -743,6 +779,8 @@ impl<T: Copy> CalmCore<T> {
                     let mut h = self.held.swap_remove(i);
                     h.id = p.id;
                     h.item = p.item;
+                    // The ring travels with the entry; the new id's first sample joins it.
+                    h.ring_push(lf);
                     h.held_s = 0.0;
                     h.seen = true;
                     h
@@ -755,6 +793,9 @@ impl<T: Copy> CalmCore<T> {
                         item: p.item,
                         x: [lf, p.level_db],
                         dx: [0.0, 0.0],
+                        ring: [lf; th::PARTIAL_CALM_MEDIAN_HOPS],
+                        ring_len: 1,
+                        ring_pos: 1,
                         evidence,
                         drawn: evidence >= calm_s,
                         held_s: 0.0,

@@ -835,17 +835,28 @@ mod calm_filter {
         let fc_min = 3.0 / (std::f32::consts::TAU * t());
         let a = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * fc_min * hop_s()));
         let mut plain = 440f32.log2();
+        // The glide now sees the 7-hop median of the ramp (Task 4), a ~3-hop delay. The plain
+        // one-pole reference gets the same medianed input, and both lags are taken net of the
+        // median's own lag, so the test still pins the glide's adaptivity (design §5.1).
+        let mut hist = vec![440f32.log2(); 7];
+        let mut lag_median = 0.0f32;
         let (mut lag_adapt, mut lag_plain) = (0.0f32, 0.0f32);
         let glide_hops = hops_for(0.1);
         for k in 1..=glide_hops {
             let ts = (k as f32 * hop_s()).min(0.1);
             let raw = 440f32.log2() + ts / 0.1;
             r.push(&[(1, raw.exp2(), -20.0)]);
-            plain += a * (raw - plain);
+            hist.remove(0);
+            hist.push(raw);
+            let mut sorted = hist.clone();
+            sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            plain += a * (sorted[3] - plain);
+            lag_median = lag_median.max(raw - sorted[3]);
             lag_adapt = lag_adapt.max(raw - r.get(1).unwrap().partial.freq_hz.log2());
             lag_plain = lag_plain.max(raw - plain);
         }
-        eprintln!("glide max lag adaptive {lag_adapt:.4} oct, plain {lag_plain:.4} oct");
+        let (lag_adapt, lag_plain) = (lag_adapt - lag_median, lag_plain - lag_median);
+        eprintln!("glide max lag net of median: adaptive {lag_adapt:.4} oct, plain {lag_plain:.4} oct");
         assert!(lag_adapt <= 0.5 * lag_plain, "adaptive {lag_adapt} vs plain {lag_plain}");
         for _ in 0..hops_for(2.0 * t()) {
             r.push(&[(1, 880.0, -20.0)]);
@@ -1015,6 +1026,59 @@ mod calm_filter {
         assert!(saw_partial_fade, "no marker was seen mid-fade");
         assert_eq!(r.cm.visible().count(), 0);
         assert_eq!(r.cm.hop(), Some(r.hop));
+    }
+
+    // ---- Task 4: median of log2(freq) over the last PARTIAL_CALM_MEDIAN_HOPS hops (§5.1) ----
+
+    #[test]
+    fn median_rejects_one_hop_octave_jump() {
+        let mut r = Rig::new();
+        for _ in 0..20 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        let limit = 440.0 * 2f32.powf(10.0 / 1200.0);
+        let mut seq = vec![880.0f32];
+        seq.extend(std::iter::repeat(440.0).take(12));
+        for f in seq {
+            r.push(&[(1, f, -20.0)]);
+            let drawn = r.get(1).unwrap().partial.freq_hz;
+            assert!(drawn <= limit, "drawn {drawn} Hz after a one-hop octave jump");
+        }
+    }
+
+    #[test]
+    fn median_passes_a_real_step_after_four_hops() {
+        let mut r = Rig::new();
+        for _ in 0..20 {
+            r.push(&[(1, 440.0, -20.0)]);
+        }
+        let up = 466.16;
+        for k in 1..=3 {
+            r.push(&[(1, up, -20.0)]);
+            let f = r.get(1).unwrap().partial.freq_hz;
+            assert!((f - 440.0).abs() <= 0.01, "hop {k}: {f} Hz, the median is still old");
+        }
+        r.push(&[(1, up, -20.0)]);
+        let mut prev = r.get(1).unwrap().partial.freq_hz;
+        assert!(prev > 440.5, "hop 4: {prev} Hz, the median has switched so the glide moves");
+        for k in 5..=7 {
+            r.push(&[(1, up, -20.0)]);
+            let f = r.get(1).unwrap().partial.freq_hz;
+            assert!(f > prev, "hop {k}: {f} Hz keeps rising from {prev}");
+            prev = f;
+        }
+    }
+
+    #[test]
+    fn median_does_not_change_a_steady_marker() {
+        let mut r = Rig::new();
+        for i in 0..60 {
+            r.push(&[(1, 440.0, -20.0)]);
+            if i >= 10 {
+                let f = r.get(1).unwrap().partial.freq_hz;
+                assert!((f - 440.0).abs() <= 0.01, "hop {i}: {f} Hz");
+            }
+        }
     }
 
     #[test]
@@ -1212,6 +1276,58 @@ mod note_overlay {
         f.fft_size = 4096;
         cm.push_notes(&f, calm_seconds(32, 120.0), -80.0);
         assert_eq!(cm.visible_notes().count(), 0, "a format change clears");
+    }
+
+    // ---- Task 4: the median applies to notes too (design §5.1) ----
+
+    #[test]
+    fn median_applies_to_notes_too() {
+        let calm_s = calm_seconds(32, 120.0);
+        let mut cm = CalmMarkers::new();
+        let mut hop = 0u64;
+        let mut push = |cm: &mut CalmMarkers, f0: f32| {
+            hop += 1;
+            let f = note_frame(hop, OverlaySource::Main0, 0, &[(5, f0, -20.0)]);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+            cm.visible_notes().next().map(|d| d.note.f0_hz)
+        };
+        for _ in 0..20 {
+            push(&mut cm, 220.0);
+        }
+        let limit = 220.0 * 2f32.powf(10.0 / 1200.0);
+        let mut seq = vec![440.0f32];
+        seq.extend(std::iter::repeat(220.0).take(12));
+        for f0 in seq {
+            let drawn = push(&mut cm, f0).expect("drawn");
+            assert!(drawn <= limit, "drawn {drawn} Hz after a one-hop octave jump");
+        }
+    }
+
+    #[test]
+    fn takeover_keeps_the_median_ring() {
+        let calm_s = calm_seconds(32, 120.0);
+        let mut cm = CalmMarkers::new();
+        let mut hop = 0u64;
+        let mut push = |cm: &mut CalmMarkers, notes: &[(u32, f32, f32)]| {
+            hop += 1;
+            let f = note_frame(hop, OverlaySource::Main0, 0, notes);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        };
+        for _ in 0..30 {
+            push(&mut cm, &[(1, 220.0, -20.0)]);
+        }
+        push(&mut cm, &[]);
+        // Id 2 takes over the held note from +45 cents; the next sample is a semitone up.
+        // The carried ring is mostly 220 Hz, so the glide must not follow either sample.
+        let cents = |a: f32| 1200.0 * (a / 220.0).log2();
+        push(&mut cm, &[(2, 220.0 * 2f32.powf(45.0 / 1200.0), -20.0)]);
+        let v: Vec<_> = cm.visible_notes().collect();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].note.id, 2, "taken over");
+        assert!(cents(v[0].note.f0_hz).abs() < 1.0, "{} Hz", v[0].note.f0_hz);
+        push(&mut cm, &[(2, 220.0 * 2f32.powf(100.0 / 1200.0), -20.0)]);
+        let d = cm.visible_notes().next().unwrap();
+        assert!(cents(d.note.f0_hz).abs() < 1.0, "{} Hz jumped with the first new samples", d.note.f0_hz);
     }
 
     #[test]

@@ -268,6 +268,9 @@ pub const PARTIAL_CALM_BETA_DB: f32 = 0.05;
 pub const PARTIAL_CALM_W_MIN: f32 = 0.25;
 /// Calm evidence: dB above the tracker threshold at which a partial earns full weight.
 pub const PARTIAL_CALM_W_FULL_DB: f32 = 20.0;
+/// Calm filter: hops of `log2(freq)` medianed before the 1-euro glide, so a one-hop octave
+/// error never reaches the glide. About 80 ms at 44.1 kHz / FFT 2048 (7 hops of 11.6 ms).
+pub const PARTIAL_CALM_MEDIAN_HOPS: usize = 7;
 /// Calm take-over: a new id within this many cents of a held marker inherits it.
 pub const PARTIAL_CALM_TAKEOVER_CENTS: f32 = 50.0;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
