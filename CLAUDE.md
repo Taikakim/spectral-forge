@@ -69,6 +69,12 @@ cargo test module   # module_trait tests only
 
 Test files live in `tests/`. They use the library crate (`rlib` target) — the `crate-type` in Cargo.toml includes both `cdylib` (the plugin) and `rlib` (for tests).
 
+Tracker tests: `tests/partial_tracker.rs` (incl. `mod continuity`), `partial_tracker_alloc.rs`,
+`partial_tracker_bench.rs` (p99 CPU budgets), `partials_pipeline.rs`; note layer:
+`tests/note_tracker.rs` (finder, linking, lifecycle) and `note_tracker_alloc.rs`
+(no allocation in `SeriesFinder::find` / `NoteTracker`). `examples/track_stats.rs` is the
+churn yardstick (births/s, track life, end reasons) run on real bounces.
+
 ## Architecture overview
 
 ```
@@ -77,8 +83,10 @@ src/
   params.rs           — All nih-plug Params: floats, bools, enums, persisted slot state
   bridge.rs           — SharedState: triple-buffer channels GUI↔Audio (9 slots × 7 curves),
                         AtomicF32, sidechain_active flags; partial-overlay transport:
-                        overlay_tx/rx (rtrb ring of OverlayFrame, audio → GUI),
-                        overlay_heartbeat, overlay_source, tracker_* live dev atomics
+                        overlay_tx/rx (rtrb ring of OverlayItem::{Partials, Notes}, audio → GUI),
+                        overlay_heartbeat, overlay_source, overlay_view (Partials/Notes),
+                        tracker_* live dev atomics (incl. tracker_matcher, tracker_pruning),
+                        notes_tol_cents, host_bpm (audio → GUI, feeds Calm)
                         (OverlayGuiHandles = the editor's clones)
   editor_ui.rs        — create_editor(): top-level egui frame, assembles all widgets
   editor/
@@ -87,7 +95,9 @@ src/
     suppression_display.rs — legacy gain-reduction stalactite display (kept for reference)
     fx_matrix_grid.rs — 9×9 slot routing matrix widget
     partial_overlay.rs — dev partial-tracker overlay: markers, trail strip, controls row,
-                        hover (UI spec §10)
+                        hover (UI spec §10). Calm filter (CalmMarkers over the shared CalmCore:
+                        1€ glide, evidence-based appear, hold/fade, take-over; GUI only, never
+                        touches ctx.partials) and the Notes view (outlines, member dots, f0 trail)
     partial_colors.rs — overlay colour maths (OKLCH, track-ID / pitch-class hue)
     module_popup.rs   — right-click module assignment popup
     theme.rs          — ALL visual constants (colours, sizes). Edit only here.
@@ -101,11 +111,25 @@ src/
       types.rs        — Partial, PartialState, TrackerConfig, MAX_TRACKS
       kalman.rs       — 2-state (freq, rate) Kalman filter
       freq_est.rs     — parabolic peak + phase-difference IF frequency estimate
-      matcher.rs      — windowed greedy peak-to-track matcher
+      matcher.rs      — windowed greedy peak-to-track matcher (per-track uncertainty gate)
+      hungarian.rs    — optional causal Hungarian matcher per gate-graph component
+                        (TrackerConfig.matcher; off by default, greedy fallback above a cap)
+      masking.rs      — optional Bark signal-to-mask pruning (TrackerConfig.pruning; off by
+                        default, replaces the relative threshold)
       tracker.rs      — PartialTracker: per-hop births, matching, coasting, fades
       bank.rs         — PartialTrackerBank: 2 main + 2 sidechain trackers, gates, reset epoch
       sc_ring.rs      — per-block ring of sidechain frames read back by main hop index
-      overlay_msg.rs  — OverlayFrame, OverlayHopClock, heartbeat, live TrackerConfig
+      overlay_msg.rs  — OverlayItem::{Partials(OverlayFrame), Notes(OverlayNoteFrame)} ring items,
+                        OverlayPublisher, OverlayHopClock, heartbeat, live TrackerConfig
+    note_tracker/     — note layer on the partials (lazy; opt-in via ModuleSpec::needs_notes or
+                        the overlay's Notes view; analysis only, no separation/resynthesis)
+      types.rs        — Note, Series, NoteConfig (tol_cents, birth_range_db, finder_every, …),
+                        MAX_NOTES = 16; Note::members holds Partial::id + 1 (0 = absent)
+      series.rs       — SeriesFinder: per-hop harmonic-series search (pure function of one
+                        hop's partials, re-ranked greedy selection)
+      tracker.rs      — NoteTracker: links series into notes (membership overlap, then pitch
+                        gate and timbre), Kalman f0, births/coasting/fades; finder every 2nd hop
+      sc_ring.rs      — ScNoteRing: per-block ring of sidechain note frames, read by hop index
     utils.rs          — shared DSP helpers (linear_to_db, etc.)
     engines/
       mod.rs          — SpectralEngine trait + BinParams<'_> struct + EngineSelection enum
@@ -245,7 +269,9 @@ pub trait SpectralModule: Send {
 ```
 
 `ModuleContext` carries `sample_rate`, `fft_size`, `num_bins`, `attack_ms`, `release_ms`,
-`sensitivity`, `suppression_width`, `auto_makeup`, and `delta_monitor`. All are `Copy` —
+`sensitivity`, `suppression_width`, `auto_makeup`, and `delta_monitor`, plus the optional
+tracker outputs `partials` / `sc_partials` (`needs_partials`) and `notes` / `sc_notes`
+(`ModuleSpec::needs_notes`, which implies partials). All are `Copy` —
 it is assembled in `Pipeline::process()` and passed by reference.
 
 `FxChannelTarget` (`All` / `Mid` / `Side`) gates whether the slot processes the current channel

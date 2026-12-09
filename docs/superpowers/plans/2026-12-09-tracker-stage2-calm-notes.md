@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** APPROVED for execution (Kim, 2026-12-09: "implement with agents"), not started.
+**Status:** IMPLEMENTED 2026-12-09 (Kim: "implement with agents"). Task 5 (re-join) was skipped on measurement; the design §4.1 acceptance targets were not met (see the design's "Acceptance" table), so defaults stay Greedy + Threshold. Where this plan and the code differ, the code and the design's "As built" notes win.
 
 **Goal:** Make the partial overlay readable (one adaptive Calm knob), cut tracker churn (measured
 causes, Hungarian matcher, masking pruning), and add a note layer (harmonic series linked into

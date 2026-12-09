@@ -1,6 +1,6 @@
 # Partial tracker stage 2: Calm display, track continuity, note layer — design
 
-**Status:** APPROVED 2026-12-09 (Kim), not yet implemented · **Date:** 2026-12-09
+**Status:** IMPLEMENTED 2026-12-09 (approved by Kim the same day). Calm and the Notes view are delivered; the §4.1 acceptance targets were **not** met by any matcher/pruning combination (see the §4.1 "Acceptance (2026-12-09)" table), so the defaults stay Greedy + Threshold; re-join was skipped on measurement. "As built" notes in §4.1 and §4.3 record where the build differs from this design. · **Date:** 2026-12-09
 **Builds on:** [`2026-11-22-partial-tracker-design.md`](2026-11-22-partial-tracker-design.md) (stage 1,
 implemented; its §5 stage 2–3 outline is revised here). Display behaviour lands in the UI spec
 [`2026-04-23-ui-parameter-spec-design.md`](2026-04-23-ui-parameter-spec-design.md) §10 once this is
@@ -217,6 +217,14 @@ default" is not met there, and the matching test is `#[ignore]`d with this recor
 (`pulse_arpeggio_full_mask_not_more_births_than_default`). CI pins every combination's births/s at
 measured x 1.2 (`mod continuity` in `tests/partial_tracker.rs`).
 
+**As built (§4.1).** Re-join (Task 5) was skipped: R1 was not met at N = 2048 (excess over chance
+2.5 pp; 29.1 pp at N = 1024 only). The Hungarian matcher and Bark masking are live A/B switches in
+the Tune panel (Matcher Simple/Full, Pruning Level/Mask), off by default (selection rule: a
+non-default only if it improves births/s and loud median life on both clips). The defaults of the
+two items that did land are `gate_sigma = 3.0` (4.0 holds the 6 Hz vibrato at N = 8192) and
+`ref_release_db_s = 60`. Hungarian here equals greedy on crossing swaps and costs more CPU
+(noise + tone, N = 512: about 0.57 % p99 against 0.40-0.45 %); its bench rows are informational.
+
 ### 4.2 Calm (display only)
 
 One Tune-panel knob, **Calm**, in tempo-synced note values from 1/128 to 1/4 *(default 1/32)*,
@@ -276,6 +284,38 @@ Runs per channel after the tracker, on its `Partial`s, only when gated (§5).
 - **Births, deaths and coasting** mirror the partial tracker: hysteresis, a short coast, a fade.
 - **A legato step** to a new pitch (outside the pitch gate) is a new note. Linking notes into
   lines is the deferred voice layer.
+
+**As built (§4.3).** Deviations, each from a measurement:
+- **Re-ranked greedy selection.** The best queued series is re-judged against the claims already
+  made (members shared with a selected series leave its level sum) instead of one plain score sort:
+  with a plain sort a sub-octave ghost series (f0/2 explaining a real note's even harmonics)
+  outscored the real note. Score formula unchanged. An exact octave pair is honestly one series
+  (the octave test detunes the upper note by 40 cents).
+- **Four added note-linking rules, and `birth_range_db = 24 dB`.** The literal rules gave 23 / 14 /
+  19 distinct ids for the portamento / legato step / filter sweep stand-ins (expected 1 / 2 / 1);
+  with the additions they give 1 / 2 / 1. The rules: membership also needs the series f0 inside the
+  pitch gate; a birth candidate's partial ids must persist to the next hop; a series mostly
+  re-explaining a matched note's partials is a ghost and cannot start a note; a series must be
+  within `NoteConfig::birth_range_db` (24 dB) of the loudest series of the hop to start a note
+  (existing notes are unaffected). Cost: a real note entering more than 24 dB under a louder one is
+  not drawn until it is within 24 dB, and a saw entering 12 dB under a sustained note with
+  overlapping harmonics may never become a note (the ghost rule depends on onset order).
+- **`beyond_cap` sharing needs a corroborated wide-band series.** Partials above a selected
+  series' 32-harmonic cap count as shared only when that series has at least 3 members at h = 29..32
+  and both neighbouring harmonics are present. Without that, any wide-band bass hid a treble voice
+  (bass + treble sweep: treble found 0 / 4 against 2 / 4 at the base); with it the sweep equals the
+  base commit for 8 / 16 / 32 harmonics and is no worse at 60 / 100.
+- **Finder throttling, `finder_every = 2`.** The series finder runs every 2nd hop and the notes
+  coast on their Kalman prediction in between. Dense input cost about 165-200 us per finder run
+  (about 14 us on a chord), over the 0.2 % budget at small FFT sizes. Measured note-layer p99 (3 x
+  12-harmonic chord): N = 512 0.80 % (informational, not gated), N = 2048 0.165 %, N = 8192 0.032 %.
+  Full-band material is over budget (3 saws at N = 2048 about 1.8 %, dense about 1.7 %); the layer
+  is opt-in. A time-based finder cadence (about every 10 ms whatever the FFT size) is the open
+  follow-up.
+- **`Note::members` stores `Partial::id + 1`** (0 = absent), because partial ids start at 0. The
+  overlay subtracts 1. A held (coasting) note keeps its last members, which may no longer exist.
+- **Known limit:** two voices crossing in the bass (150 to 300 Hz) lose one voice's id (an
+  `#[ignore]`d test pins it); at 400 to 800 Hz ids are kept.
 
 **Output** (fixed capacity, no allocation): `ctx.notes: Option<&[Note]>` and `ctx.sc_notes`.
 

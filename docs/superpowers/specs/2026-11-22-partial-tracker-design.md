@@ -1,6 +1,6 @@
 # Causal partial tracker + track overlay — design
 
-**Status:** Stage 1 IMPLEMENTED (2026-11-24) — awaiting Kim's review of the overlay on real material; stages 2–3 not started. · **Approved:** 2026-11-22 · **Date:** 2026-11-22
+**Status:** Stage 1 IMPLEMENTED (2026-11-24), reviewed by Kim 2026-12-09; stage 2 IMPLEMENTED 2026-12-09 under the stage-2 spec (see §5); stage 3 not started. · **Approved:** 2026-11-22 · **Date:** 2026-11-22
 **Research:** `ideas/next-gen-modules/research/12-digest-2026-11.md` (read first), reports 08 and 09.
 **Patents:** mechanism 2 (causal partial tracking) screened clear in report 10 / digest. Sidechain
 tracks are computed from the sidechain alone (iZotope US 11,469,731 rule).
@@ -69,6 +69,10 @@ budget.
 | C | Port an existing tracker | Dropped: Loris (GPL) / SMS (AGPL) incompatible with our CC0 source; cathar (Rust) is not causal-assignment / RT-checked. |
 
 ## 5. Stages
+
+> **Stages 2–3 are revised by** [`2026-12-09-tracker-stage2-calm-notes-design.md`](2026-12-09-tracker-stage2-calm-notes-design.md)
+> (implemented 2026-12-09: Hungarian matcher and masking as live A/B switches, off by default, plus Calm and the
+> note layer). Stage 3 (noisiness) is still only the outline below.
 
 **Stage 1 — end to end, simple matcher**
 - Peak list per hop (reuse `detect_peaks` output or the same rule) → sub-bin frequency (§6.2).

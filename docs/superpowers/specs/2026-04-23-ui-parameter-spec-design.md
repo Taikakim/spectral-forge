@@ -647,14 +647,15 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
     | SC mode | `[Mono | Stereo]` | Mono | buttons |
     | Matcher | `[Simple | Full]` | Simple | buttons (Simple = greedy, Full = Hungarian assignment) |
     | Pruning | `[Level | Mask]` | Level | buttons (Level = relative threshold, Mask = Bark signal-to-mask) |
-    | Note tol | 10 .. 60 cents | 30 | `{:.0} c` (slider; Notes view only in effect, §10.8) |
+    | Note tol | 10 .. 60 cents | 30 | `{:.0} c` (slider; applies to the note layer whenever it runs, so also to `ctx.notes` for any slot that needs notes, §10.8) |
     | Calm | `1/128 1/64 1/32 1/16 1/8 1/4` | 1/32 | `calm_label` (`1/32`; ms at 120 BPM when the host gives no tempo) |
 
     These are dev controls, not automatable plugin params. They apply to every tracker (SC mode to
     the sidechain only) and take effect live. Matcher and Pruning are an A/B switch between the
     stage-1 and stage-2 tracker algorithms; a saved value other than 0 / 1 loads as 0. Note tol is
     the tolerance of the note layer's harmonic matching (`NoteConfig.tol_cents`); the audio side
-    clamps it to 10..60 once per block.
+    clamps it to 10..60 and applies it to the note config every block, whether or not the Notes
+    view is open.
 - **Interaction:** the row and the open Tune panel are the only interactive parts of the overlay.
   Inside their rects they take pointer priority over curve nodes.
 - **Persistence:** toggle, view, hue, source, and the Tune values are saved with the editor state
@@ -701,8 +702,11 @@ editing, and never separates or resynthesises a note. Design:
 
 - **Switch:** `View [Partials | Notes]` in the controls row (§10.5), saved as `view`. The overlay
   dispatches on it explicitly: in Notes view only note primitives are painted and hovered, so a
-  stale partial buffer is never drawn (and the reverse). Switching clears the partial and the note
-  trail and Calm (§10.2: nothing stale is drawn).
+  stale partial buffer is never drawn (and the reverse). The buffers are cleared lazily: when the
+  first frame of the new kind arrives from the audio side, the partial and the note trail and
+  Calm are all cleared and the new kind starts empty. Between the switch and that first frame
+  nothing is cleared, but the dispatch still draws only the selected view's buffers, so the other
+  view's data is not shown (the selected view may be empty for a moment).
 - **Note outline:** one unfilled circle per drawn note at (`f0_hz`, `level_db`), radius
   `theme::PARTIAL_NOTE_MARKER_RADIUS` via `scaled()`, stroke `theme::PARTIAL_LINE_WIDTH` via
   `scaled_stroke()`. Position: the §10.1 mapping (x from f0 on the log axis, y from `level_db`
@@ -727,8 +731,8 @@ editing, and never separates or resynthesises a note. Design:
 - **Hover:** the §10.4 rules apply unchanged (cursor inside `curve_rect`, not over the controls
   row or the open Tune panel, not over a node hit target, not while a node is dragged; nearest
   wins; replaces the §3 tooltip; through `paint_hover_text_str`). The target is the note outline
-  (held and fading ones included) within `PARTIAL_HIT_RADIUS` (the larger of it and
-  `PARTIAL_NOTE_MARKER_RADIUS`) of its centre. Member dots are not targets, so a note wins over
+  (held and fading ones included) within the hit radius of its centre. The hit radius is the
+  larger of `PARTIAL_HIT_RADIUS` and `PARTIAL_NOTE_MARKER_RADIUS`, scaled by `scaled()`. Member dots are not targets, so a note wins over
   its own dots. Text, one line:
   `"{note}{oct} {cents:+} c · {f0:.1} Hz · {level:.1} dBFS · {n} harmonics · id {id} · {state}"`,
   e.g. `A3 +0 c · 220.0 Hz · -12.0 dBFS · 8 harmonics · id 3 · active`. Note name, octave and cents
