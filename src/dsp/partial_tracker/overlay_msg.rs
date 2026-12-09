@@ -156,8 +156,9 @@ impl Default for OverlayNoteFrame {
 /// by id: `Note::members` holds `Partial::id + 1`, 0 = no member. A member id missing from
 /// `partials` (a coasting note's old partial) gets `NOTE_MEMBER_ABSENT`; nothing indexes out of
 /// range. At most `MAX_NOTES` notes are copied. Leaves `out.source` / `out.sc_mode` untouched.
-/// Never allocates. The member lookup is a linear scan (at most 32 members x `MAX_TRACKS`
-/// partials per note, a few thousand compares in practice) and only runs in the Notes view.
+/// Never allocates. The member lookup is a brute-force linear scan: worst case 16 notes x 32
+/// members x 256 partials = 131 072 compares, measured at about 43 us per hop. It only runs in
+/// the Notes view (and a realistic frame is far below the worst case).
 pub fn fill_overlay_note_frame(
     out: &mut OverlayNoteFrame,
     hop: u64,

@@ -1415,22 +1415,63 @@ fn reference_release_rate() {
 }
 
 #[test]
-fn smoothed_reference_survives_silence_and_reset() {
-    // Silence after sound: the reference decays, nothing turns NaN; reset forgets it.
+fn reference_decays_through_silence_and_reset_forgets_it() {
+    // Silence after sound: the reference falls gradually (never collapses to -inf, never turns
+    // up above where it was), and `reset` forgets it entirely. The reset half is discriminating:
+    // a quiet frame fed after the reset must set the threshold from itself; a tracker that kept
+    // the (decayed) old reference would still sit about 40 dB higher.
     let (sr, n) = (48_000.0f32, 2048usize);
-    let mut sig = sine(1000.0, sr as f64, 0.5, n * 4);
-    sig.resize(n * 40, 0.0);
+    let hop = n / 4;
+    let step = TrackerConfig::default().ref_release_db_s * hop as f32 / sr;
+    // A very low absolute floor so that it never clamps the thresholds compared below.
+    let mut cfg = TrackerConfig::default();
+    cfg.floor_dbfs = -200.0;
+
+    let mut sig = sine(1000.0, sr as f64, 0.5, n * 8);
+    sig.resize(n * 16, 0.0);
     let frames = common::stft_frames(&sig, n);
-    let cfg = TrackerConfig::default();
-    let mut tr = PartialTracker::new();
-    tr.reset(sr, n);
-    for fr in &frames {
-        tr.process_hop(fr, &cfg);
-        assert!(!tr.base_threshold_db().is_nan());
-    }
-    tr.reset(sr, n);
-    tr.process_hop(&frames[2], &cfg);
-    assert!((tr.base_threshold_db() - -66.0).abs() < 1.0, "{}", tr.base_threshold_db());
+    let quiet = common::stft_frames(&sine(1000.0, sr as f64, 0.005, n * 8), n);
+    let quiet_fr = &quiet[quiet.len() / 2];
+    let want_quiet = frame_max_db(quiet_fr, n) + cfg.rel_threshold_db;
+
+    let run = |reset_after: bool| -> (f32, f32) {
+        let mut tr = PartialTracker::new();
+        tr.reset(sr, n);
+        let (mut loud, mut prev, mut silent) = (f32::NAN, f32::NAN, 0usize);
+        for fr in &frames {
+            let silent_frame = frame_max_db(fr, n) == f32::NEG_INFINITY;
+            if silent_frame && silent == 0 {
+                loud = tr.base_threshold_db();
+                prev = loud;
+            }
+            tr.process_hop(fr, &cfg);
+            let t = tr.base_threshold_db();
+            assert!(t.is_finite(), "threshold left the finite range: {t}");
+            if silent_frame {
+                silent += 1;
+                // Gradual, release-limited fall; never a rise, never an instant collapse.
+                assert!(t <= prev + 1e-3 && prev - t <= step + 1e-3, "{prev} -> {t}, limit {step}");
+                prev = t;
+                if silent == 8 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(silent, 8, "test signal has too few silent frames");
+        assert!(loud - prev > 7.0 * step, "reference did not decay through silence");
+        if reset_after {
+            tr.reset(sr, n);
+        }
+        tr.process_hop(quiet_fr, &cfg);
+        (tr.base_threshold_db(), prev)
+    };
+
+    let (after_reset, _) = run(true);
+    assert!((after_reset - want_quiet).abs() < 1e-3, "after reset {after_reset}, want {want_quiet}");
+    let (no_reset, decayed) = run(false);
+    // Without the reset the decayed loud reference still governs the quiet frame.
+    assert!(no_reset > want_quiet + 20.0, "stale reference expected: {no_reset} vs {want_quiet}");
+    assert!(decayed > want_quiet + 20.0);
 }
 
 // ── Task 7 Step B: Kalman-uncertainty gate ─────────────────────────────────

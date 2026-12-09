@@ -385,8 +385,8 @@ impl SeriesFinder {
             if !Self::accepts(count, Self::low_count(&s), cfg) {
                 continue;
             }
-            // Trials that refine onto the same fundamental (within `tol/4`) are one series: score
-            // only the first (trial order = ascending cluster f0).
+            // The only dedup is the early one above (on the first refinement); final f0s are not
+            // deduplicated, so near-duplicates that survive it are scored and compete later.
             s.count = count as u8;
             s.score = self.score(&s, 0);
             self.accepted.push(s);

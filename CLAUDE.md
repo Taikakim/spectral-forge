@@ -108,7 +108,8 @@ src/
     fx_matrix.rs      — FxMatrix: RouteMatrix-driven slot dispatch and inter-slot mixing
     guard.rs          — flush_denormals(), sanitize() (clamp NaN/Inf before FFT)
     partial_tracker/  — causal sinusoidal partial tracker (lazy, gated per block)
-      types.rs        — Partial, PartialState, TrackerConfig, MAX_TRACKS
+      types.rs        — Partial, PartialState, TrackerConfig, MatcherKind, Pruning, EndReason,
+                        CoastCause, MAX_TRACKS
       kalman.rs       — 2-state (freq, rate) Kalman filter
       freq_est.rs     — parabolic peak + phase-difference IF frequency estimate
       matcher.rs      — windowed greedy peak-to-track matcher (per-track uncertainty gate)

@@ -9,8 +9,11 @@ the item number, the FFT size, the tempo and the Tune values, and tell me.
 
 Setup for everything below: put Spectral Forge on a track with your saw/portamento lead
 (legato glide) and, on a second track, the fast SID-like backing. Play the loop. Open the
-overlay with the **Partials** toggle (top right of the curve area). Open **Tune** for the
-controls. Start at FFT 2048 and tempo 120 unless an item says otherwise.
+overlay with the on/off **Partials** toggle (the rightmost button of the controls row, top right
+of the curve area). Once the overlay is on, the row also shows a **Partials | Notes** pair at its
+left end (the view buttons), then the **ID | Pitch** colour-mode buttons, the source buttons and
+**Tune**. Two buttons are labelled "Partials": the toggle at the far right switches the overlay on
+and off, the one in the pair switches the view. Open **Tune** for the controls. Start at FFT 2048 and tempo 120 unless an item says otherwise.
 
 ## 1. Calm (markers settle)
 
@@ -33,7 +36,7 @@ controls. Start at FFT 2048 and tempo 120 unless an item says otherwise.
    no tempo; this is hard to provoke in Bitwig, so do not worry if you never see it.
 9. Change the project tempo from 120 to 60 BPM and back while playing. Look for: the label stays at
    the note value, but the settling time follows the tempo (at 60 BPM, 1/32 is twice as long as at
-   120). The markers should look a little slower at 60 and a little quicker at 240.
+   120). The markers should look a little slower at 60 BPM than at 120.
 10. Try an extreme tempo (20 and 300 BPM). Look for: nothing freezes and nothing flashes; the
     markers just settle more slowly or quickly.
 
@@ -59,7 +62,8 @@ settings are experiments for you to judge.
 
 ## 3. Notes view
 
-17. Press **Notes** in the controls row (next to Hue). Look for: the partial markers disappear and
+17. Press **Notes** in the Partials | Notes pair (the view buttons, left of the ID | Pitch colour-mode
+    buttons). Look for: the partial markers disappear and
     larger outline circles appear, one per note, each with small filled dots for the harmonics
     that belong to it. Quiet extra partials that belong to no note are not drawn.
 18. On the portamento lead, play the glide. Look for: one note circle sliding through the whole
@@ -67,13 +71,14 @@ settings are experiments for you to judge.
 19. On the SID backing, look for: a few short notes following the arpeggio, not dozens.
 20. On a chord (three voices with several harmonics each), look for: one note circle per voice,
     each with its own colour.
-21. Change **Hue** between ID and Pitch in Notes view. Look for: ID gives each note its own colour
+21. Press **ID** and **Pitch** (the colour-mode buttons) in Notes view. Look for: ID gives each note its own colour
     that stays with it; Pitch colours by pitch class of the note.
 22. The faint line behind the markers (the trail): look for one line per note at its fundamental.
 23. In Tune, drag **Note tol** (10 to 60 cents). Look for: at 10 c fewer notes and fewer dots (only
     very exact harmonics count), at 60 c more dots and more tolerant notes. 30 is the default.
-24. Press **Partials**, then **Notes**, then **Partials** again several times while playing. Look
-    for: each view works every time; after a switch the new view may be empty for a fraction of a
+24. In the Partials | Notes pair (the view buttons, left end of the row; not the on/off Partials
+    toggle at the right end), press **Partials**, then **Notes**, then **Partials** again several
+    times while playing. Look for: each view works every time; after a switch the new view may be empty for a fraction of a
     second and then fills. A bug would be: the old view's markers stuck on screen, or no drawing at
     all.
 25. Notes view with Calm 1/128 and 1/4. Look for: Calm applies to notes too (note outlines settle,
@@ -124,8 +129,9 @@ settings are experiments for you to judge.
     meter for the plugin or the track. Look for: a visible rise compared with Partials view or with
     the overlay closed. The note layer only runs while Notes is open (or a module needs notes), so
     closing the overlay or switching to Partials must bring the cost back down.
-41. Same at FFT 512. Look for: a somewhat higher cost than at 2048 (about 0.8 % of one core for
-    the note layer on top of the tracker).
+41. Same at FFT 512. Look for: a somewhat higher cost than at 2048 (about 0.8 % of one core per
+    channel for the note layer on top of the tracker; with Notes view open on stereo input both main
+    channels run notes, so about 2x that, roughly 1.6 %).
 42. Close the overlay. Look for: the CPU goes back to the level it had before stage 2.
 
 ## Known limits to expect (not bugs)
@@ -149,7 +155,7 @@ settings are experiments for you to judge.
 
 - The Tune panel: the extra rows (Matcher, Pruning, Note tol, Calm) and whether the panel layout
   looks tidy and fits.
-- The widened controls row (View, Hue, Source, Tune) at your usual window size and scale.
+- The widened controls row (Partials | Notes view buttons, ID | Pitch, Source, Tune, on/off Partials toggle) at your usual window size and scale.
 - Marker, note outline and member dot sizes and colours, and whether the outline vs dots read well.
 - The Born ramp: after a Calm take-over, a marker may dim for a few hops because it takes the new
   track's fade-in alpha. Tell me if you see a taken-over marker flicker or dim.

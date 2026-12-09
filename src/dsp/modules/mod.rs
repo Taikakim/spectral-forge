@@ -148,7 +148,10 @@ pub struct ModuleContext<'block> {
     pub sc_partials: Option<&'block [crate::dsp::partial_tracker::Partial]>,
     /// Notes (harmonic series followed over time) of the main input for this channel and hop,
     /// ordered by id. `Some` (possibly empty) only while the notes gate is open (a slot declares
-    /// `needs_notes`, or the overlay shows the Notes view); `None` otherwise.
+    /// `needs_notes`, or the overlay shows the Notes view); `None` otherwise. During coast hops a
+    /// note's `members` and `profile` are held: `members` may reference partial ids that are no
+    /// longer in the current `partials` slice. `members` stores `Partial::id + 1` (0 = absent).
+    /// The same applies to `sc_notes` against `sc_partials`.
     pub notes: Option<&'block [crate::dsp::note_tracker::Note]>,
     /// Notes of the sidechain input for the same hop; `Some` (empty unless sidechain tracking
     /// runs) while the notes gate is open, `None` otherwise.

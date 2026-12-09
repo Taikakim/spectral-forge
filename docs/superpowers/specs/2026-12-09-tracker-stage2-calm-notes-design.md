@@ -99,7 +99,7 @@ core per channel.
 Measured with `examples/track_stats.rs` on the two clips of §1 (both 44.1 kHz; saw lead = clip 1, SID
 backing = clip 2) using `PartialTracker::ended()` (end reasons) and `base_threshold_db()`. "Loud" =
 the track's level came within 20 dB of its frame's loudest partial at some hop. A death is a track
-that entered `Dying`; reason cells are counts, all deaths / loud deaths.
+that entered `Dying`; each reason cell is a pair of counts, `all / loud` (all deaths / loud deaths); the rate tables below split these into separate loud and all columns.
 
 | N | clip | births/s | deaths all | deaths loud | Level (all / loud) | CoastExpired (all / loud) | Lost (all / loud) |
 |---|---|---|---|---|---|---|---|
@@ -313,7 +313,9 @@ Runs per channel after the tracker, on its `Partial`s, only when gated (§5).
   is opt-in. A time-based finder cadence (about every 10 ms whatever the FFT size) is the open
   follow-up.
 - **`Note::members` stores `Partial::id + 1`** (0 = absent), because partial ids start at 0. The
-  overlay subtracts 1. A held (coasting) note keeps its last members, which may no longer exist.
+  audio-side `fill_overlay_note_frame` does the subtraction (it resolves each member to a
+  frequency and level from the same hop's partials); the GUI never sees partial ids. A held
+  (coasting) note keeps its last members, which may no longer exist.
 - **Known limit:** two voices crossing in the bass (150 to 300 Hz) lose one voice's id (an
   `#[ignore]`d test pins it); at 400 to 800 Hz ids are kept.
 

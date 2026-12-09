@@ -641,7 +641,7 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
 
     | Control | Range | Default | Shown as |
     |---|---|---|---|
-    | Threshold | -100 .. -20 dB below the frame's loudest peak | -60 | `{:.0} dB` |
+    | Threshold | -100 .. -20 dB below the tracker's threshold reference (release-limited: rises instantly to the loudest peak, falls at most 60 dB/s, `ref_release_db_s`). No effect under Pruning = Mask (detection runs at the absolute floor; the SMR rules decide) | -60 | `{:.0} dB` |
     | Gate | 0.5 % .. 10 % relative frequency jump | 3 % | `{:.1} %` |
     | Coast | 0 .. 8 hops | 2 | `{} hops` |
     | SC mode | `[Mono | Stereo]` | Mono | buttons |

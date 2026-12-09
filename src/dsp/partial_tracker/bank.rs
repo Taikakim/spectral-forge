@@ -64,9 +64,11 @@ pub struct PartialTrackerBank {
     sc_ring: ScPartialRing,
     /// Note layer: one tracker per partial tracker above (main L/R or M/S, sidechain per mode).
     /// Run only while the notes gate is open; reset on every reset of the partial tracker they
-    /// read (their member ids refer to its ids) and on their own rising edge.
-    notes_main: [NoteTracker; 2],
-    notes_sc: [NoteTracker; 2],
+    /// read (their member ids refer to its ids) and on their own rising edge. Boxed: a
+    /// `NoteTracker` is ~40 KB inline, and the bank is moved by value into `Pipeline`; allocated
+    /// once in `new()`, never on the audio thread.
+    notes_main: [Box<NoteTracker>; 2],
+    notes_sc: [Box<NoteTracker>; 2],
     /// This block's sidechain note frames, read back by main hop index (twin of `sc_ring`).
     sc_note_ring: ScNoteRing,
     note_cfg: NoteConfig,
@@ -103,8 +105,8 @@ impl PartialTrackerBank {
             main: [PartialTracker::new(), PartialTracker::new()],
             sc: [PartialTracker::new(), PartialTracker::new()],
             sc_ring: ScPartialRing::new(),
-            notes_main: [NoteTracker::new(), NoteTracker::new()],
-            notes_sc: [NoteTracker::new(), NoteTracker::new()],
+            notes_main: [Box::new(NoteTracker::new()), Box::new(NoteTracker::new())],
+            notes_sc: [Box::new(NoteTracker::new()), Box::new(NoteTracker::new())],
             sc_note_ring: ScNoteRing::new(),
             note_cfg: NoteConfig::default(),
             notes_main_active: false,

@@ -1293,7 +1293,7 @@ mod notes_view {
         let mut n = note(3, 220.0, -12.0, &[]);
         n.harmonic_count = 8;
         assert_eq!(format_note_hover(&n), "A3 +0 c · 220.0 Hz · -12.0 dBFS · 8 harmonics · id 3 · active");
-        // 261.0 Hz: midi = 69 + 12 log2(261/440) = 59.955, so C4 and (59.955 - 60) * 100 = -4.5 -> -4.
+        // 261.0 Hz: midi = 69 + 12 log2(261/440) = 59.9586, so C4 and (59.9586 - 60) * 100 = -4.14 -> -4.
         let midi = 69.0 + 12.0 * (261.0f64 / 440.0).log2();
         assert_eq!(((midi - midi.round()) * 100.0).round() as i32, -4);
         let mut n = note(12, 261.0, -30.25, &[]);

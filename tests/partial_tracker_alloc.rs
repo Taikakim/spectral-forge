@@ -222,6 +222,25 @@ fn overlay_note_fill_and_push_do_not_allocate() {
     let it = rx.pop().unwrap();
     assert!(matches!(it, OverlayItem::Notes(_)));
     assert_eq!((it.source(), it.sc_mode()), (1, 1));
+    // The Partials branch of the same publisher (notes view false), after draining the ring so
+    // the full-ring drop path runs here too.
+    while rx.pop().is_ok() {}
+    drop(rx);
+    let mut pushed = 0usize;
+    let allocs = allocs_in(|| {
+        for hop in 0..(OVERLAY_RING_FRAMES as u64 + 64) {
+            let meta = OverlayHopMeta { hop, sample_rate: 48_000.0, fft_size: 2048, source: 2, sc_mode: 0 };
+            if publisher.publish(&mut sh.overlay_tx, false, &meta, &partials, &notes) {
+                pushed += 1;
+            }
+        }
+    });
+    assert_eq!(pushed, OVERLAY_RING_FRAMES);
+    assert_eq!(allocs, 0, "partials overlay publish allocated {allocs} times");
+    let mut rx = sh.overlay_rx.lock();
+    let it = rx.pop().unwrap();
+    assert!(matches!(it, OverlayItem::Partials(_)));
+    assert_eq!((it.source(), it.sc_mode()), (2, 0));
 }
 
 /// The pipeline's path with the notes gate open: the bank runs both main channels' partials and

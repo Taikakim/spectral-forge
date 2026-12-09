@@ -35,7 +35,11 @@ pub struct PartialsOverlaySettings {
     pub hue_mode: u8,
     /// `OverlaySource as u8`.
     pub source: u8,
-    /// Peak threshold, dB below the frame's loudest peak (-100 .. -20).
+    /// Peak threshold, dB below the tracker's threshold reference (-100 .. -20). The reference
+    /// is release-limited: it rises instantly to the frame's loudest peak and falls at most
+    /// `ref_release_db_s` (60 dB/s), so it is not the instantaneous loudest peak. Under
+    /// Pruning = Mask this has no effect: detection runs at the absolute floor and the SMR rules
+    /// decide which partials live.
     pub rel_threshold_db: f32,
     /// Relative frequency gate (0.005 .. 0.1).
     pub gate_rel: f32,
@@ -1356,7 +1360,7 @@ pub struct OverlayGui {
     pub calm: CalmMarkers,
     /// Notes view: the note trail and note Calm (keyed by note id). Fed only by note frames;
     /// cleared with `trail` / `calm` on every reset and on every view switch (a change of the
-    /// item kind coming off the ring). Task 15 draws them.
+    /// item kind coming off the ring). Drawn by `paint_notes_view` in the Notes view.
     pub note_trail: NoteTrail,
     pub note_calm: CalmMarkers,
     /// Reusable hover targets of the Notes view.
