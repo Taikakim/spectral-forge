@@ -8,7 +8,10 @@ pub mod series;
 pub mod tracker;
 pub mod types;
 
-pub use harmony::{estimate_key, KeyGuess};
+pub use harmony::{
+    estimate_key, missing_tones, rank_chords, ChordReading, ChordReadings, ChordStabilizer, KeyGuess,
+    Quality,
+};
 pub use memory::NoteMemory;
 pub use sc_ring::ScNoteRing;
 pub use series::SeriesFinder;

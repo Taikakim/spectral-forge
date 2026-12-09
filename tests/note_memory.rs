@@ -260,3 +260,219 @@ fn key_name_formats() {
     assert_eq!(g(9, true).name(), "A minor");
     assert_eq!(g(10, true).name(), "A# minor");
 }
+
+// ---- Chord readings, stabiliser, missing tones (design §5.6) ----
+
+use spectral_forge::dsp::note_tracker::harmony::{
+    missing_tones, rank_chords, ChordReading, ChordReadings, ChordStabilizer, Quality,
+    CHORD_DWELL_S, CHORD_MIN_STRENGTH, CHORD_SCORE_FLOOR,
+};
+
+const PC_C: usize = 0;
+const PC_D: usize = 2;
+const PC_E: usize = 4;
+const PC_G: usize = 7;
+const PC_A: usize = 9;
+const PC_B: usize = 11;
+
+fn reading(root_pc: u8, quality: Quality) -> ChordReading {
+    ChordReading { root_pc, quality, bass_pc: None, score: 1.0 }
+}
+
+fn readings_of(root_pc: u8, quality: Quality) -> ChordReadings {
+    ChordReadings { list: [Some(reading(root_pc, quality)), None, None] }
+}
+
+#[test]
+fn chord_constants_have_the_documented_values() {
+    assert_eq!(CHORD_MIN_STRENGTH, 0.15);
+    assert_eq!(CHORD_DWELL_S, 0.3);
+    assert_eq!(CHORD_SCORE_FLOOR, 0.5);
+}
+
+#[test]
+fn am7_set_ranks_am7_first() {
+    let s = hist_of(&[(PC_A, 1.0), (PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    let r = rank_chords(&s, Some(PC_A as u8));
+    assert_eq!(r.best().unwrap().name(), "Am7");
+    let names: Vec<String> = r.list.iter().flatten().map(|c| c.name()).collect();
+    assert!(names.len() >= 2, "{names:?}");
+    assert!(names[1..].iter().any(|n| n == "Am" || n == "C" || n.starts_with("C/")), "{names:?}");
+    let scores: Vec<f32> = r.list.iter().flatten().map(|c| c.score).collect();
+    assert!(scores.windows(2).all(|w| w[0] > w[1]), "{scores:?}");
+    assert!(scores.iter().all(|&x| x >= CHORD_SCORE_FLOOR));
+}
+
+#[test]
+fn c_major_triad_name_is_bare_c() {
+    let s = hist_of(&[(PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    assert_eq!(rank_chords(&s, Some(PC_C as u8)).best().unwrap().name(), "C");
+    assert_eq!(rank_chords(&s, Some(PC_E as u8)).best().unwrap().name(), "C/E");
+}
+
+#[test]
+fn extra_note_lowers_but_keeps() {
+    let clean = hist_of(&[(PC_A, 1.0), (PC_C, 1.0), (PC_E, 1.0)]);
+    let dirty = hist_of(&[(PC_A, 1.0), (PC_C, 1.0), (PC_E, 1.0), (PC_D, 0.3)]);
+    let base = rank_chords(&clean, Some(PC_A as u8));
+    assert_eq!(base.best().unwrap().name(), "Am");
+    let r = rank_chords(&dirty, Some(PC_A as u8));
+    let am = r
+        .list
+        .iter()
+        .flatten()
+        .find(|c| c.root_pc == PC_A as u8 && c.quality == Quality::Min)
+        .expect("Am stays in the list");
+    assert!(am.score < base.best().unwrap().score, "{} vs {}", am.score, base.best().unwrap().score);
+    assert_eq!(r.best().unwrap().name(), "Am");
+}
+
+#[test]
+fn fewer_than_two_classes_is_empty() {
+    assert!(rank_chords(&hist_of(&[(PC_C, 1.0)]), Some(0)).is_empty());
+    assert!(rank_chords(&[0.0; 12], None).is_empty());
+}
+
+#[test]
+fn dense_or_full_chromatic_gives_no_chord() {
+    assert!(rank_chords(&[1.0; 12], Some(0)).is_empty());
+    let nine: Vec<(usize, f32)> = (0..9).map(|pc| (pc, 1.0)).collect();
+    assert!(rank_chords(&hist_of(&nine), Some(0)).is_empty());
+    // Eight classes are still searched (no panic); the result is whatever the scoring says.
+    let eight: Vec<(usize, f32)> = (0..8).map(|pc| (pc, 1.0)).collect();
+    let _ = rank_chords(&hist_of(&eight), Some(0));
+}
+
+#[test]
+fn identical_sets_are_ranked_not_an_error() {
+    let s = hist_of(&[(PC_A, 1.0), (PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    let r = rank_chords(&s, Some(PC_C as u8));
+    let got: Vec<&ChordReading> = r.list.iter().flatten().collect();
+    assert!(got.len() >= 2, "{got:?}");
+    for (i, a) in got.iter().enumerate() {
+        for b in &got[i + 1..] {
+            assert!((a.root_pc, a.quality) != (b.root_pc, b.quality), "{a:?} == {b:?}");
+        }
+    }
+}
+
+#[test]
+fn non_finite_strengths_give_empty() {
+    let mut s = hist_of(&[(PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    s[PC_B] = f32::NAN;
+    assert!(rank_chords(&s, Some(0)).is_empty());
+    s[PC_B] = f32::INFINITY;
+    assert!(rank_chords(&s, Some(0)).is_empty());
+}
+
+#[test]
+fn stabilizer_holds_previous_until_dwell() {
+    let am = rank_chords(&hist_of(&[(PC_A, 1.0), (PC_C, 1.0), (PC_E, 1.0)]), Some(PC_A as u8));
+    let c = rank_chords(&hist_of(&[(PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]), Some(PC_C as u8));
+    let none = ChordReadings::default();
+    assert!(none.is_empty() && none.best().is_none());
+    let mut st = ChordStabilizer::new();
+
+    assert!(st.update(0.1, &am).is_empty());
+    assert!(st.update(0.1, &am).is_empty());
+    assert_eq!(st.update(0.1, &am).best().unwrap().name(), "Am");
+
+    // C leads for less than the dwell: Am stays.
+    assert_eq!(st.update(0.1, &c).best().unwrap().name(), "Am");
+    assert_eq!(st.update(0.1, &c).best().unwrap().name(), "Am");
+    assert_eq!(st.update(0.1, &c).best().unwrap().name(), "C");
+
+    // A flicker back to Am resets the pending change.
+    assert_eq!(st.update(0.2, &am).best().unwrap().name(), "C");
+    assert_eq!(st.update(0.2, &c).best().unwrap().name(), "C");
+    assert_eq!(st.update(0.2, &am).best().unwrap().name(), "C");
+
+    // An empty candidate clears after the same dwell.
+    assert_eq!(st.update(0.2, &none).best().unwrap().name(), "C");
+    assert!(st.update(0.2, &none).is_empty());
+
+    st.update(0.5, &am);
+    assert!(!st.update(0.0, &am).is_empty());
+    st.reset();
+    assert!(st.update(0.0, &am).is_empty());
+}
+
+#[test]
+fn stabilizer_ignores_bad_dt() {
+    let am = readings_of(PC_A as u8, Quality::Min);
+    let mut st = ChordStabilizer::new();
+    assert!(st.update(f32::NAN, &am).is_empty());
+    assert!(st.update(-1.0, &am).is_empty());
+    assert!(st.update(f32::INFINITY, &am).is_empty());
+}
+
+#[test]
+fn missing_tones_inside_span() {
+    let em = reading(PC_E as u8, Quality::Min);
+    assert_eq!(missing_tones(&em, &[40, 47, 52]), vec![(7, 43)]);
+}
+
+#[test]
+fn missing_tones_outside_span_nearest_octave() {
+    let c = reading(PC_C as u8, Quality::Maj);
+    assert_eq!(missing_tones(&c, &[60, 64]), vec![(7, 67)]);
+    // Below is nearer: E G sounding at 64, 67, missing C: 60 is 4 below, 72 is 5 above.
+    assert_eq!(missing_tones(&c, &[64, 67]), vec![(0, 60)]);
+}
+
+#[test]
+fn missing_tones_picks_inside_octave_nearest_the_centre() {
+    // Span 36..=84 (C2..C6); missing G has octaves 43, 55, 67, 79; the centre is 60 -> 55 and
+    // 67 are 5 and 7 away -> 55.
+    let c = reading(PC_C as u8, Quality::Maj);
+    assert_eq!(missing_tones(&c, &[36, 52, 84]), vec![(7, 55)]);
+}
+
+#[test]
+fn missing_tones_multiple_sorted_by_midi() {
+    // Cmaj7 with only the root sounding at 60: B 59 (1 below), G 55 (5 below, 7 above), E 64.
+    let c = reading(PC_C as u8, Quality::Maj7);
+    assert_eq!(missing_tones(&c, &[60]), vec![(7, 55), (11, 59), (4, 64)]);
+}
+
+#[test]
+fn missing_tones_empty_when_nothing_sounds() {
+    let c = reading(PC_C as u8, Quality::Maj);
+    assert!(missing_tones(&c, &[]).is_empty());
+}
+
+#[test]
+fn missing_tones_empty_when_all_sound() {
+    let c = reading(PC_C as u8, Quality::Maj);
+    assert!(missing_tones(&c, &[48, 64, 79]).is_empty());
+}
+
+#[test]
+fn name_and_suffix_table() {
+    let table = [
+        (Quality::Maj, "", &[0u8, 4, 7][..]),
+        (Quality::Min, "m", &[0, 3, 7]),
+        (Quality::Dim, "dim", &[0, 3, 6]),
+        (Quality::Aug, "aug", &[0, 4, 8]),
+        (Quality::Sus2, "sus2", &[0, 2, 7]),
+        (Quality::Sus4, "sus4", &[0, 5, 7]),
+        (Quality::Maj7, "maj7", &[0, 4, 7, 11]),
+        (Quality::Min7, "m7", &[0, 3, 7, 10]),
+        (Quality::Dom7, "7", &[0, 4, 7, 10]),
+    ];
+    for (q, suffix, intervals) in table {
+        assert_eq!(q.suffix(), suffix);
+        assert_eq!(q.intervals(), intervals);
+    }
+    let am7_c = ChordReading { root_pc: 9, quality: Quality::Min7, bass_pc: Some(0), score: 1.0 };
+    assert_eq!(am7_c.name(), "Am7/C");
+    let tones = am7_c.tone_pcs();
+    assert_eq!(tones.iter().filter(|&&t| t).count(), 4);
+    assert!(tones[9] && tones[0] && tones[4] && tones[7]);
+    // A bass that is not a chord tone, or is the root, adds no slash.
+    let off = ChordReading { bass_pc: Some(2), ..am7_c };
+    assert_eq!(off.name(), "Am7");
+    let root = ChordReading { bass_pc: Some(9), ..am7_c };
+    assert_eq!(root.name(), "Am7");
+    assert_eq!(reading(1, Quality::Dom7).name(), "C#7");
+}
