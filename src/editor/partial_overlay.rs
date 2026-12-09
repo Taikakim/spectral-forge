@@ -15,7 +15,9 @@ use super::spectrum_display::db_y;
 use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::harmony::{missing_tones, ChordReading, CHORD_MIN_STRENGTH};
-use crate::dsp::note_tracker::memory::{freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN};
+use crate::dsp::note_tracker::memory::{
+    freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_KEY_S,
+};
 use crate::dsp::note_tracker::{
     estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, NoteMemory, MAX_NOTES,
 };
@@ -610,6 +612,10 @@ struct CalmEntry<T: Copy> {
     relight_from: f32,
     /// Seconds since that take-over (advances while live; only matters while `relight_from < 1`).
     relight_t: f32,
+    /// Alpha the entry was drawn with when it went from live to held (notes only; 1.0 otherwise
+    /// and after a take-over), so a note that vanishes while still relighting starts its fade
+    /// from that alpha instead of popping up to 1.
+    held_from: f32,
     /// Scratch flag for the current push.
     seen: bool,
 }
@@ -784,6 +790,7 @@ impl<T: Copy> CalmCore<T> {
             } else if e.drawn && self.held.len() < self.cap {
                 let mut h = *e;
                 h.held_s = dt;
+                h.held_from = if self.fade_s.is_some() { Self::live_alpha(e) } else { 1.0 };
                 self.held.push(h);
             }
         }
@@ -814,6 +821,7 @@ impl<T: Copy> CalmCore<T> {
                         h.relight_t = 0.0;
                     }
                     h.held_s = 0.0;
+                    h.held_from = 1.0;
                     h.seen = true;
                     h
                 }
@@ -833,6 +841,7 @@ impl<T: Copy> CalmCore<T> {
                         held_s: 0.0,
                         relight_from: 1.0,
                         relight_t: 0.0,
+                        held_from: 1.0,
                         seen: true,
                     }
                 }
@@ -843,11 +852,17 @@ impl<T: Copy> CalmCore<T> {
         std::mem::swap(&mut self.live, &mut self.next);
     }
 
-    /// Alpha of a held entry: `1 - held_s / fade` with a fade time, else alpha 1 while
-    /// `held < calm`, then fading linearly to 0 over another `calm`. May be <= 0 (expired).
+    /// Alpha of a live entry: 1, or the relight ramp from `relight_from` after a take-over.
+    fn live_alpha(e: &CalmEntry<T>) -> f32 {
+        let k = (e.relight_t / th::PARTIAL_NOTE_RELIGHT_S).min(1.0);
+        e.relight_from + (1.0 - e.relight_from) * k
+    }
+
+    /// Alpha of a held entry: `held_from * (1 - held_s / fade)` with a fade time, else alpha 1
+    /// while `held < calm`, then fading linearly to 0 over another `calm`. May be <= 0 (expired).
     fn held_alpha(e: &CalmEntry<T>, calm_s: f32, fade_s: Option<f32>) -> f32 {
         let a = match fade_s {
-            Some(s) => 1.0 - e.held_s / s,
+            Some(s) => e.held_from * (1.0 - e.held_s / s),
             None if e.held_s < calm_s => 1.0,
             None => 1.0 - (e.held_s - calm_s) / calm_s,
         };
@@ -859,10 +874,7 @@ impl<T: Copy> CalmCore<T> {
     /// ones (see `held_alpha`).
     fn visible(&self) -> impl Iterator<Item = (&CalmEntry<T>, f32, bool)> + '_ {
         let (calm_s, fade_s) = (self.calm_s, self.fade_s);
-        let live = self.live.iter().filter(|e| e.drawn).map(|e| {
-            let k = (e.relight_t / th::PARTIAL_NOTE_RELIGHT_S).min(1.0);
-            (e, e.relight_from + (1.0 - e.relight_from) * k, true)
-        });
+        let live = self.live.iter().filter(|e| e.drawn).map(|e| (e, Self::live_alpha(e), true));
         let held = self.held.iter().filter_map(move |e| {
             let alpha = Self::held_alpha(e, calm_s, fade_s);
             (alpha > 0.0).then(|| (e, alpha, false))
@@ -1074,7 +1086,8 @@ pub fn format_bar_hover(midi: i32, live_cents: Option<f32>, strength: f32) -> St
 /// [y_centre ± half_len]` contains the cursor (`core` = `PARTIAL_BAR_CORE_PX`, so the hit column
 /// is the bar's full-opacity core plus a margin, over its whole length). The cursor must also be
 /// inside `rect`. The nearest bar by horizontal distance wins when several qualify. Returns the
-/// index into `bars`. Design §5.6.
+/// index into `bars`. Bars the painter skips (`half_len <= 0` or a non-finite field) are never
+/// hit. Design §5.6.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 pub fn hit_test_bar(cursor: Pos2, bars: &[AuroraBar], rect: Rect, hit_margin: f32) -> Option<usize> {
@@ -1084,6 +1097,10 @@ pub fn hit_test_bar(cursor: Pos2, bars: &[AuroraBar], rect: Rect, hit_margin: f3
     let half_w = th::PARTIAL_BAR_CORE_PX + hit_margin;
     let mut best: Option<(f32, usize)> = None;
     for (i, b) in bars.iter().enumerate() {
+        // Same skip rule as the painter: no hit on a bar that is not drawn.
+        if !(b.half_len > 0.0 && b.x.is_finite() && b.y_centre.is_finite() && b.half_len.is_finite()) {
+            continue;
+        }
         let dx = (cursor.x - b.x).abs();
         if dx <= half_w && (cursor.y - b.y_centre).abs() <= b.half_len && best.map_or(true, |(bd, _)| dx < bd) {
             best = Some((dx, i));
@@ -1537,13 +1554,32 @@ pub fn collect_note_line(
 }
 
 /// Thins `blocks` (ascending x) so that no two overlap: of two overlapping neighbours the
-/// stronger stays (the earlier one on a tie). In place, no allocation.
+/// stronger stays (the earlier one on a tie). In place, no allocation. No memory of earlier
+/// frames; the painted line uses `resolve_block_overlaps_with`.
 pub fn resolve_block_overlaps(blocks: &mut Vec<NoteBlock>) {
+    let mut none = [false; MEMORY_BINS];
+    resolve_block_overlaps_with(blocks, &mut none);
+}
+
+/// `resolve_block_overlaps` with hysteresis: `shown` holds one flag per semitone bin (index
+/// `midi - MEMORY_MIDI_MIN`) for the names shown last frame; an overlapping rival replaces a
+/// block that was shown only if its strength exceeds the shown one's by the relative margin
+/// `PARTIAL_NOTE_NAME_HYSTERESIS`, so two near-equal neighbours keep their name instead of
+/// flipping. Afterwards `shown` flags exactly the blocks that remain. In place, no allocation.
+pub fn resolve_block_overlaps_with(blocks: &mut Vec<NoteBlock>, shown: &mut [bool; MEMORY_BINS]) {
+    let bin = |b: &NoteBlock| (b.midi - MEMORY_MIDI_MIN) as usize;
+    let eff = |b: &NoteBlock, was: &[bool; MEMORY_BINS]| {
+        if was.get(bin(b)).copied().unwrap_or(false) {
+            b.strength * (1.0 + th::PARTIAL_NOTE_NAME_HYSTERESIS)
+        } else {
+            b.strength
+        }
+    };
     let mut kept = 0;
     for i in 0..blocks.len() {
         let b = blocks[i];
         if kept > 0 && b.rect.left() < blocks[kept - 1].rect.right() {
-            if b.strength > blocks[kept - 1].strength {
+            if eff(&b, shown) > eff(&blocks[kept - 1], shown) {
                 blocks[kept - 1] = b;
             }
         } else {
@@ -1552,6 +1588,12 @@ pub fn resolve_block_overlaps(blocks: &mut Vec<NoteBlock>) {
         }
     }
     blocks.truncate(kept);
+    shown.fill(false);
+    for b in blocks.iter() {
+        if let Some(f) = shown.get_mut(bin(b)) {
+            *f = true;
+        }
+    }
 }
 
 /// Alpha multiplier of a Notes-view trail point at `y`: 1.0 at the strip's top (newest) down to
@@ -1566,7 +1608,7 @@ pub fn trail_age_factor(y: f32, strip_top: f32, strip_h: f32) -> f32 {
 /// (brightness `0.4 + 0.6 * strength`; a block hides a C label under it). `dim` (indexed by
 /// `midi.rem_euclid(12)`) multiplies the alpha of the blocks of classes that are `false` by
 /// `PARTIAL_BAR_DIM`; `missing` are dashed outline blocks (no fill) drawn after the blocks, for
-/// the chord hover. Static strings only; the few text shapes (C labels plus names of blocks) are
+/// the chord hover; the whole line is clipped to `layout.line`. Static strings only; the few text shapes (C labels plus names of blocks) are
 /// the only per-frame allocations (plus the dashes of the hover).
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
@@ -1582,6 +1624,9 @@ fn paint_note_line(
     if !(layout.line.height() > 0.0) {
         return;
     }
+    // Everything of the line stays inside it: the lowest and highest names do not overhang the
+    // curve area at the axis ends.
+    let painter = &painter.with_clip_rect(layout.line);
     let top = layout.line.top();
     let stroke = Stroke::new(th::scaled_stroke(1.0, scale), th::GRID_TEXT);
     let (tick_len, tick_c_len) = (th::scaled(th::PARTIAL_NOTE_TICK_PX, scale), th::scaled(th::PARTIAL_NOTE_TICK_C_PX, scale));
@@ -1672,7 +1717,7 @@ pub fn collect_chord_label(layout: &NoteLineLayout, layers: &NotesLayers, rect: 
         .find_map(|m| freq_to_x(freq_of_midi(m), rect, axis_max).map(|x| (m, x)))?;
     let text = reading.quality.suffix();
     let half_block = th::scaled(th::PARTIAL_NOTE_BLOCK_HALF_PX, scale);
-    let glyph_w = 0.6 * th::scaled(th::FONT_SIZE_TINY, scale);
+    let glyph_w = th::PARTIAL_CHORD_GLYPH_W_FRAC * th::scaled(th::FONT_SIZE_TINY, scale);
     let half_w = (0.5 * glyph_w * text.chars().count() as f32).max(half_block);
     let row = layout.chord_row;
     let text_rect = Rect::from_min_max(pos2(x - half_w, row.top()), pos2(x + half_w, row.bottom()));
@@ -1741,6 +1786,37 @@ pub fn collect_missing_blocks(
     }
 }
 
+/// The chord hover's dashed blocks: `collect_missing_blocks` for the chord tones of `reading`
+/// that do not sound now, judged from the fast chord memory. Only semitones with chord-memory
+/// strength `>= CHORD_MIN_STRENGTH` whose pitch class is a chord tone count as sounding (and
+/// place the blocks, via `midi_scratch`), so a far out-of-chord note cannot move a dashed block.
+/// A chord tone whose pitch class still has a name block on the line (slow memory above
+/// `PARTIAL_BAR_S_MIN`, but too faint for the chord reading) gets no dashed block: it is never
+/// drawn as both. `midi_scratch` is cleared and refilled; `out` as in `collect_missing_blocks`.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_chord_missing(
+    layout: &NoteLineLayout,
+    rect: Rect,
+    sample_rate: f32,
+    memory: &NoteMemory,
+    reading: &ChordReading,
+    midi_scratch: &mut Vec<i32>,
+    out: &mut Vec<NoteBlock>,
+) {
+    let tones = reading.tone_pcs();
+    midi_scratch.clear();
+    midi_scratch.extend((MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX).filter(|&m| {
+        let s = memory.chord_strength(m);
+        s > 0.0 && s >= CHORD_MIN_STRENGTH && tones[m.rem_euclid(12) as usize]
+    }));
+    collect_missing_blocks(layout, rect, sample_rate, reading, midi_scratch, out);
+    out.retain(|b| {
+        let pc = b.midi.rem_euclid(12);
+        !(MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX).any(|m| m.rem_euclid(12) == pc && memory.strength(m) > th::PARTIAL_BAR_S_MIN)
+    });
+}
+
 /// Paints the chord label: its quality text (nothing for a major triad) in the root's pitch-class
 /// hue, centred in the chord row; with a faint backing while `hovered`.
 ///
@@ -1781,7 +1857,7 @@ pub fn collect_key_text(layout: &NoteLineLayout, layers: &NotesLayers, settings:
 }
 
 /// Paints the key readout of `collect_key_text` with a faint backing; the text takes the
-/// pitch-class hue of the tonic (neutral while the key is unsure).
+/// pitch-class hue of the tonic (the dim label colour while the key is unsure).
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyGuess>, scale: f32) {
@@ -1792,7 +1868,7 @@ fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyGues
             HueMode::PitchClass.hue(0, freq_of_midi(60 + (k.tonic_pc % 12) as i32)),
             1.0,
         ),
-        None => th::GRID_TEXT,
+        None => th::LABEL_DIM,
     };
     let font = egui::FontId::proportional(th::scaled(th::PARTIAL_KEY_TEXT_PX, scale));
     let galley = painter.layout_no_wrap(text.to_owned(), font, col);
@@ -1805,9 +1881,11 @@ fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyGues
 /// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, note outlines, then the
 /// note-name line and the chord label, all in the
 /// note's colour (hue by note id or by f0 pitch class, lightness / chroma from the note's level).
-/// While `cursor` is on the chord label (Harmony layer), the bars, name blocks, outlines and
+/// While `cursor` is on the chord label (Harmony layer) and not on a note outline (which wins
+/// the tooltip, so it wins the effects), the bars, name blocks, outlines and
 /// dots of pitch classes the chord does not explain are drawn at `PARTIAL_BAR_DIM` of their
-/// alpha and the chord tones that do not sound get a dashed outline block in the note-name line.
+/// alpha and the chord tones that do not sound get a dashed outline block in the note-name line
+/// (`collect_chord_missing`).
 /// The label found this frame is kept in `layers.chord_label` for the hover text. The key readout
 /// (Harmony layer) is painted last, bottom left above the note-name line.
 ///
@@ -1832,7 +1910,14 @@ fn paint_notes_view(
         Some(sr) if settings.show_harmony => collect_chord_label(&layout, layers, rect, sr, scale),
         _ => None,
     };
-    let hovered = layers.chord_label.filter(|l| cursor.is_some_and(|c| hit_test_chord_label(c, l)));
+    // The note primitives are collected up front: the hover effects need to know whether a note
+    // outline is under the cursor (the outline wins the tooltip, so it wins the effects too).
+    let prim = collect_note_primitives_in(rect, layout.trail_rect, trail, calm, db_min, db_max, scale);
+    let hit_r = th::scaled(th::PARTIAL_HIT_RADIUS.max(th::PARTIAL_NOTE_MARKER_RADIUS), scale);
+    let on_outline = |c: Pos2| prim.outlines.iter().any(|o| (o.pos - c).length_sq() <= hit_r * hit_r);
+    let hovered = layers
+        .chord_label
+        .filter(|l| cursor.is_some_and(|c| hit_test_chord_label(c, l) && !on_outline(c)));
     let dim_mask = hovered.map(|l| chord_hover_tones(&l));
     let dim = dim_mask.as_ref();
     // Bars first: under the trail, the member dots and the outlines. The one call site.
@@ -1845,7 +1930,6 @@ fn paint_notes_view(
         layers.bar_scratch.clear();
     }
     // The trail strip sits above the note-name line and the chord row, and fades with age.
-    let prim = collect_note_primitives_in(rect, layout.trail_rect, trail, calm, db_min, db_max, scale);
     let style = TrailStyle::new(layout.trail_rect, scale);
     let strip_h = layout.trail_rect.height() * th::PARTIAL_TRAIL_FRAC;
     for seg in &prim.trail {
@@ -1879,14 +1963,12 @@ fn paint_notes_view(
     layers.missing_scratch.clear();
     if layout.line.height() > 0.0 {
         if let Some(sr) = sample_rate {
-            let NotesLayers { memory, block_scratch, tick_scratch, missing_scratch, midi_scratch, .. } = layers;
+            let NotesLayers { memory, block_scratch, tick_scratch, missing_scratch, midi_scratch, name_shown, .. } = layers;
             collect_note_line(&layout, memory, rect, sr, block_scratch, tick_scratch);
             if let Some(l) = hovered {
-                midi_scratch.clear();
-                midi_scratch.extend((MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX).filter(|&m| memory.strength(m) > th::PARTIAL_BAR_S_MIN));
-                collect_missing_blocks(&layout, rect, sr, &l.reading, midi_scratch, missing_scratch);
+                collect_chord_missing(&layout, rect, sr, memory, &l.reading, midi_scratch, missing_scratch);
             }
-            resolve_block_overlaps(block_scratch);
+            resolve_block_overlaps_with(block_scratch, name_shown);
             paint_note_line(painter, &layout, block_scratch, tick_scratch, scale, dim, missing_scratch);
         }
     }
@@ -2127,6 +2209,9 @@ pub struct NotesLayers {
     /// sounding semitones fed to `missing_tones`.
     pub missing_scratch: Vec<NoteBlock>,
     pub midi_scratch: Vec<i32>,
+    /// Per semitone bin, whether its name block was shown last frame (the hysteresis of
+    /// `resolve_block_overlaps_with`).
+    pub name_shown: [bool; MEMORY_BINS],
 }
 
 impl Default for NotesLayers {
@@ -2148,6 +2233,7 @@ impl NotesLayers {
             chord_label: None,
             missing_scratch: Vec::with_capacity(12),
             midi_scratch: Vec::with_capacity(MEMORY_BINS),
+            name_shown: [false; MEMORY_BINS],
         }
     }
 
@@ -2157,6 +2243,7 @@ impl NotesLayers {
         self.key = None;
         self.chord = ChordReadings::default();
         self.chord_label = None;
+        self.name_shown = [false; MEMORY_BINS];
     }
 }
 
@@ -2191,6 +2278,17 @@ pub const WALL_AGE_AFTER_S: f32 = 0.25;
 /// so a time span is never aged both by wall clock and by hop gaps.
 pub fn should_wall_age(since_last_fed_s: f32) -> bool {
     since_last_fed_s >= WALL_AGE_AFTER_S
+}
+
+/// Cap (seconds) on the wall-clock ageing of one `update` call in normal frames.
+pub const WALL_AGE_CAP_S: f32 = 1.0;
+
+/// The cap on the wall-clock time one `update` ages the memory by: `WALL_AGE_CAP_S` for a normal
+/// frame (a long gap between two calls is a stall, not time passing), but `TAU_KEY_S` on the
+/// first `update` after the editor was opened (`just_opened`), when the gap is the whole time the
+/// editor was closed: the bars are gone after a long close and the key history has faded.
+pub fn wall_age_cap(just_opened: bool) -> f32 {
+    if just_opened { TAU_KEY_S } else { WALL_AGE_CAP_S }
 }
 
 /// Note frames between two recomputations of the key and chord readings.
@@ -2301,11 +2399,17 @@ impl OverlayGui {
     /// A change of (source, sidechain mode, stereo mode) clears `layers`; a view switch and
     /// turning the overlay off and on do not. The memory ages by hops while note frames arrive;
     /// when none was fed for `WALL_AGE_AFTER_S` (Partials view, overlay off, audio stopped) it
-    /// ages by the wall-clock time since the previous call (capped at 1 s) via `age_layers`,
+    /// ages by the wall-clock time since the previous call (capped at `WALL_AGE_CAP_S`, or at `TAU_KEY_S` on the first call after the editor opened, see `wall_age_cap`) via `age_layers`,
     /// and the first feed afterwards ignores the hop gap (`NoteMemory::forget_hop`).
     pub fn update(&mut self, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
-        let now = std::time::Instant::now();
-        let wall_dt = self.last_update.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(1.0));
+        self.update_at(std::time::Instant::now(), h, s, stereo);
+    }
+
+    /// `update` with the wall-clock time `now` supplied (the tests drive time with it).
+    pub fn update_at(&mut self, now: std::time::Instant, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
+        let wall_dt = self
+            .last_update
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(wall_age_cap(self.just_opened)));
         self.last_update = Some(now);
         let wall_age = should_wall_age(self.last_fed.map_or(f32::INFINITY, |t| now.duration_since(t).as_secs_f32()));
         s.sc_mode = (s.sc_mode == 1) as u8;
@@ -2419,10 +2523,14 @@ impl OverlayGui {
 
     /// Ages the pitch memory by `dt_s` seconds of wall-clock time (what `update` does with the
     /// time since its previous call while no note stream is expected, see `should_wall_age`)
-    /// and marks it so the next fed hop does not age the same gap again.
+    /// and marks it so the next fed hop does not age the same gap again. The key and the chord
+    /// readings are refreshed from the aged memory (the stabiliser is fed `dt_s`).
     pub fn age_layers(&mut self, dt_s: f32) {
         self.layers.memory.advance(dt_s);
         self.wall_aged = true;
+        // No note frames drive the estimates now: refresh them here, or a stopped host would
+        // leave the key text and the chord label up indefinitely.
+        self.refresh_estimates(if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 });
     }
 
     fn clear_layers(&mut self) {
@@ -2439,12 +2547,20 @@ impl OverlayGui {
         if self.est_frames < LAYER_ESTIMATE_EVERY {
             return;
         }
-        let l = &mut self.layers;
-        l.key = estimate_key(l.memory.pitch_class_histogram());
-        let (strengths, bass) = l.memory.sounding(CHORD_MIN_STRENGTH);
-        l.chord = *l.stabilizer.update(self.est_dt, &rank_chords(&strengths, bass));
+        let dt = self.est_dt;
+        self.refresh_estimates(dt);
         self.est_frames = 0;
         self.est_dt = 0.0;
+    }
+
+    /// Recomputes the key (slow histogram) and feeds the chord stabiliser (`dt` seconds since
+    /// its last update) with the reading of what sounds now (`NoteMemory::sounding_now`, the
+    /// fast chord accumulator: the 6 s bar memory would keep an old chord's notes for seconds).
+    fn refresh_estimates(&mut self, dt: f32) {
+        let l = &mut self.layers;
+        l.key = estimate_key(l.memory.pitch_class_histogram());
+        let (strengths, bass) = l.memory.sounding_now(CHORD_MIN_STRENGTH);
+        l.chord = *l.stabilizer.update(dt, &rank_chords(&strengths, bass));
     }
 
     /// Clears the partial and the note trail and Calm.

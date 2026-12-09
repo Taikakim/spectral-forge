@@ -731,6 +731,7 @@ mod calm_setting {
 mod calm_filter {
     use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame, PartialState};
     use spectral_forge::editor::partial_overlay::{calm_seconds, frame_threshold_db, CalmMarkers, DrawnMarker};
+    use spectral_forge::editor::theme as th;
     const SR: f32 = 48_000.0;
     const N: u32 = 2048;
     const THR: f32 = -60.0;
@@ -835,10 +836,10 @@ mod calm_filter {
         let fc_min = 3.0 / (std::f32::consts::TAU * t());
         let a = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * fc_min * hop_s()));
         let mut plain = 440f32.log2();
-        // The glide now sees the 7-hop median of the ramp (Task 4), a ~3-hop delay. The plain
+        // The glide now sees the median window (`PARTIAL_CALM_MEDIAN_HOPS` hops) of the ramp (Task 4), a ~3-hop delay. The plain
         // one-pole reference gets the same medianed input, and both lags are taken net of the
         // median's own lag, so the test still pins the glide's adaptivity (design §5.1).
-        let mut hist = vec![440f32.log2(); 7];
+        let mut hist = vec![440f32.log2(); th::PARTIAL_CALM_MEDIAN_HOPS];
         let mut lag_median = 0.0f32;
         let (mut lag_adapt, mut lag_plain) = (0.0f32, 0.0f32);
         let glide_hops = hops_for(0.1);
@@ -850,8 +851,9 @@ mod calm_filter {
             hist.push(raw);
             let mut sorted = hist.clone();
             sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            plain += a * (sorted[3] - plain);
-            lag_median = lag_median.max(raw - sorted[3]);
+            let med = sorted[(sorted.len() - 1) / 2];
+            plain += a * (med - plain);
+            lag_median = lag_median.max(raw - med);
             lag_adapt = lag_adapt.max(raw - r.get(1).unwrap().partial.freq_hz.log2());
             lag_plain = lag_plain.max(raw - plain);
         }
@@ -1422,6 +1424,41 @@ mod note_overlay {
             prev = a;
         }
         assert!(prev >= 0.99, "alpha {prev} after 0.15 s");
+    }
+
+    #[test]
+    fn note_that_vanishes_while_relighting_fades_from_its_live_alpha() {
+        let calm_s = calm_seconds(32, 120.0);
+        let mut hop = 0u64;
+        let mut cm = CalmMarkers::new();
+        let mut push = |cm: &mut CalmMarkers, notes: &[(u32, f32, f32)]| {
+            hop += 1;
+            let f = note_frame(hop, OverlaySource::Main0, 0, notes);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        };
+        for _ in 0..30 {
+            push(&mut cm, &[(5, 220.0, -20.0)]);
+        }
+        for _ in 0..hops_for(1.0) {
+            push(&mut cm, &[]);
+        }
+        let up = 220.0 * 2f32.powf(20.0 / 1200.0);
+        // Take over (relight from about 0.5), live for two hops, then gone again.
+        push(&mut cm, &[(6, up, -20.0)]);
+        push(&mut cm, &[(6, up, -20.0)]);
+        push(&mut cm, &[(6, up, -20.0)]);
+        let live = cm.visible_notes().next().unwrap();
+        assert!(live.live && live.alpha < 0.75, "still relighting: {}", live.alpha);
+        push(&mut cm, &[]);
+        let held = cm.visible_notes().next().expect("held");
+        assert!(!held.live);
+        assert!(held.alpha <= live.alpha + 1e-3, "held alpha {} popped above the live alpha {}", held.alpha, live.alpha);
+        // The fade still takes the full 2 s from there, linear in its start alpha.
+        for _ in 0..hops_for(1.0) {
+            push(&mut cm, &[]);
+        }
+        let mid = cm.visible_notes().next().expect("still fading").alpha;
+        assert!((mid / live.alpha - 0.5).abs() < 0.08, "{mid} vs half of {}", live.alpha);
     }
 
     #[test]
@@ -2020,6 +2057,148 @@ mod note_layers {
         gui.update(&h, &mut s, StereoLink::Linked);
         assert_eq!(gui.layers.memory.strength(57), 0.0);
     }
+
+    // ---- Final fix wave: end to end, reopen ageing, stopped-host refresh ----
+
+    const A3: f32 = 220.0;
+    const C4: f32 = 261.6256;
+    const E4: f32 = 329.6276;
+
+    fn triad_frame(hop: u64) -> OverlayNoteFrame {
+        note_frame(hop, 2048, &[(1, A3, -20.0), (2, C4, -20.0), (3, E4, -20.0)])
+    }
+
+    /// Feeds `hops` triad frames starting after `from` in batches the ring holds.
+    fn feed_triad(gui: &mut OverlayGui, sh: &mut SharedState, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, from: u64, hops: u64) {
+        let mut hop = from;
+        while hop < from + hops {
+            for _ in 0..20.min(from + hops - hop) {
+                hop += 1;
+                sh.overlay_tx.push(OverlayItem::Notes(triad_frame(hop))).ok().unwrap();
+            }
+            gui.update(h, s, StereoLink::Linked);
+        }
+    }
+
+    #[test]
+    fn held_a_minor_triad_reaches_key_and_chord_through_update() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        // Three note frames: below the 4-frame estimate cadence, nothing is shown yet.
+        feed_triad(&mut gui, &mut sh, &h, &mut s, 0, 3);
+        assert!(gui.layers.key.is_none() && gui.layers.chord.is_empty());
+        // Hold it for 4 s (about 375 hops): the chord and the key are Am / A minor.
+        feed_triad(&mut gui, &mut sh, &h, &mut s, 3, 372);
+        let chord = gui.layers.chord.best().expect("a chord is shown after the dwell");
+        assert_eq!((chord.root_pc, chord.quality), (9, spectral_forge::dsp::note_tracker::harmony::Quality::Min), "{chord:?}");
+        let key = gui.layers.key.expect("a key is shown");
+        assert_eq!((key.tonic_pc, key.minor), (9, true), "{key:?}");
+    }
+
+    #[test]
+    fn chord_follows_a_change_while_the_key_keeps_the_history() {
+        use spectral_forge::dsp::note_tracker::harmony::Quality;
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        feed_triad(&mut gui, &mut sh, &h, &mut s, 0, 375);
+        // C major (C E G) for 2 s: the label has moved to C well before the bars forgot Am.
+        let mut hop = 375u64;
+        for _ in 0..(2.0 / (512.0 / SR)) as u64 / 20 {
+            for _ in 0..20 {
+                hop += 1;
+                sh.overlay_tx
+                    .push(OverlayItem::Notes(note_frame(hop, 2048, &[(2, C4, -20.0), (3, E4, -20.0), (4, 391.9954, -20.0)])))
+                    .ok()
+                    .unwrap();
+            }
+            gui.update(&h, &mut s, StereoLink::Linked);
+        }
+        let c = gui.layers.chord.best().expect("a chord");
+        assert_eq!((c.root_pc, c.quality), (0, Quality::Maj), "{c:?}");
+        assert!(gui.layers.memory.strength(57) > 0.2, "the bars still remember A3");
+    }
+
+    #[test]
+    fn age_layers_refreshes_key_and_chord_so_a_stopped_host_clears_them() {
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        feed_triad(&mut gui, &mut sh, &h, &mut s, 0, 375);
+        assert!(gui.layers.key.is_some() && !gui.layers.chord.is_empty());
+        // No more note frames: only the wall-clock ageing runs.
+        for _ in 0..3 {
+            gui.age_layers(30.0);
+        }
+        assert!(gui.layers.key.is_none(), "{:?}", gui.layers.key);
+        assert!(gui.layers.chord.is_empty());
+    }
+
+    #[test]
+    fn wall_age_cap_is_long_only_for_the_first_update_after_open() {
+        use spectral_forge::editor::partial_overlay::{wall_age_cap, WALL_AGE_CAP_S};
+        assert_eq!(wall_age_cap(false), WALL_AGE_CAP_S);
+        assert_eq!(WALL_AGE_CAP_S, 1.0);
+        assert_eq!(wall_age_cap(true), spectral_forge::dsp::note_tracker::memory::TAU_KEY_S);
+    }
+
+    #[test]
+    fn twenty_seconds_remove_the_bars_but_leave_key_evidence() {
+        use spectral_forge::editor::theme as th;
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        feed_gui(&mut gui, &mut sh, &h, &mut s, 1..=40, 2048);
+        let hist0 = gui.layers.memory.pitch_class_histogram()[9];
+        assert!(gui.layers.memory.strength(57) > th::PARTIAL_BAR_S_MIN);
+        gui.age_layers(20.0);
+        assert!(gui.layers.memory.strength(57) < th::PARTIAL_BAR_S_MIN, "the bar is gone");
+        let hist1 = gui.layers.memory.pitch_class_histogram()[9];
+        assert!(hist1 > 0.0 && (hist1 / hist0 - (-1.0f32).exp()).abs() < 0.01, "{hist1} vs {hist0}");
+    }
+
+    #[test]
+    fn first_update_after_the_editor_opens_ages_by_the_real_gap() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = settings();
+        gui.update_at(t0, &h, &mut s, StereoLink::Linked);
+        for hop in 1..=40 {
+            sh.overlay_tx.push(OverlayItem::Notes(note_frame(hop, 2048, &[(7, A3, -20.0)]))).ok().unwrap();
+        }
+        gui.update_at(t0, &h, &mut s, StereoLink::Linked);
+        let a0 = acc57(&gui);
+        assert!(a0 > 0.0);
+        // The editor is closed for 30 s, then reopened: one update ages by TAU_KEY_S, not 1 s.
+        gui.on_editor_open();
+        gui.update_at(t0 + Duration::from_secs(30), &h, &mut s, StereoLink::Linked);
+        let a1 = acc57(&gui);
+        let want = a0 * (-spectral_forge::dsp::note_tracker::memory::TAU_KEY_S / TAU_BARS_S).exp();
+        assert!((a1 / want - 1.0).abs() < 0.05, "{a1} vs {want} (a0 {a0})");
+        // The next stall is a normal frame: one second at most.
+        gui.update_at(t0 + Duration::from_secs(90), &h, &mut s, StereoLink::Linked);
+        let a2 = acc57(&gui);
+        let want2 = a1 * (-1.0f32 / TAU_BARS_S).exp();
+        assert!((a2 / want2 - 1.0).abs() < 0.05, "{a2} vs {want2}");
+        // And a fed frame afterwards does not age the span a second time.
+        sh.overlay_tx.push(OverlayItem::Notes(note_frame(5000, 2048, &[]))).ok().unwrap();
+        gui.update_at(t0 + Duration::from_secs(91), &h, &mut s, StereoLink::Linked);
+        let a3 = acc57(&gui);
+        let want3 = a2 * (-(512.0 / SR) / TAU_BARS_S).exp();
+        assert!((a3 / want3 - 1.0).abs() < 0.05, "{a3} vs {want3}");
+    }
 }
 
 // ---- Note aurora Task 7: bars from the pitch memory (§5.3) ----
@@ -2358,6 +2537,25 @@ mod bar_hover {
             hue_deg: 0.0,
             level_db: -20.0,
         }
+    }
+
+    #[test]
+    fn hit_test_bar_skips_the_bars_the_painter_skips() {
+        let r = rect();
+        let bad = [
+            bar(57, 100.0, 200.0, 0.0),
+            bar(57, 100.0, 200.0, -3.0),
+            bar(57, 100.0, 200.0, f32::NAN),
+            bar(57, f32::NAN, 200.0, 50.0),
+            bar(57, 100.0, f32::NAN, 50.0),
+            bar(57, f32::INFINITY, 200.0, 50.0),
+        ];
+        for b in bad {
+            assert_eq!(hit_test_bar(pos2(100.0, 200.0), &[b], r, 6.0), None, "{b:?}");
+        }
+        // A drawn bar next to a skipped one at the same x still answers.
+        let both = [bar(57, 100.0, 200.0, 0.0), bar(58, 102.0, 200.0, 20.0)];
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0), &both, r, 6.0), Some(1));
     }
 
     #[test]
@@ -3336,6 +3534,185 @@ mod chord_label {
         assert!(gui.layers.chord_label.is_none());
         assert!(gui.hovered_text(rect(), pos2(100.0, 100.0), DB_MIN, DB_MAX, 1.0, 0).is_none());
     }
+
+    // ---- Final fix wave: missing tones, clipping, hysteresis, hover gating ----
+
+    use spectral_forge::dsp::note_tracker::memory::MEMORY_BINS;
+    use spectral_forge::editor::partial_overlay::{collect_chord_missing, resolve_block_overlaps, resolve_block_overlaps_with};
+
+    const D7: f32 = 2349.318;
+
+    fn missing_for(mem: &NoteMemory, chord: &ChordReading) -> Vec<NoteBlock> {
+        let (mut scratch, mut out) = (Vec::new(), Vec::new());
+        collect_chord_missing(&layout(), rect(), SR, mem, chord, &mut scratch, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_far_out_of_chord_note_does_not_move_a_dashed_block() {
+        let am = reading(9, Quality::Min);
+        let near = mem_with(&[A3, C4]);
+        let with_far = mem_with(&[A3, C4, D7]);
+        let a = missing_for(&near, &am);
+        let b = missing_for(&with_far, &am);
+        assert_eq!(a.len(), 1, "only E is missing");
+        assert_eq!(a[0].name, "E");
+        assert_eq!(a[0].midi, 64, "E4, the octave nearest A3 and C4");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].midi, a[0].midi, "D7 (not an Am tone) must not move the block");
+    }
+
+    #[test]
+    fn a_faint_chord_tone_is_never_both_a_block_and_a_dashed_block() {
+        let am = reading(9, Quality::Min);
+        // A3 and E4 sound strongly; C4 was played a moment ago (slow memory above the bar
+        // threshold, fast chord memory below the chord threshold).
+        let mut m = NoteMemory::new();
+        m.begin_hop(1, SR, 2048);
+        for _ in 0..400 {
+            m.add(A3, -20.0, 1.0, 1.0, 0.05);
+            m.add(E4, -20.0, 1.0, 1.0, 0.05);
+        }
+        m.add(C4, -20.0, 1.0, 0.4, 1.0);
+        m.advance(2.0);
+        assert!(m.strength(60) > th::PARTIAL_BAR_S_MIN, "C4 has a name block");
+        assert!(m.chord_strength(60) < spectral_forge::dsp::note_tracker::harmony::CHORD_MIN_STRENGTH);
+        assert!(m.chord_strength(57) >= spectral_forge::dsp::note_tracker::harmony::CHORD_MIN_STRENGTH);
+        let (mut blocks, mut ticks) = (Vec::new(), Vec::new());
+        collect_note_line(&layout(), &m, rect(), SR, &mut blocks, &mut ticks);
+        assert!(blocks.iter().any(|b| b.midi == 60));
+        assert!(missing_for(&m, &am).iter().all(|b| b.midi.rem_euclid(12) != 0), "no dashed C");
+        // Without any trace of C the dashed C is there.
+        let gone = mem_with(&[A3, E4]);
+        assert!(missing_for(&gone, &am).iter().any(|b| b.name == "C"));
+    }
+
+    fn paint_clipped(layers: &mut NotesLayers, cursor: Option<egui::Pos2>) -> Vec<egui::epaint::ClippedShape> {
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let notes = (NoteTrail::new(), CalmMarkers::new());
+        let ctx = egui::Context::default();
+        let s = settings();
+        ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_partial_overlay(&painter, rect(), &empty.0, &empty.1, &notes.0, &notes.1, layers, cursor, &s, DB_MIN, DB_MAX);
+        })
+        .shapes
+    }
+
+    #[test]
+    fn the_note_line_is_clipped_to_its_rect_at_the_axis_ends() {
+        // E0 (20.6 Hz) sits at the left axis end, its name block overhangs the curve area.
+        let mut layers = layers_with(&[freq_of_midi(16), freq_of_midi(135).min(SR / 2.0 - 100.0)], &[]);
+        let line = layout().line;
+        let shapes = paint_clipped(&mut layers, None);
+        let mut overhanging = 0;
+        let mut in_band = 0;
+        for c in &shapes {
+            let (r, is_line_shape) = match &c.shape {
+                Shape::Rect(r) => (r.rect, r.rect.top() >= line.top() && r.rect.bottom() <= line.bottom()),
+                Shape::Text(t) => (t.visual_bounding_rect(), t.pos.y >= line.top() - 1.0 && t.pos.y <= line.bottom()),
+                Shape::LineSegment { points, .. } => {
+                    (Rect::from_two_pos(points[0], points[1]), points[0].y >= line.top() && points[1].y <= line.bottom())
+                }
+                _ => continue,
+            };
+            if !is_line_shape {
+                continue;
+            }
+            in_band += 1;
+            assert!(line.contains_rect(c.clip_rect), "clip {:?} is not inside the line {:?}", c.clip_rect, line);
+            if r.left() < line.left() - 0.5 || r.right() > line.right() + 0.5 {
+                overhanging += 1;
+            }
+        }
+        assert!(in_band > 10);
+        assert!(overhanging >= 1, "the test needs a block that would overhang without the clip");
+    }
+
+    fn nb(midi: i32, x: f32, strength: f32) -> NoteBlock {
+        NoteBlock {
+            midi,
+            rect: Rect::from_min_max(pos2(x - 6.0, 0.0), pos2(x + 6.0, 10.0)),
+            hue_deg: 0.0,
+            strength,
+            name: "n",
+        }
+    }
+
+    fn shown_midis(blocks: &[NoteBlock]) -> Vec<i32> {
+        blocks.iter().map(|b| b.midi).collect()
+    }
+
+    #[test]
+    fn near_equal_neighbours_keep_the_shown_name() {
+        assert_eq!(th::PARTIAL_NOTE_NAME_HYSTERESIS, 0.25);
+        let mut shown = [false; MEMORY_BINS];
+        let frame = |a: f32, b: f32, shown: &mut [bool; MEMORY_BINS]| {
+            let mut v = vec![nb(60, 100.0, a), nb(61, 105.0, b)];
+            resolve_block_overlaps_with(&mut v, shown);
+            shown_midis(&v)
+        };
+        assert_eq!(frame(0.50, 0.45, &mut shown), vec![60]);
+        // The rival is 5 % and 15 % stronger: the shown name stays.
+        assert_eq!(frame(0.50, 0.525, &mut shown), vec![60]);
+        assert_eq!(frame(0.50, 0.575, &mut shown), vec![60]);
+        // A clearly stronger rival (30 % over) wins ...
+        assert_eq!(frame(0.50, 0.65, &mut shown), vec![61]);
+        // ... and is then held against a 5 % lead of the old one.
+        assert_eq!(frame(0.68, 0.65, &mut shown), vec![61]);
+        assert_eq!(frame(0.90, 0.65, &mut shown), vec![60]);
+        // The stateless version still just takes the stronger one.
+        let mut v = vec![nb(60, 100.0, 0.50), nb(61, 105.0, 0.525)];
+        resolve_block_overlaps(&mut v);
+        assert_eq!(shown_midis(&v), vec![61]);
+        // A cleared layer state forgets who was shown.
+        let mut layers = NotesLayers::new();
+        layers.name_shown[44] = true;
+        layers.clear();
+        assert!(layers.name_shown.iter().all(|&f| !f));
+    }
+
+    #[test]
+    fn hover_effects_stand_down_when_a_note_outline_wins_the_tooltip() {
+        // Control: on the label, with no outline, the dashed blocks of the missing C and E show.
+        let mut gui = gui_with(-30.0, false);
+        let calm = gui_paint(&mut gui, None);
+        let l = gui.layers.chord_label.unwrap();
+        let hov = gui_paint(&mut gui, Some(l.pos));
+        assert_ne!(calm, hov, "the label hover draws its effects");
+        // A live note whose outline sits inside the label hit rect: tooltip text is the outline's,
+        // and no hover effect is drawn either.
+        let mut found = None;
+        let mut level = -100.0f32;
+        while level < -60.0 {
+            let mut g = gui_with(level, true);
+            let _ = gui_paint(&mut g, None);
+            let mut markers = Vec::new();
+            collect_note_markers(rect(), &g.note_calm, DB_MIN, DB_MAX, 1.0, &mut markers);
+            if let (Some(m), Some(l)) = (markers.first(), g.layers.chord_label) {
+                if l.hit.contains(m.0) {
+                    found = Some((g, m.0));
+                    break;
+                }
+            }
+            level += 0.5;
+        }
+        let (mut g, pos) = found.expect("a level that puts the outline in the label hit");
+        assert!(text_at(&mut g, pos).unwrap().contains("harmonics"));
+        let calm = gui_paint(&mut g, None);
+        let over = gui_paint(&mut g, Some(pos));
+        assert_eq!(calm, over, "no dim or dashed blocks while the outline wins");
+    }
+
+    #[test]
+    fn chord_glyph_width_is_a_theme_constant() {
+        assert_eq!(th::PARTIAL_CHORD_GLYPH_W_FRAC, 0.6);
+        let layers = layers_with(&[A3, C4, E4], &[reading(9, Quality::Min7)]);
+        let l = label(&layers).unwrap();
+        let want = 2.0 * th::PARTIAL_CHORD_GLYPH_W_FRAC * th::FONT_SIZE_TINY;
+        let text_w = l.hit.width();
+        assert!((text_w - want.max(2.0 * th::PARTIAL_NOTE_BLOCK_HALF_PX)).abs() < 0.01, "{text_w} vs {want}");
+    }
 }
 
 mod key_readout {
@@ -3435,5 +3812,26 @@ mod key_readout {
         assert!(has_key_text(settings(1, true)));
         assert!(!has_key_text(settings(1, false)));
         assert!(!has_key_text(settings(0, true)));
+    }
+
+    #[test]
+    fn the_unsure_key_dash_uses_the_dim_label_colour() {
+        let dash_colour = |key: Option<KeyGuess>| {
+            let mut layers = layers_with_key(key);
+            let (trail, calm) = (TrailHistory::new(), CalmMarkers::new());
+            let (nt, nc) = (NoteTrail::new(), CalmMarkers::new());
+            let ctx = egui::Context::default();
+            let s = settings(1, true);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_partial_overlay(&painter, rect(), &trail, &calm, &nt, &nc, &mut layers, None, &s, -100.0, 0.0);
+            });
+            out.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == "\u{2014}" => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            })
+        };
+        assert_eq!(dash_colour(None), Some(th::LABEL_DIM));
+        assert_eq!(dash_colour(Some(a_minor())), None, "a known key draws its name, not the dash");
     }
 }

@@ -17,6 +17,10 @@ pub const TAU_BARS_S: f32 = 6.0;
 /// Decay time constant of the pitch-class histogram (the key), seconds. Also the cap on how
 /// much a hop gap may age the memory.
 pub const TAU_KEY_S: f32 = 20.0;
+/// Decay time constant of the chord accumulator, seconds. The chord label reads this fast
+/// accumulator (`NoteMemory::sounding_now`), not the 6 s bar memory, which keeps an old chord's
+/// notes for 14-20 s after a change.
+pub const TAU_CHORD_S: f32 = 0.5;
 /// Accumulator value at which a bin's strength reaches `1 - 1/e`.
 pub const ACC_REF: f32 = 1.0;
 
@@ -60,6 +64,8 @@ pub struct MemoryBin {
 /// Decaying per-semitone pitch memory plus a slower pitch-class histogram.
 pub struct NoteMemory {
     bins: [MemoryBin; MEMORY_BINS],
+    /// Per semitone, the same contributions as `bins[i].acc` decaying with `TAU_CHORD_S`.
+    chord_acc: [f32; MEMORY_BINS],
     histogram: [f32; 12],
     /// Hop index of the last `begin_hop`, `None` until the first one.
     last_hop: Option<u64>,
@@ -77,6 +83,7 @@ impl NoteMemory {
     pub fn new() -> Self {
         Self {
             bins: [MemoryBin::default(); MEMORY_BINS],
+            chord_acc: [0.0; MEMORY_BINS],
             histogram: [0.0; 12],
             last_hop: None,
             config: None,
@@ -131,8 +138,12 @@ impl NoteMemory {
         }
         let bars = (-dt_s / TAU_BARS_S).exp();
         let key = (-dt_s / TAU_KEY_S).exp();
+        let chord = (-dt_s / TAU_CHORD_S).exp();
         for b in self.bins.iter_mut() {
             b.acc *= bars;
+        }
+        for a in self.chord_acc.iter_mut() {
+            *a *= chord;
         }
         for h in self.histogram.iter_mut() {
             *h *= key;
@@ -162,6 +173,7 @@ impl NoteMemory {
         let inc = dt_s * weight;
         let b = &mut self.bins[i];
         b.acc += inc;
+        self.chord_acc[i] += inc;
         b.level_db = level_db;
         b.conf = conf;
         self.histogram[midi.rem_euclid(12) as usize] += inc;
@@ -171,6 +183,15 @@ impl NoteMemory {
     pub fn strength(&self, midi: i32) -> f32 {
         match bin_index(midi) {
             Some(i) => 1.0 - (-self.bins[i].acc / ACC_REF).exp(),
+            None => 0.0,
+        }
+    }
+
+    /// Strength of a semitone in the fast chord accumulator (`1 - exp(-acc / ACC_REF)`, decaying
+    /// with `TAU_CHORD_S`); 0 outside the range.
+    pub fn chord_strength(&self, midi: i32) -> f32 {
+        match bin_index(midi) {
+            Some(i) => 1.0 - (-self.chord_acc[i] / ACC_REF).exp(),
             None => 0.0,
         }
     }
@@ -185,14 +206,23 @@ impl NoteMemory {
     }
 
     /// Per pitch class the strongest bin strength among bins at or above `min_strength`, and the
-    /// pitch class of the lowest such bin. A bin with zero strength never counts, whatever
-    /// `min_strength` is.
+    /// pitch class of the lowest such bin, read from the slow bar accumulator. A bin with zero
+    /// strength never counts, whatever `min_strength` is.
     pub fn sounding(&self, min_strength: f32) -> ([f32; 12], Option<u8>) {
+        self.sounding_by(min_strength, |m| self.strength(m))
+    }
+
+    /// `sounding` read from the fast chord accumulator (`TAU_CHORD_S`): what is sounding now, the
+    /// input of the chord label. The key and the bars keep the slow memory.
+    pub fn sounding_now(&self, min_strength: f32) -> ([f32; 12], Option<u8>) {
+        self.sounding_by(min_strength, |m| self.chord_strength(m))
+    }
+
+    fn sounding_by(&self, min_strength: f32, strength: impl Fn(i32) -> f32) -> ([f32; 12], Option<u8>) {
         let mut classes = [0.0f32; 12];
         let mut bass = None;
-        for (i, _) in self.bins.iter().enumerate() {
-            let midi = MEMORY_MIDI_MIN + i as i32;
-            let s = self.strength(midi);
+        for midi in MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX {
+            let s = strength(midi);
             if s > 0.0 && s >= min_strength {
                 let pc = midi.rem_euclid(12) as usize;
                 if s > classes[pc] {

@@ -365,9 +365,15 @@ fn dense_or_full_chromatic_gives_no_chord() {
     assert!(rank_chords(&[1.0; 12], Some(0)).is_empty());
     let nine: Vec<(usize, f32)> = (0..9).map(|pc| (pc, 1.0)).collect();
     assert!(rank_chords(&hist_of(&nine), Some(0)).is_empty());
-    // Eight classes are still searched (no panic); the result is whatever the scoring says.
+    // Eight classes are still searched: eight equal classes are an exact tie (no label) ...
     let eight: Vec<(usize, f32)> = (0..8).map(|pc| (pc, 1.0)).collect();
-    let _ = rank_chords(&hist_of(&eight), Some(0));
+    assert!(rank_chords(&hist_of(&eight), Some(0)).is_empty());
+    // ... but a clear C major triad over five faint other classes still reads as C.
+    let mut dense = hist_of(&[(PC_C, 1.0), (PC_E, 1.0), (PC_G, 1.0)]);
+    for pc in [1, 2, 3, 5, 6] {
+        dense[pc] = 0.05;
+    }
+    assert_eq!(rank_chords(&dense, Some(PC_C as u8)).best().unwrap().name(), "C");
 }
 
 #[test]
@@ -588,4 +594,136 @@ fn unambiguous_sets_still_read() {
     // A minor triad, root bass, and Asus4 (A D E) with three tones sounding.
     let sus = hist_of(&[(PC_A, 1.0), (PC_D, 1.0), (PC_E, 1.0)]);
     assert_eq!(rank_chords(&sus, Some(PC_A as u8)).best().unwrap().name(), "Asus4");
+}
+
+// ---- Final fix wave: fast chord accumulator (design §5.2, As built) ----
+
+use spectral_forge::dsp::note_tracker::memory::TAU_CHORD_S;
+
+#[test]
+fn chord_accumulator_decays_fast_and_clears_with_the_memory() {
+    assert!((0.3..=0.8).contains(&TAU_CHORD_S), "tuned within [0.3, 0.8] s: {TAU_CHORD_S}");
+    let mut m = NoteMemory::new();
+    let dt = m.begin_hop(1, 48000., 2048);
+    for hop in 2..=300u64 {
+        m.add(220.0, -20.0, 0.9, 1.0, dt);
+        m.begin_hop(hop, 48000., 2048);
+    }
+    assert!(m.strength(57) > 0.5 && m.chord_strength(57) > CHORD_MIN_STRENGTH);
+    let (now, bass) = m.sounding_now(CHORD_MIN_STRENGTH);
+    assert!(now[9] > 0.0 && bass == Some(9));
+    // Three seconds on the bars still see the note, the chord memory has forgotten it.
+    m.advance(3.0);
+    assert!(m.strength(57) > CHORD_MIN_STRENGTH, "the slow memory keeps it");
+    let (now, bass) = m.sounding_now(CHORD_MIN_STRENGTH);
+    assert!(now.iter().all(|&c| c == 0.0) && bass.is_none(), "the chord memory is gone: {now:?}");
+    assert!(m.sounding(CHORD_MIN_STRENGTH).0[9] > 0.0);
+    // A changed FFT size clears every accumulator, the chord one included.
+    let mut m = NoteMemory::new();
+    let dt = m.begin_hop(1, 48000., 2048);
+    for _ in 0..100 {
+        m.add(220.0, -20.0, 0.9, 1.0, dt);
+    }
+    assert!(m.chord_strength(57) > 0.0);
+    m.begin_hop(2, 48000., 4096);
+    assert_eq!(m.chord_strength(57), 0.0);
+    // clear() as well.
+    m.begin_hop(3, 48000., 4096);
+    m.add(220.0, -20.0, 0.9, 1.0, 0.5);
+    assert!(m.chord_strength(57) > 0.0);
+    m.clear();
+    assert_eq!(m.chord_strength(57), 0.0);
+    // Off-range and bad input never reach it.
+    assert_eq!(m.chord_strength(500), 0.0);
+}
+
+#[test]
+fn sample_rate_change_clears_the_memory() {
+    let mut m = NoteMemory::new();
+    let dt = m.begin_hop(1, 48000., 2048);
+    for _ in 0..200 {
+        m.add(220.0, -20.0, 0.9, 1.0, dt);
+    }
+    assert!(m.strength(57) > 0.0 && m.chord_strength(57) > 0.0 && m.pitch_class_histogram()[9] > 0.0);
+    m.begin_hop(2, 44100., 2048);
+    assert_eq!(m.strength(57), 0.0);
+    assert_eq!(m.chord_strength(57), 0.0);
+    assert!(m.pitch_class_histogram().iter().all(|&h| h == 0.0));
+    assert_eq!(m.sample_rate(), Some(44100.));
+}
+
+/// Hop cadence of the simulation: FFT 2048 at 48 kHz.
+const SIM_FFT: u32 = 2048;
+const SIM_SR: f32 = 48000.0;
+
+/// Feeds `chords` (frequency sets, each held `hold_s`) through NoteMemory -> sounding_now ->
+/// rank_chords -> ChordStabilizer the way the overlay does (estimate every 4th hop) and returns
+/// `(time, shown best (root, quality))` at every estimate.
+fn simulate_chords(chords: &[&[f32]], hold_s: f32, weight: f32) -> Vec<(f32, Option<(u8, Quality)>)> {
+    let mut m = NoteMemory::new();
+    let mut st = ChordStabilizer::new();
+    let mut out = Vec::new();
+    let dt = (SIM_FFT / 4) as f32 / SIM_SR;
+    let hops_per_chord = (hold_s / dt).round() as u64;
+    let mut hop = 0u64;
+    let mut est_dt = 0.0f32;
+    for notes in chords {
+        for _ in 0..hops_per_chord {
+            hop += 1;
+            let dt = m.begin_hop(hop, SIM_SR, SIM_FFT);
+            for &f in notes.iter() {
+                m.add(f, -20.0, 0.9, weight, dt);
+            }
+            est_dt += dt;
+            if hop % 4 == 0 {
+                let (s, bass) = m.sounding_now(CHORD_MIN_STRENGTH);
+                let shown = st.update(est_dt, &rank_chords(&s, bass));
+                out.push((hop as f32 * dt, shown.best().map(|c| (c.root_pc, c.quality))));
+                est_dt = 0.0;
+            }
+        }
+    }
+    out
+}
+
+const AM: [f32; 3] = [220.0, 261.6256, 329.6276];
+const CMAJ: [f32; 3] = [261.6256, 329.6276, 391.9954];
+const G7: [f32; 4] = [195.9977, 246.9417, 293.6648, 349.2282];
+
+#[test]
+fn chord_changes_show_within_1_3_s_and_the_old_chord_leaves() {
+    let expect = [(9u8, Quality::Min), (0, Quality::Maj), (7, Quality::Dom7)];
+    for weight in [1.0f32, 0.5] {
+        let log = simulate_chords(&[&AM, &CMAJ, &G7], 2.0, weight);
+        let at = |t: f32| log.iter().find(|(x, _)| *x >= t).map(|(_, s)| *s).unwrap();
+        eprintln!(
+            "weight {weight}: shown at 1.0/2.5/3.0/4.5/5.0/5.9 s = {:?} {:?} {:?} {:?} {:?} {:?}",
+            at(1.0), at(2.5), at(3.0), at(4.5), at(5.0), at(5.9)
+        );
+        for (k, want) in expect.iter().enumerate() {
+            let start = 2.0 * k as f32;
+            let first = log
+                .iter()
+                .find(|(t, s)| *t >= start && *t < start + 2.0 && *s == Some(*want))
+                .unwrap_or_else(|| panic!("weight {weight}: chord {k} {want:?} never shown"))
+                .0;
+            assert!(first - start <= 1.3, "weight {weight}: chord {k} shown after {} s", first - start);
+            if k > 0 {
+                let prev = expect[k - 1];
+                for (t, s) in log.iter().filter(|(t, _)| *t > first && *t < start + 2.0) {
+                    assert_ne!(*s, Some(prev), "weight {weight}: chord {} still shown at {t} s after {k} appeared", k - 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_held_chord_replaces_the_old_one_too() {
+    // Am then C, 8 s each: the old reading must not survive the first seconds of the new chord.
+    let log = simulate_chords(&[&AM, &CMAJ], 8.0, 1.0);
+    let shown = |t: f32| log.iter().find(|(x, _)| *x >= t).unwrap().1;
+    assert_eq!(shown(7.5), Some((9, Quality::Min)));
+    assert_eq!(shown(9.5), Some((0, Quality::Maj)));
+    assert_eq!(shown(15.5), Some((0, Quality::Maj)));
 }

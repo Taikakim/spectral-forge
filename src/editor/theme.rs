@@ -320,6 +320,13 @@ pub const PARTIAL_CHORD_TEXT_C: f32 = 0.12;
 pub const PARTIAL_CHORD_BACKING: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
 /// Chord label hover: stroke alpha (0..1) of the dashed outline of a missing chord tone.
 pub const PARTIAL_MISSING_ALPHA: f32 = 0.85;
+/// Note-name line: a rival neighbouring semitone's name block replaces the one shown last frame
+/// only when it is stronger by this relative margin (0.25: 25 % stronger), so near-equal
+/// neighbours do not flip the shown name.
+pub const PARTIAL_NOTE_NAME_HYSTERESIS: f32 = 0.25;
+/// Chord label: width of one glyph as a fraction of the font size, for the label's estimated
+/// hit rectangle (the collector has no painter to measure the text with).
+pub const PARTIAL_CHORD_GLYPH_W_FRAC: f32 = 0.6;
 /// Key readout (Harmony layer): font size (1x px) of the key text at the bottom left of the
 /// curve area, directly above the note-name line.
 pub const PARTIAL_KEY_TEXT_PX: f32 = 12.0;
