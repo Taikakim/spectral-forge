@@ -13,7 +13,7 @@ pub mod types;
 
 pub use bank::{partials_gate, sc_partials_gate, PartialTrackerBank};
 pub use freq_est::{bin_if_hz, estimate_freq, estimate_freq_bins, parabolic_peak};
-pub use hungarian::{HungarianMatcher, HUNGARIAN_AMP_LAMBDA, HUNGARIAN_COMPONENT_CAP, HUNGARIAN_DUMMY_COST};
+pub use hungarian::{HungarianMatcher, HUNGARIAN_AMP_LAMBDA, HUNGARIAN_COMPONENT_CAP};
 pub use kalman::Kalman2;
 pub use matcher::{GreedyMatcher, NO_PEAK};
 pub use tracker::PartialTracker;

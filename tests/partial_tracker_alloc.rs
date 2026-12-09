@@ -70,7 +70,8 @@ fn process_hop_does_not_allocate() {
     hops_do_not_allocate(TrackerConfig::default());
 }
 
-/// The Hungarian matcher (union-find, component lists, cost matrix) runs on the same path.
+/// The Hungarian matcher (gate runs, component lists, cost matrix, solver and oversize greedy)
+/// runs on the same path.
 #[test]
 fn process_hop_hungarian_does_not_allocate() {
     hops_do_not_allocate(TrackerConfig { matcher: MatcherKind::Hungarian, ..TrackerConfig::default() });

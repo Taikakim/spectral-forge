@@ -15,18 +15,20 @@
 //! - otherwise: an optimal assignment by O(n³) Kuhn–Munkres on a preallocated cap × cap
 //!   matrix.
 //!
-//! Costs: a match costs `|f_peak − pred| / pred / gate_rel + λ · |amp_db_peak − amp_db_track| / 20`
-//! (`λ = HUNGARIAN_AMP_LAMBDA`); leaving a track unmatched, or a peak unclaimed (a birth
-//! candidate; the tracker's birth rules still apply), costs `HUNGARIAN_DUMMY_COST` each. With
-//! dummy rows and columns this is a square assignment; it reduces exactly to an `a × b` matrix
-//! (padded to `max(a, b)` with zeros) of weights `min(c − 2·dummy, 0)`, where a chosen entry
-//! with weight 0 means "both unmatched". So a pair is matched only when its cost is below
-//! `2 · dummy`, and inadmissible pairs (weight 0) are never matched. Rows and columns without
-//! a negative weight cannot change the optimum and are pruned before solving.
+//! Costs: a match costs `|f_peak − pred| / pred / gate_rel + λ · min(|amp_db_peak −
+//! amp_db_track|, 76) / 20` (Neri & Depalle; `λ = HUNGARIAN_AMP_LAMBDA`, `AMP_DB_DIFF_CAP`).
+//! A dummy (track left unmatched, or peak left unclaimed as a birth candidate) never beats an
+//! admissible pair: the solver maximises the number of matched pairs first and minimises the
+//! total cost second (weights `c − M` with `M` above any matching's cost spread, inadmissible
+//! pairs 0). So every component, solved or 1×1, matches as many admissible pairs as greedy
+//! could, and an uncertain (wide-gate) track can re-acquire a distant peak; the cost only
+//! decides which pairs. Rows and columns without an admissible pair are pruned before solving.
 //!
-//! Determinism: tracks enter the solver in ascending index order and peaks in ascending
-//! frequency order (ties by position); the solver's scans take the first (lowest-index)
-//! minimum, so equal-cost inputs always give the same result.
+//! Determinism and ties: tracks enter the solver in ascending index order and peaks in
+//! ascending frequency order (ties by position); the solver's scans take the first
+//! (lowest-index) minimum, so equal-cost inputs always give the same result. Among equal-cost
+//! optimal assignments this favours the lowest row (track) and the lowest-frequency column, not
+//! the lowest peak position, and it is not a strict lexicographic tie-break.
 //!
 //! All scratch is preallocated in `new`; `assign` never allocates.
 
@@ -38,8 +40,9 @@ use crate::dsp::pipeline::MAX_NUM_BINS;
 pub const HUNGARIAN_COMPONENT_CAP: usize = 24;
 /// Weight of the amplitude term (dB difference over 20) in the match cost.
 pub const HUNGARIAN_AMP_LAMBDA: f32 = 0.25;
-/// Cost of leaving one track unmatched or one peak unclaimed.
-pub const HUNGARIAN_DUMMY_COST: f32 = 1.0;
+/// Cap on the dB difference in the amplitude term (at most `λ·76/20 = 0.95`), so one extreme
+/// level mismatch cannot outweigh the frequency evidence.
+pub const AMP_DB_DIFF_CAP: f32 = 76.0;
 /// Peak capacity (as the tracker's peak buffer: at most one peak per 3 bins); peaks beyond it
 /// are ignored.
 pub const MAX_MATCH_PEAKS: usize = MAX_NUM_BINS / 2;
@@ -66,11 +69,14 @@ pub struct HungarianMatcher {
     /// (`ns + 1` entries), and the lists (ascending track index).
     edge_start: Vec<u32>,
     edges: Vec<u16>,
-    /// Sorted index of each peak position (`NONE` for non-finite peaks).
+    /// Sorted index of each peak position (`NONE` for non-finite peaks). Invariant after
+    /// `sort_peaks`: `sorted[k_of_pos[pi]].1 == pi` for every finite peak `pi < np`.
     k_of_pos: Vec<u32>,
     /// Per track: its run `run_s..run_e` of `sorted` (empty for ineligible tracks or no peak).
     run_s: Vec<u32>,
     run_e: Vec<u32>,
+    /// Per track: its gate in Hz (valid where its run is non-empty), the cost's frequency unit.
+    gate_hz: Vec<f32>,
     /// Difference arrays over `sorted`: coverage by some run, and links `k ↔ k+1` inside a run.
     cov: Vec<i32>,
     link: Vec<i32>,
@@ -128,6 +134,7 @@ impl HungarianMatcher {
             k_of_pos: vec![NONE; MAX_MATCH_PEAKS],
             run_s: vec![0; MAX_TRACKS],
             run_e: vec![0; MAX_TRACKS],
+            gate_hz: vec![0.0; MAX_TRACKS],
             cov: vec![0; MAX_MATCH_PEAKS + 1],
             link: vec![0; MAX_MATCH_PEAKS + 1],
             comp_of_sorted: vec![NONE; MAX_MATCH_PEAKS],
@@ -182,7 +189,9 @@ impl HungarianMatcher {
     ///   ignored (the peaks are then sorted here).
     ///
     /// `peak_freqs` must be in matching order (loudest first): it is the greedy order for
-    /// oversize components. Never allocates.
+    /// oversize components (which keep greedy's `(d, lowest index)` ties). In solved components
+    /// equal-cost ties favour the lowest track and the lowest-frequency peak, not the lowest
+    /// peak position (see the module docs). Never allocates.
     #[allow(clippy::too_many_arguments)]
     pub fn assign_gated(
         &mut self,
@@ -225,6 +234,7 @@ impl HungarianMatcher {
                 // Greedy's per-track gate: the extra gate only when it is finite and wider.
                 let x = extra_gate_hz.get(ti).copied().unwrap_or(0.0);
                 let gate = if x > g * p && x.is_finite() { x } else { g * p };
+                self.gate_hz[ti] = gate;
                 // |f − p| ≤ gate ⇔ (f < p: p − f ≤ gate) or (f ≥ p: f − p ≤ gate); `p − f` is
                 // exactly `|f − p|` there, and both predicates are monotone in f.
                 let below = |f: f32| f < p && p - f > gate;
@@ -458,33 +468,54 @@ impl HungarianMatcher {
     ) {
         let (a, b) = (self.comp_nt[c] as usize, self.comp_np[c] as usize);
         let (t0, p0) = (self.comp_t0[c] as usize, self.comp_p0[c] as usize);
-        let two_dummy = 2.0 * HUNGARIAN_DUMMY_COST as f64;
-        // Weights of local track i, local peak j (j = sorted index − p0); keep rows with a
-        // negative entry.
-        let mut nr = 0usize;
-        self.col_neg[..b].fill(false);
+        // Pass 1: match costs of the admissible pairs (NaN marks inadmissible) and their max.
+        let mut cmax = 0.0f64;
         for i in 0..a {
             let ti = self.mem_t[t0 + i] as usize;
             let pred = preds[ti];
-            let gp = g * pred;
+            let gate = self.gate_hz[ti];
             let ta = track_amp_db.get(ti).copied().unwrap_or(f32::NAN);
             let row = &mut self.w[i * CAP..i * CAP + b];
-            row.fill(0.0);
-            let mut neg = false;
+            row.fill(f64::NAN);
             for k in self.run_s[ti] as usize..self.run_e[ti] as usize {
                 let (f, pi) = self.sorted[k];
                 let d = (f - pred).abs();
-                let ft = if gp > 0.0 { (d / gp) as f64 } else if d == 0.0 { 0.0 } else { 1.0e9 };
-                let pa = peak_amp_db.get(pi as usize).copied().unwrap_or(f32::NAN);
-                let at = if pa.is_finite() && ta.is_finite() {
-                    (HUNGARIAN_AMP_LAMBDA * (pa - ta).abs() / 20.0) as f64
+                // Neri & Depalle: |Δf| / pred / gate_rel. (A zero gate_rel falls back to the
+                // track's own gate; a zero gate admits only d = 0.)
+                let gp = g * pred;
+                let ft = if gp > 0.0 {
+                    (d / gp) as f64
+                } else if gate > 0.0 {
+                    (d / gate) as f64
                 } else {
                     0.0
                 };
-                let x = ft + at - two_dummy;
-                if x < 0.0 {
-                    let j = k - p0;
-                    row[j] = x;
+                let pa = peak_amp_db.get(pi as usize).copied().unwrap_or(f32::NAN);
+                let at = if pa.is_finite() && ta.is_finite() {
+                    (HUNGARIAN_AMP_LAMBDA * (pa - ta).abs().min(AMP_DB_DIFF_CAP) / 20.0) as f64
+                } else {
+                    0.0
+                };
+                let x = ft + at;
+                row[k - p0] = x;
+                cmax = cmax.max(x);
+            }
+        }
+        // Pass 2: weights `c − M` with `M > CAP · (cmax + 1)`. Any matching with one more pair
+        // then weighs less than any with one fewer (k + 1 pairs ≤ −(k + 1)·M + (k + 1)·cmax <
+        // −k·M), so the solver maximises the number of matches first and the total cost second:
+        // a dummy never beats an admissible pair. Inadmissible entries weigh 0 (never matched).
+        let big = (CAP as f64 + 1.0) * (cmax + 1.0);
+        let mut nr = 0usize;
+        self.col_neg[..b].fill(false);
+        for i in 0..a {
+            let row = &mut self.w[i * CAP..i * CAP + b];
+            let mut neg = false;
+            for (j, x) in row.iter_mut().enumerate() {
+                if x.is_nan() {
+                    *x = 0.0;
+                } else {
+                    *x -= big;
                     self.col_neg[j] = true;
                     neg = true;
                 }

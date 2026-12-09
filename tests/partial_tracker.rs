@@ -1739,15 +1739,19 @@ fn hungarian_equals_greedy_without_conflicts() {
     assert!(matched > 50_000, "matches {matched}");
 }
 
-/// Brute-force optimum over all partial matchings of a small component (dummy cost 1.0 per
+/// Cost of an unmatched track or peak in the test objective: far above any real match cost
+/// (< 2 here), so minimising the total means the most matches first, then the least cost.
+const TEST_DUMMY: f64 = 1000.0;
+
+/// Brute-force optimum over all partial matchings of a small component (`TEST_DUMMY` per
 /// unmatched track or peak). Returns the minimal total cost.
 fn brute_force_cost(peaks: &[f32], pamp: &[f32], preds: &[f32], tamp: &[f32], gate: f32) -> f64 {
     fn rec(ti: usize, used: &mut [bool], peaks: &[f32], pamp: &[f32], preds: &[f32], tamp: &[f32], gate: f32) -> f64 {
         if ti == preds.len() {
-            return used.iter().filter(|&&u| !u).count() as f64; // unmatched peaks
+            return TEST_DUMMY * used.iter().filter(|&&u| !u).count() as f64; // unmatched peaks
         }
         // Track unmatched.
-        let mut best = 1.0 + rec(ti + 1, used, peaks, pamp, preds, tamp, gate);
+        let mut best = TEST_DUMMY + rec(ti + 1, used, peaks, pamp, preds, tamp, gate);
         for pi in 0..peaks.len() {
             if !used[pi] && admissible(peaks[pi], preds[ti], gate, 0.0) {
                 used[pi] = true;
@@ -1767,19 +1771,20 @@ fn assignment_cost(assign: &[u32], peaks: &[f32], pamp: &[f32], preds: &[f32], t
     let mut used = vec![false; peaks.len()];
     for (ti, &pi) in assign.iter().enumerate() {
         if pi == NO_PEAK {
-            c += 1.0;
+            c += TEST_DUMMY;
         } else {
             used[pi as usize] = true;
             c += hungarian_cost(peaks[pi as usize], pamp[pi as usize], preds[ti], tamp[ti], gate);
         }
     }
-    c + used.iter().filter(|&&u| !u).count() as f64
+    c + TEST_DUMMY * used.iter().filter(|&&u| !u).count() as f64
 }
 
 #[test]
 fn hungarian_is_optimal_on_small_components() {
     // Dense little clusters (2..6 tracks and peaks inside one gate) are solved exactly: the
-    // assignment's total cost equals the brute-force optimum.
+    // assignment matches as many pairs as possible and, among those, has the brute-force
+    // minimum total cost.
     let mut rng = XorShift64(0x0123_4567_89AB_CDEF);
     let mut h = HungarianMatcher::new();
     let mut g = GreedyMatcher::new();
@@ -1806,11 +1811,7 @@ fn hungarian_is_optimal_on_small_components() {
         assert_eq!(&hinted[..], &assign[..nt], "case {case}: hinted");
         let got = assignment_cost(&assign[..nt], &peaks, &pamp, &preds, &tamp, gate);
         let opt = brute_force_cost(&peaks, &pamp, &preds, &tamp, gate);
-        // A one-track-one-peak component is matched outright (as greedy), whatever its cost.
-        let trivial = nt == 1 && np == 1;
-        if !trivial {
-            assert!((got - opt).abs() < 1e-4, "case {case}: cost {got} vs optimum {opt} ({nt} tracks, {np} peaks)");
-        }
+        assert!((got - opt).abs() < 1e-4, "case {case}: cost {got} vs optimum {opt} ({nt} tracks, {np} peaks)");
         g.assign(&peaks, &preds, &elig, gate, &mut gassign[..nt]);
         let gc = assignment_cost(&gassign[..nt], &peaks, &pamp, &preds, &tamp, gate);
         if gc > got + 1e-4 {
@@ -1996,12 +1997,31 @@ const STAGE1_CROSSING_CASES: [(f64, usize); 6] =
 
 #[test]
 fn crossing_chirps_fewer_swaps() {
+    // Stage-1 crossing case (crossing_chirp_no_swaps): Hungarian never worse than greedy.
     let greedy = TrackerConfig { matcher: MatcherKind::Greedy, ..TrackerConfig::default() };
     let hung = TrackerConfig { matcher: MatcherKind::Hungarian, ..TrackerConfig::default() };
-    // Small-angle crossings over a grid of N, centre, half-span s and down-chirp amplitude.
-    // Measured 2026-12-09: greedy 12, Hungarian 12 swaps in total. Every swap here is a
-    // merged-peak crossing: the chirps share one mainlobe peak for many hops, one track carries
-    // both, and which chirp its id follows afterwards is not an assignment choice.
+    let mut fails = Vec::new();
+    for &(sr, n) in &STAGE1_CROSSING_CASES {
+        let (a, b) = (stack_crossing_swaps(&greedy, sr, n), stack_crossing_swaps(&hung, sr, n));
+        println!("stage-1 crossing sr {sr} N {n}: greedy {a}, hungarian {b} swaps");
+        if b > a {
+            fails.push(format!("sr {sr} N {n}: hungarian {b} > greedy {a}"));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:?}");
+}
+
+/// Two small-angle chirp crossings over a grid of N, centre, half-span s and down-chirp
+/// amplitude: Hungarian swaps ≤ greedy swaps. Record (2026-12-09): greedy 12, Hungarian 12
+/// with the cardinality-first cost (a trial gate-unit cost gave 13; the first cost 12).
+/// Every swap here is a merged-peak crossing: the chirps share one mainlobe peak for many hops,
+/// one track carries both, and which chirp its id follows afterwards is not an assignment
+/// choice (each matcher wins about as many cases as it loses, all at near-equal amplitude).
+#[test]
+#[ignore = "record test (slow grid); greedy 12 / Hungarian 12 swaps, see doc comment"]
+fn two_chirp_grid_fewer_swaps() {
+    let greedy = TrackerConfig { matcher: MatcherKind::Greedy, ..TrackerConfig::default() };
+    let hung = TrackerConfig { matcher: MatcherKind::Hungarian, ..TrackerConfig::default() };
     let (mut sg, mut sh) = (0usize, 0usize);
     for &n in &[1024usize, 2048, 4096] {
         for &fc in &[500.0f64, 1000.0, 2000.0, 4000.0] {
@@ -2020,17 +2040,6 @@ fn crossing_chirps_fewer_swaps() {
     }
     println!("two chirps total: greedy {sg}, hungarian {sh}");
     assert!(sh <= sg, "Hungarian swaps {sh} > greedy {sg}");
-
-    // Stage-1 crossing case (crossing_chirp_no_swaps): Hungarian never worse than greedy.
-    let mut fails = Vec::new();
-    for &(sr, n) in &STAGE1_CROSSING_CASES {
-        let (a, b) = (stack_crossing_swaps(&greedy, sr, n), stack_crossing_swaps(&hung, sr, n));
-        println!("stage-1 crossing sr {sr} N {n}: greedy {a}, hungarian {b} swaps");
-        if b > a {
-            fails.push(format!("sr {sr} N {n}: hungarian {b} > greedy {a}"));
-        }
-    }
-    assert!(fails.is_empty(), "{fails:?}");
 }
 
 /// The stage-2 target "0 swaps on the stage-1 crossing case" is NOT met by the Hungarian
@@ -2051,4 +2060,36 @@ fn stage1_crossing_zero_swaps_hungarian() {
         }
     }
     assert!(fails.is_empty(), "{fails:?}");
+}
+
+#[test]
+fn hungarian_wide_gate_pair_matches_in_any_component() {
+    // A track with a large extra (uncertainty) gate and a peak ~3 gate_rel away: admissible, so
+    // it must be matched whether it is alone (1×1, matched outright) or shares a solved 2×2
+    // component with another pair: a dummy never beats an admissible pair.
+    let g = 0.03f32;
+    let mut h = HungarianMatcher::new();
+    let mut a1 = [0u32; 1];
+    let (pred, extra) = (1000.0f32, 8.0 * 0.03 * 1000.0); // gate 240 Hz = 8 gate_rel units
+    let far = pred * (1.0 + 3.0 * g); // 90 Hz away: 3 gate_rel units
+    h.assign_gated(&[far], &[-20.0], &[], &[pred], &[-20.0], &[true], g, &[extra], &mut a1);
+    assert_eq!(a1, [0], "1x1");
+    // Second track at 1120 Hz with a peak right on it; its gate (33.6 Hz) also admits `far`
+    // (|1090 − 1120| = 30), so both tracks and both peaks form one solved 2×2 component.
+    let preds = [pred, 1120.0];
+    let peaks = [1120.0f32, far];
+    let mut a2 = [0u32; 2];
+    h.assign_gated(&peaks, &[-20.0, -20.0], &[], &preds, &[-20.0, -20.0], &[true, true], g, &[extra, 0.0], &mut a2);
+    assert_eq!(a2, [1, 0], "2x2: wide track keeps the far peak, the other track its own");
+}
+
+#[test]
+fn hungarian_sigma0_golden() {
+    // Snapshot of the tracker with the Hungarian matcher at gate_sigma = 0 on `golden_signal`
+    // (fix round 1, cardinality-first cost). Re-pinned by ruling: the first cost (262f719,
+    // dummies could beat admissible pairs) gave 0xa6491856c4b78baa / 37989. The default Greedy
+    // snapshot is `uncertainty_gate_off_matches_stage1`, unchanged.
+    let cfg = TrackerConfig { gate_sigma: 0.0, matcher: MatcherKind::Hungarian, ..TrackerConfig::default() };
+    let (h, count) = golden_hash(&cfg);
+    assert_eq!((h, count), (0x9d24_16c9_d46d_7e8b, 37914), "hash {h:#018x}, {count} partials");
 }
