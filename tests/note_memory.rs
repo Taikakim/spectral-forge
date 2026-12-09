@@ -194,3 +194,69 @@ fn sounding_reports_lowest_bass_and_class_strengths() {
 fn memory_has_fixed_size() {
     assert!(std::mem::size_of::<NoteMemory>() <= 2048);
 }
+
+// ---- Key estimate (design §5.6) ----
+
+use spectral_forge::dsp::note_tracker::harmony::{
+    estimate_key, KeyGuess, KEY_MIN_CONFIDENCE, KEY_MIN_EVIDENCE,
+};
+
+fn hist_of(weights: &[(usize, f32)]) -> [f32; 12] {
+    let mut h = [0.0f32; 12];
+    for &(pc, w) in weights {
+        h[pc] = w;
+    }
+    h
+}
+
+fn c_major_shape() -> [f32; 12] {
+    // C D E F G A B, extra weight on C and G.
+    hist_of(&[(0, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (7, 2.0), (9, 1.0), (11, 1.0)])
+}
+
+#[test]
+fn key_c_major_scale() {
+    let k = estimate_key(&c_major_shape()).expect("a key");
+    assert_eq!(k.name(), "C major");
+    assert!(k.confidence > KEY_MIN_CONFIDENCE, "confidence {}", k.confidence);
+}
+
+#[test]
+fn key_a_minor_scale() {
+    // A B C D E F G with emphasis on A and E.
+    let h = hist_of(&[(9, 2.0), (11, 1.0), (0, 1.0), (2, 1.0), (4, 2.0), (5, 1.0), (7, 1.0)]);
+    let k = estimate_key(&h).expect("a key");
+    assert_eq!(k.name(), "A minor");
+}
+
+#[test]
+fn key_empty_history_is_none() {
+    assert_eq!(estimate_key(&[0.0; 12]), None);
+    assert_eq!(estimate_key(&[f32::NAN; 12]), None);
+}
+
+#[test]
+fn key_flat_histogram_is_none() {
+    assert_eq!(estimate_key(&[1.0; 12]), None);
+}
+
+#[test]
+fn key_below_evidence_is_none() {
+    let mut h = c_major_shape();
+    let sum: f32 = h.iter().sum();
+    let scale = 0.5 / sum;
+    for v in h.iter_mut() {
+        *v *= scale;
+    }
+    assert!(h.iter().sum::<f32>() < KEY_MIN_EVIDENCE);
+    assert_eq!(estimate_key(&h), None);
+}
+
+#[test]
+fn key_name_formats() {
+    let g = |tonic_pc, minor| KeyGuess { tonic_pc, minor, confidence: 0.5 };
+    assert_eq!(g(1, false).name(), "C# major");
+    assert_eq!(g(0, false).name(), "C major");
+    assert_eq!(g(9, true).name(), "A minor");
+    assert_eq!(g(10, true).name(), "A# minor");
+}
