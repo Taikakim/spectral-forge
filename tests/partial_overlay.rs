@@ -1560,7 +1560,7 @@ mod notes_view {
         let (pt, pc) = partial.unwrap_or((&empty.0, &empty.1));
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            paint_partial_overlay(&painter, rect(), pt, pc, notes.0, notes.1, &NotesLayers::new(), None, settings, -100.0, 0.0);
+            paint_partial_overlay(&painter, rect(), pt, pc, notes.0, notes.1, &mut NotesLayers::new(), None, settings, -100.0, 0.0);
         });
         let mut circles = Vec::new();
         let mut lines = 0;
@@ -2274,14 +2274,14 @@ mod aurora_bars {
         let calm = fed(&[note(1, 220.0, -20.0)], 30, 0);
         let mut layers = NotesLayers::new();
         layers.memory = mem_with(220.0, -20.0, 1.0, 200);
-        let run = |show_bars: bool| {
+        let mut run = |show_bars: bool| {
             let s = PartialsOverlaySettings { enabled: true, view: 1, show_bars, ..Default::default() };
             let ctx = egui::Context::default();
             let empty = (TrailHistory::new(), CalmMarkers::new());
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 paint_partial_overlay(
-                    &painter, rect(), &empty.0, &empty.1, &calm.0, &calm.1, &layers, None, &s, DB_MIN, DB_MAX,
+                    &painter, rect(), &empty.0, &empty.1, &calm.0, &calm.1, &mut layers, None, &s, DB_MIN, DB_MAX,
                 );
             });
             out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>()
@@ -2292,5 +2292,35 @@ mod aurora_bars {
         assert_eq!(on.iter().filter(|s| matches!(s, Shape::Mesh(_))).count(), 1);
         assert_eq!(off.iter().filter(|s| matches!(s, Shape::Mesh(_))).count(), 0);
         assert!(on.len() > off.len() && on[1..].len() == off.len());
+    }
+
+    #[test]
+    fn bar_buffer_is_reused_across_frames() {
+        let calm = fed(&[note(1, 220.0, -20.0), note(2, 330.0, -25.0), note(3, 440.0, -30.0)], 30, 0);
+        let mut layers = NotesLayers::new();
+        for f in [220.0, 330.0, 440.0] {
+            for _ in 0..200 {
+                layers.memory.add(f, -20.0, 1.0, 1.0, 0.05);
+            }
+        }
+        let s = PartialsOverlaySettings { enabled: true, view: 1, ..Default::default() };
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let frame = |layers: &mut NotesLayers| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_partial_overlay(
+                    &painter, rect(), &empty.0, &empty.1, &calm.0, &calm.1, layers, None, &s, DB_MIN, DB_MAX,
+                );
+            });
+            let b = &layers.bar_scratch;
+            (b.capacity(), b.as_ptr(), b.iter().map(|x| (x.midi, x.x, x.y_centre, x.half_len)).collect::<Vec<_>>())
+        };
+        let first = frame(&mut layers);
+        let second = frame(&mut layers);
+        assert_eq!(first.2.len(), 3);
+        assert_eq!((first.0, first.1), (second.0, second.1), "no reallocation between frames");
+        assert!(first.0 >= 120);
+        assert_eq!(first.2, second.2, "same bars when nothing changed");
     }
 }

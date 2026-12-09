@@ -1066,7 +1066,8 @@ pub fn hit_test_note(cursor: Pos2, markers: &[(Pos2, CompactNote)], radius: f32)
 /// Partials: the trail strip (bottom `PARTIAL_TRAIL_FRAC` of `rect`) and one outline marker per
 /// drawn (Calm-filtered, possibly held and fading) track of `markers`. Notes: the note trail,
 /// one outline per drawn note and a dot per member partial of each live note (§10.8), over the
-/// aurora bars of the pitch memory in `layers` (when `settings.show_bars`). `cursor` is the
+/// aurora bars of the pitch memory in `layers` (when `settings.show_bars`; `layers.bar_scratch` is
+/// the reusable bar buffer). `cursor` is the
 /// pointer position (for the hover highlight of later layers). Draws no background, border or
 /// axis. UI spec §10.1-§10.3, §10.8.
 ///
@@ -1078,7 +1079,7 @@ pub fn paint_partial_overlay(
     markers: &CalmMarkers,
     note_trail: &NoteTrail,
     note_calm: &CalmMarkers,
-    layers: &NotesLayers,
+    layers: &mut NotesLayers,
     cursor: Option<Pos2>,
     settings: &PartialsOverlaySettings,
     db_min: f32,
@@ -1389,7 +1390,7 @@ fn paint_notes_view(
     rect: Rect,
     trail: &NoteTrail,
     calm: &CalmMarkers,
-    layers: &NotesLayers,
+    layers: &mut NotesLayers,
     _cursor: Option<Pos2>,
     settings: &PartialsOverlaySettings,
     db_min: f32,
@@ -1399,9 +1400,9 @@ fn paint_notes_view(
     let hue = settings.hue();
     // Bars first: under the trail, the member dots and the outlines. The one call site.
     if settings.show_bars {
-        let mut bars = Vec::with_capacity(MEMORY_BINS);
-        collect_aurora_bars(rect, &layers.memory, calm, db_min, db_max, scale, &mut bars);
-        paint_aurora_bars(painter, &bars, rect, db_min, db_max, scale, None);
+        let NotesLayers { memory, bar_scratch, .. } = layers;
+        collect_aurora_bars(rect, memory, calm, db_min, db_max, scale, bar_scratch);
+        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, None);
     }
     let prim = collect_note_primitives(rect, trail, calm, db_min, db_max, scale);
     let style = TrailStyle::new(rect, scale);
@@ -1636,6 +1637,9 @@ pub struct NotesLayers {
     pub key: Option<KeyGuess>,
     /// The shown (stabilised) chord readings.
     pub chord: ChordReadings,
+    /// Reusable bar buffer of the Notes view paint (capacity `MEMORY_BINS`, so no per-frame
+    /// allocation); cleared and refilled by `collect_aurora_bars`.
+    pub bar_scratch: Vec<AuroraBar>,
 }
 
 impl Default for NotesLayers {
@@ -1651,6 +1655,7 @@ impl NotesLayers {
             stabilizer: ChordStabilizer::new(),
             key: None,
             chord: ChordReadings::default(),
+            bar_scratch: Vec::with_capacity(MEMORY_BINS),
         }
     }
 
