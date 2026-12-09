@@ -215,6 +215,12 @@ impl PartialTrackerBank {
         self.note_cfg = cfg;
     }
 
+    /// Applies the live (dev) note tolerance, in cents, to the note config: clamped to 10..=60
+    /// (NaN gives the default 30). Call once per block. Never allocates.
+    pub fn set_note_tol_cents(&mut self, raw: f32) {
+        self.note_cfg.tol_cents = super::note_tol_from_live(raw);
+    }
+
     /// Runs main-input tracker `ch` (clamped to 0..=1) on one dry half-spectrum.
     pub fn process_main(
         &mut self,

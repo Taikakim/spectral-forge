@@ -613,6 +613,7 @@ impl Pipeline {
             shared.overlay_source.load(std::sync::atomic::Ordering::Relaxed),
         );
         self.tracker_cfg = shared.tracker_config();
+        self.partial_bank.set_note_tol_cents(shared.notes_tol_cents.load());
 
         // Partial tracker gate: slot specs or an open overlay demand partials. Computed
         // before the sidechain pass because the sidechain trackers run inside it.

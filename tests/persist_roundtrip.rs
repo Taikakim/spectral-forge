@@ -98,6 +98,8 @@ fn partials_overlay_survives_save_load() {
         calm_div: 16,
         matcher: 1,
         pruning: 1,
+        view: 1,
+        note_tol_cents: 42.0,
     };
     *p1.partials_overlay.lock() = s;
     let serialized = p1.serialize_fields();
@@ -131,4 +133,33 @@ fn partials_overlay_missing_key_or_fields_load_defaults() {
     p3.deserialize_fields(&serialized);
     let got = *p3.partials_overlay.lock();
     assert_eq!((got.matcher, got.pruning), (1, 1));
+}
+
+#[test]
+fn view_persists() {
+    use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
+    // Defaults: Partials view, 30 c note tolerance.
+    let d = PartialsOverlaySettings::default();
+    assert_eq!((d.view, d.note_tol_cents), (0, 30.0));
+    // Roundtrip of the Notes view and a tolerance.
+    let p1 = SpectralForgeParams::default();
+    let s = PartialsOverlaySettings { enabled: true, view: 1, note_tol_cents: 22.0, ..Default::default() };
+    *p1.partials_overlay.lock() = s;
+    let serialized = p1.serialize_fields();
+    let p2 = SpectralForgeParams::default();
+    p2.deserialize_fields(&serialized);
+    let got = *p2.partials_overlay.lock();
+    assert_eq!((got.view, got.note_tol_cents), (1, 22.0));
+    // An old save without the new fields loads Partials and 30 c.
+    let mut old = serialized.clone();
+    old.insert("partials_overlay".into(), r#"{"enabled":true,"matcher":1}"#.into());
+    let p3 = SpectralForgeParams::default();
+    p3.deserialize_fields(&old);
+    let got = *p3.partials_overlay.lock();
+    assert!(got.enabled);
+    assert_eq!((got.view, got.note_tol_cents, got.matcher), (0, 30.0, 1));
+    // A corrupt view loads as Partials.
+    old.insert("partials_overlay".into(), r#"{"view":7}"#.into());
+    p3.deserialize_fields(&old);
+    assert_eq!(p3.partials_overlay.lock().view, 0);
 }

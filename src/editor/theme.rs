@@ -248,6 +248,10 @@ pub const PARTIAL_ALPHA:         f32 = 0.55;
 pub const PARTIAL_DASH_ON_PX:    f32 = 4.0;
 /// Coasting gap length, px. UI spec §10.2 / §10.6.
 pub const PARTIAL_DASH_OFF_PX:   f32 = 3.0;
+/// Notes view: note outline marker radius, px. UI spec §10.8 / §10.6.
+pub const PARTIAL_NOTE_MARKER_RADIUS: f32 = 5.0;
+/// Notes view: filled member-partial dot radius, px. UI spec §10.8 / §10.6.
+pub const PARTIAL_MEMBER_DOT_RADIUS: f32 = 1.5;
 /// Marker hover radius, px. UI spec §10.4 / §10.6.
 pub const PARTIAL_HIT_RADIUS:    f32 = 10.0;
 /// Calm filter: cutoff of the derivative low-pass in the 1-euro filter, Hz. UI spec §10.1 / §10.6.

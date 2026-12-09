@@ -346,6 +346,12 @@ pub fn overlay_alive(last_seen: u64, now: u64, samples_since_change: u64, sr: f3
     now != last_seen || (samples_since_change as f64) < OVERLAY_HEARTBEAT_TIMEOUT_S as f64 * sr as f64
 }
 
+/// The live note-matching tolerance in cents from the raw GUI value: clamped to the dev range
+/// 10..=60; NaN falls back to the `NoteConfig` default (30). Wait-free.
+pub fn note_tol_from_live(raw: f32) -> f32 {
+    if raw.is_nan() { 30.0 } else { raw.clamp(10.0, 60.0) }
+}
+
 /// Builds the live `TrackerConfig` from raw GUI values, clamping each to its dev range.
 /// `matcher` 0 = Greedy, 1 = Hungarian; `pruning` 0 = Threshold, 1 = Masking; any other value
 /// maps to the default (Greedy / Threshold). Other fields keep their defaults. NaN inputs fall

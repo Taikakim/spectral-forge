@@ -16,8 +16,8 @@ use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::MAX_NOTES;
 use crate::dsp::partial_tracker::{
-    CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
-    TrackerConfig, MAX_TRACKS,
+    note_tol_from_live, CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource,
+    PartialState, TrackerConfig, MAX_TRACKS,
 };
 use crate::params::StereoLink;
 
@@ -51,6 +51,17 @@ pub struct PartialsOverlaySettings {
     /// Pruning rule: 0 = Level (threshold), 1 = Mask (Bark signal-to-mask). A missing field
     /// loads as 0.
     pub pruning: u8,
+    /// Overlay view: 0 = Partials, 1 = Notes. Any other saved value loads as 0.
+    #[serde(deserialize_with = "view_from_saved")]
+    pub view: u8,
+    /// Notes view `Note tol`: how close (cents) a partial must be to a harmonic of a note's
+    /// f0 to count as a member. 10..=60, default 30. A missing field loads as 30.
+    pub note_tol_cents: f32,
+}
+
+/// Serde helper: a saved `view` other than 0 / 1 loads as 0 (Partials).
+fn view_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok((u8::deserialize(d)? == 1) as u8)
 }
 
 impl Default for PartialsOverlaySettings {
@@ -67,6 +78,8 @@ impl Default for PartialsOverlaySettings {
             calm_div: 32,
             matcher: d.matcher as u8,
             pruning: d.pruning as u8,
+            view: 0,
+            note_tol_cents: crate::dsp::note_tracker::NoteConfig::default().tol_cents,
         }
     }
 }
@@ -157,6 +170,9 @@ pub trait TrailFrame: Copy {
     fn entry(&self, i: usize) -> (u32, PartialState);
     /// Index of the entry with this id (entries are sorted by id after `normalise`).
     fn find_id(&self, id: u32) -> Option<usize>;
+    /// Entry `i < entries()` as a partial-shaped point: id, state and the plotted frequency and
+    /// level (a partial's own, or a note's f0 and level), so the trail code is shared.
+    fn point(&self, i: usize) -> CompactPartial;
 }
 
 impl TrailFrame for OverlayFrame {
@@ -184,6 +200,9 @@ impl TrailFrame for OverlayFrame {
     fn find_id(&self, id: u32) -> Option<usize> {
         self.tracks[..self.entries()].binary_search_by_key(&id, |p| p.id).ok()
     }
+    fn point(&self, i: usize) -> CompactPartial {
+        self.tracks[i]
+    }
 }
 
 impl TrailFrame for OverlayNoteFrame {
@@ -210,6 +229,10 @@ impl TrailFrame for OverlayNoteFrame {
     }
     fn find_id(&self, id: u32) -> Option<usize> {
         self.notes[..self.entries()].binary_search_by_key(&id, |p| p.id).ok()
+    }
+    fn point(&self, i: usize) -> CompactPartial {
+        let n = &self.notes[i];
+        CompactPartial { id: n.id, freq_hz: n.f0_hz, amp_db: n.level_db, state: n.state }
     }
 }
 
@@ -442,11 +465,18 @@ pub fn freq_to_x(freq_hz: f32, rect: Rect, axis_max_hz: f32) -> Option<f32> {
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 fn marker_pos(p: &CompactPartial, rect: Rect, inner: Rect, axis_max: f32, db_min: f32, db_max: f32) -> Option<Pos2> {
-    if !(p.amp_db >= db_min) {
+    point_pos(p.freq_hz, p.amp_db, rect, inner, axis_max, db_min, db_max)
+}
+
+/// `marker_pos` for a bare (frequency, level): a note's f0 / level or a member partial.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn point_pos(freq_hz: f32, level_db: f32, rect: Rect, inner: Rect, axis_max: f32, db_min: f32, db_max: f32) -> Option<Pos2> {
+    if !(level_db >= db_min) {
         return None;
     }
-    let x = freq_to_x(p.freq_hz, rect, axis_max)?;
-    Some(pos2(x, db_y(p.amp_db, db_min, db_max, inner)))
+    let x = freq_to_x(freq_hz, rect, axis_max)?;
+    Some(pos2(x, db_y(level_db, db_min, db_max, inner)))
 }
 
 /// Fills `out` (cleared first, capacity reused) with the drawn markers of `markers`
@@ -487,10 +517,13 @@ pub struct DrawnMarker {
 /// confidence, harmonic count and member partials of the newest hop) with `f0_hz` and
 /// `level_db` replaced by the smoothed values, and an opacity (1 while live or held, then
 /// fading to 0). Members are NOT smoothed or held: for a held note they are the last seen.
+/// `live` is true while the note is in the newest frame, false once it is only held / fading
+/// (its members are then stale and must not be drawn).
 #[derive(Clone, Copy, Debug)]
 pub struct DrawnNote {
     pub note: CompactNote,
     pub alpha: f32,
+    pub live: bool,
 }
 
 /// The tracker's base threshold for a frame: the loudest partial's level plus
@@ -731,14 +764,15 @@ impl<T: Copy> CalmCore<T> {
         std::mem::swap(&mut self.live, &mut self.next);
     }
 
-    /// The entries to draw with their alpha: live ones with enough evidence (alpha 1), then
-    /// held ones (alpha 1 while `held < calm`, then fading linearly to 0 over another `calm`).
-    fn visible(&self) -> impl Iterator<Item = (&CalmEntry<T>, f32)> + '_ {
+    /// The entries to draw with their alpha and whether they are live (in the newest frame):
+    /// live ones with enough evidence (alpha 1), then held ones (alpha 1 while `held < calm`,
+    /// then fading linearly to 0 over another `calm`).
+    fn visible(&self) -> impl Iterator<Item = (&CalmEntry<T>, f32, bool)> + '_ {
         let calm_s = self.calm_s;
-        let live = self.live.iter().filter(|e| e.drawn).map(|e| (e, 1.0));
+        let live = self.live.iter().filter(|e| e.drawn).map(|e| (e, 1.0, true));
         let held = self.held.iter().filter_map(move |e| {
             let alpha = if e.held_s < calm_s { 1.0 } else { 1.0 - (e.held_s - calm_s) / calm_s };
-            (alpha > 0.0).then(|| (e, alpha.min(1.0)))
+            (alpha > 0.0).then(|| (e, alpha.min(1.0), false))
         });
         live.chain(held)
     }
@@ -808,7 +842,7 @@ impl CalmMarkers {
     /// The markers to draw: live ones with enough evidence (alpha 1), then held ones
     /// (alpha 1 while `held < calm`, then fading linearly to 0 over another `calm`).
     pub fn visible(&self) -> impl Iterator<Item = DrawnMarker> + '_ {
-        self.partials.visible().map(|(e, alpha)| DrawnMarker {
+        self.partials.visible().map(|(e, alpha, _)| DrawnMarker {
             partial: CompactPartial { freq_hz: e.x[0].exp2(), amp_db: e.x[1], ..e.item },
             alpha,
         })
@@ -816,9 +850,10 @@ impl CalmMarkers {
 
     /// `visible` for notes fed with `push_notes`.
     pub fn visible_notes(&self) -> impl Iterator<Item = DrawnNote> + '_ {
-        self.notes.visible().map(|(e, alpha)| DrawnNote {
+        self.notes.visible().map(|(e, alpha, live)| DrawnNote {
             note: CompactNote { f0_hz: e.x[0].exp2(), level_db: e.x[1], ..e.item },
             alpha,
+            live,
         })
     }
 }
@@ -831,22 +866,46 @@ const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#",
 /// `"{freq:.1} Hz · {note}{oct} {cents:+} c · {amp:.1} dBFS · id {id} · {state}"`, nearest
 /// equal-tempered semitone with sharps, A4 = 440 Hz, ASCII minus signs.
 pub fn format_partial_hover(p: &CompactPartial) -> String {
-    let pitch = if p.freq_hz.is_finite() && p.freq_hz > 0.0 {
-        let midi = 69.0 + 12.0 * (p.freq_hz as f64 / 440.0).log2();
+    format!("{:.1} Hz · {} · {:.1} dBFS · id {} · {}", p.freq_hz, pitch_text(p.freq_hz), p.amp_db, p.id, state_text(p.state))
+}
+
+/// One-line note hover text (UI spec §10.8):
+/// `"{note}{oct} {cents:+} c · {f0:.1} Hz · {level:.1} dBFS · {n} harmonics · id {id} · {state}"`.
+/// Note name, octave and cents come from the same helper as the partial hover; `n` is the
+/// note's harmonic count.
+pub fn format_note_hover(n: &CompactNote) -> String {
+    format!(
+        "{} · {:.1} Hz · {:.1} dBFS · {} harmonics · id {} · {}",
+        pitch_text(n.f0_hz),
+        n.f0_hz,
+        n.level_db,
+        n.harmonic_count,
+        n.id,
+        state_text(n.state)
+    )
+}
+
+/// `"{note}{oct} {cents:+} c"` for the nearest equal-tempered semitone (sharps, A4 = 440 Hz,
+/// scientific octave numbering, ASCII minus); `"- c"` for a non-positive or non-finite frequency.
+fn pitch_text(freq_hz: f32) -> String {
+    if freq_hz.is_finite() && freq_hz > 0.0 {
+        let midi = 69.0 + 12.0 * (freq_hz as f64 / 440.0).log2();
         let n = midi.round();
         let cents = ((midi - n) * 100.0).round() as i32;
         let ni = n as i64;
         format!("{}{} {:+} c", NOTE_NAMES[ni.rem_euclid(12) as usize], ni.div_euclid(12) - 1, cents)
     } else {
         "- c".to_string()
-    };
-    let state = match p.state {
+    }
+}
+
+fn state_text(state: PartialState) -> &'static str {
+    match state {
         PartialState::Born => "born",
         PartialState::Active => "active",
         PartialState::Coasting => "coasting",
         PartialState::Dying => "dying",
-    };
-    format!("{:.1} Hz · {} · {:.1} dBFS · id {} · {}", p.freq_hz, pitch, p.amp_db, p.id, state)
+    }
 }
 
 /// Nearest marker within `radius` of `cursor`, if any. UI spec §10.4.
@@ -864,14 +923,78 @@ pub fn hit_test_marker(cursor: Pos2, markers: &[(Pos2, CompactPartial)], radius:
     best.map(|(_, p)| p)
 }
 
+/// Fills `out` (cleared first) with the drawn notes of `calm` (held and fading ones included)
+/// whose outline position (f0, level) lands on the axes: the Notes view's hover targets.
+/// UI spec §10.8.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_note_markers(
+    rect: Rect,
+    calm: &CalmMarkers,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+    out: &mut Vec<(Pos2, CompactNote)>,
+) {
+    out.clear();
+    let Some(sr) = calm.sample_rate() else { return };
+    let inner = db_inner_rect(rect, scale);
+    let axis_max = axis_max_hz(sr);
+    for d in calm.visible_notes() {
+        if let Some(pos) = point_pos(d.note.f0_hz, d.note.level_db, rect, inner, axis_max, db_min, db_max) {
+            out.push((pos, d.note));
+        }
+    }
+}
+
+/// Nearest note marker within `radius` of `cursor`, if any. UI spec §10.8.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn hit_test_note(cursor: Pos2, markers: &[(Pos2, CompactNote)], radius: f32) -> Option<CompactNote> {
+    let r2 = radius * radius;
+    let mut best: Option<(f32, CompactNote)> = None;
+    for (pos, n) in markers {
+        let d2 = (*pos - cursor).length_sq();
+        if d2 <= r2 && best.map_or(true, |(bd, _)| d2 < bd) {
+            best = Some((d2, *n));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
 // ─── Painting ────────────────────────────────────────────────────────────────
 
-/// Paints the trail strip (bottom `PARTIAL_TRAIL_FRAC` of `rect`) and one outline marker
-/// per drawn (Calm-filtered, possibly held and fading) track of `markers`. Draws no
-/// background, border or axis. UI spec §10.1–§10.3.
+/// Paints the overlay for `settings.view`: Partials (0) or Notes (1). The other view's buffers
+/// are never drawn, so a stale partial buffer cannot show in the Notes view or the reverse.
+///
+/// Partials: the trail strip (bottom `PARTIAL_TRAIL_FRAC` of `rect`) and one outline marker per
+/// drawn (Calm-filtered, possibly held and fading) track of `markers`. Notes: the note trail,
+/// one outline per drawn note and a dot per member partial of each live note (§10.8). Draws no
+/// background, border or axis. UI spec §10.1-§10.3, §10.8.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 pub fn paint_partial_overlay(
+    painter: &Painter,
+    rect: Rect,
+    trail: &TrailHistory,
+    markers: &CalmMarkers,
+    note_trail: &NoteTrail,
+    note_calm: &CalmMarkers,
+    settings: &PartialsOverlaySettings,
+    db_min: f32,
+    db_max: f32,
+) {
+    if settings.view == 1 {
+        paint_notes_view(painter, rect, note_trail, note_calm, settings, db_min, db_max);
+    } else {
+        paint_partials_view(painter, rect, trail, markers, settings, db_min, db_max);
+    }
+}
+
+/// The Partials view: trail strip and Calm-filtered outline markers. UI spec §10.1-§10.3.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_partials_view(
     painter: &Painter,
     rect: Rect,
     trail: &TrailHistory,
@@ -903,6 +1026,121 @@ pub fn paint_partial_overlay(
             .unwrap_or(1.0);
         let col = partial_color(p.amp_db, db_min, db_max, hue.hue(p.id, p.freq_hz), ramp * m.alpha);
         painter.circle_stroke(pos, radius, Stroke::new(width, col));
+    }
+}
+
+/// A note outline of the Notes view: position (f0, level), the drawn note (smoothed f0 and
+/// level), the final alpha (Born / Dying ramp of the newest hop times the Calm alpha) and
+/// whether the note is in the newest frame.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteOutline {
+    pub pos: Pos2,
+    pub note: CompactNote,
+    pub alpha: f32,
+    pub live: bool,
+}
+
+/// A member-partial dot of a live note: its position (member frequency, member level) and the
+/// owning note's id, drawn f0 and level (for the note's colour) and final alpha.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteDot {
+    pub pos: Pos2,
+    pub id: u32,
+    pub f0_hz: f32,
+    pub level_db: f32,
+    pub alpha: f32,
+}
+
+/// Everything the Notes view draws, as data: note outlines, member dots and trail segments
+/// (one line per note id at f0). There is nothing else: non-member partials are not in it.
+#[derive(Clone, Debug, Default)]
+pub struct NotePrimitives {
+    pub outlines: Vec<NoteOutline>,
+    pub dots: Vec<NoteDot>,
+    pub trail: Vec<TrailSegment>,
+}
+
+/// Collects the Notes view primitives (UI spec §10.8) for the note trail and Calm state.
+///
+/// An outline per drawn (Calm-filtered, held and fading included) note at (f0, level), under
+/// the §10.1 omit rules (off-axis or below `db_min` is omitted). A dot per member partial at
+/// its own (frequency, level), skipping absent members (`NOTE_MEMBER_ABSENT`: frequency <= 0
+/// or level <= -199 dBFS) and off-axis ones, for LIVE notes only: a held note keeps the member
+/// data of its last frame, which is stale, so only its fading outline is drawn. The trail is
+/// `trail_segments` over the note trail, decimated to one physical pixel.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn collect_note_primitives(
+    rect: Rect,
+    trail: &NoteTrail,
+    calm: &CalmMarkers,
+    db_min: f32,
+    db_max: f32,
+    scale: f32,
+) -> NotePrimitives {
+    let mut out = NotePrimitives::default();
+    trail_segments(trail, rect, db_min, 1.0 / scale.max(1e-3), |seg| out.trail.push(seg));
+    let (Some(hop), Some(sr)) = (calm.hop(), calm.sample_rate()) else { return out };
+    let inner = db_inner_rect(rect, scale);
+    let axis_max = axis_max_hz(sr);
+    let newest = trail
+        .latest()
+        .filter(|l| l.hop == hop && l.sample_rate == sr)
+        .map(|_| trail.slot(trail.len - 1));
+    for d in calm.visible_notes() {
+        let n = d.note;
+        let ramp = newest
+            .and_then(|s| trail.find(s, n.id).map(|i| point_alpha(n.state, trail.runs[s][i])))
+            .unwrap_or(1.0);
+        let alpha = ramp * d.alpha;
+        if let Some(pos) = point_pos(n.f0_hz, n.level_db, rect, inner, axis_max, db_min, db_max) {
+            out.outlines.push(NoteOutline { pos, note: n, alpha, live: d.live });
+        }
+        if !d.live {
+            continue;
+        }
+        for &(freq, amp_db) in n.members.iter() {
+            if !(freq > 0.0 && amp_db > -199.0) {
+                continue;
+            }
+            if let Some(pos) = point_pos(freq, amp_db, rect, inner, axis_max, db_min, db_max) {
+                out.dots.push(NoteDot { pos, id: n.id, f0_hz: n.f0_hz, level_db: n.level_db, alpha });
+            }
+        }
+    }
+    out
+}
+
+/// The Notes view (UI spec §10.8): the note trail, member dots, then note outlines, all in the
+/// note's colour (hue by note id or by f0 pitch class, lightness / chroma from the note's level).
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_notes_view(
+    painter: &Painter,
+    rect: Rect,
+    trail: &NoteTrail,
+    calm: &CalmMarkers,
+    settings: &PartialsOverlaySettings,
+    db_min: f32,
+    db_max: f32,
+) {
+    let scale = painter.ctx().pixels_per_point();
+    let hue = settings.hue();
+    let prim = collect_note_primitives(rect, trail, calm, db_min, db_max, scale);
+    let style = TrailStyle::new(rect, scale);
+    for seg in &prim.trail {
+        paint_trail_segment(painter, seg, hue, db_min, db_max, &style);
+    }
+    let dot_r = th::scaled(th::PARTIAL_MEMBER_DOT_RADIUS, scale);
+    for d in &prim.dots {
+        let col = partial_color(d.level_db, db_min, db_max, hue.hue(d.id, d.f0_hz), d.alpha);
+        painter.circle_filled(d.pos, dot_r, col);
+    }
+    let radius = th::scaled(th::PARTIAL_NOTE_MARKER_RADIUS, scale);
+    for o in &prim.outlines {
+        let n = &o.note;
+        let col = partial_color(n.level_db, db_min, db_max, hue.hue(n.id, n.f0_hz), o.alpha);
+        painter.circle_stroke(o.pos, radius, Stroke::new(style.width, col));
     }
 }
 
@@ -940,44 +1178,46 @@ struct TrailPath {
 /// flushed when it ends. Never allocates beyond two `MAX_TRACKS` scratch vectors.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
-pub fn trail_segments(
-    trail: &TrailHistory,
+pub fn trail_segments<F: TrailFrame, const N: usize>(
+    trail: &TrailRing<F, N>,
     rect: Rect,
     db_min: f32,
     min_dy: f32,
     mut emit: impl FnMut(TrailSegment),
 ) {
     let Some(latest) = trail.latest() else { return };
+    let (latest_hop, latest_sr) = (latest.hop(), latest.sample_rate());
     let span = trail.span_s.max(1e-3);
     let strip_h = rect.height() * th::PARTIAL_TRAIL_FRAC;
     let strip_top = rect.bottom() - strip_h;
-    let axis_max = axis_max_hz(latest.sample_rate);
-    let y_of = |f: &OverlayFrame| strip_top + age_s(f, latest.hop) / span * strip_h;
+    let axis_max = axis_max_hz(latest_sr);
+    let y_of = |f: &F| strip_top + age_s(f, latest_hop) / span * strip_h;
 
     fn flush(p: TrailPath, emit: &mut impl FnMut(TrailSegment)) {
         if let Some((pt, a, cp)) = p.pend {
             emit(TrailSegment { p0: p.last, p1: pt, alpha: 0.5 * (p.last_alpha + a), partial: cp });
         }
     }
-    let mut cur: Vec<TrailPath> = Vec::with_capacity(MAX_TRACKS);
-    let mut next: Vec<TrailPath> = Vec::with_capacity(MAX_TRACKS);
+    let mut cur: Vec<TrailPath> = Vec::with_capacity(N);
+    let mut next: Vec<TrailPath> = Vec::with_capacity(N);
     let mut prev_hop: Option<u64> = None;
 
     for i in 0..trail.len {
         let s = trail.slot(i);
         let f = &trail.frames[s];
-        if age_s(f, latest.hop) > span {
+        if age_s(f, latest_hop) > span {
             continue;
         }
         let y = y_of(f);
-        if prev_hop.map_or(true, |h| f.hop != h + 1) {
+        if prev_hop.map_or(true, |h| f.hop() != h + 1) {
             for p in cur.drain(..) {
                 flush(p, &mut emit);
             }
         }
         next.clear();
         let mut j = 0;
-        for (k, p) in f.tracks[..f.count as usize].iter().enumerate() {
+        for k in 0..f.entries() {
+            let p = &f.point(k);
             while j < cur.len() && cur[j].id < p.id {
                 flush(cur[j], &mut emit);
                 j += 1;
@@ -1016,10 +1256,43 @@ pub fn trail_segments(
             j += 1;
         }
         std::mem::swap(&mut cur, &mut next);
-        prev_hop = Some(f.hop);
+        prev_hop = Some(f.hop());
     }
     for p in cur.drain(..) {
         flush(p, &mut emit);
+    }
+}
+
+/// Stroke geometry shared by the partial and the note trail (UI spec §10.2, §10.6).
+struct TrailStyle {
+    strip_top: f32,
+    width: f32,
+    dash_on: f32,
+    dash_off: f32,
+}
+
+impl TrailStyle {
+    fn new(rect: Rect, scale: f32) -> Self {
+        Self {
+            strip_top: rect.bottom() - rect.height() * th::PARTIAL_TRAIL_FRAC,
+            width: th::scaled_stroke(th::PARTIAL_LINE_WIDTH, scale),
+            dash_on: th::scaled(th::PARTIAL_DASH_ON_PX, scale),
+            dash_off: th::scaled(th::PARTIAL_DASH_OFF_PX, scale),
+        }
+    }
+}
+
+/// Paints one trail segment: Active solid, Coasting dashed, alpha from the segment. UI spec §10.2.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+fn paint_trail_segment(painter: &Painter, seg: &TrailSegment, hue: HueMode, db_min: f32, db_max: f32, st: &TrailStyle) {
+    let p = seg.partial;
+    let col = partial_color(p.amp_db, db_min, db_max, hue.hue(p.id, p.freq_hz), seg.alpha);
+    let stroke = Stroke::new(st.width, col);
+    if p.state == PartialState::Coasting {
+        paint_dashed_segment(painter, seg.p0, seg.p1, st.strip_top, st.dash_on, st.dash_off, stroke);
+    } else {
+        painter.line_segment([seg.p0, seg.p1], stroke);
     }
 }
 
@@ -1036,22 +1309,10 @@ fn paint_trail(
     db_max: f32,
     scale: f32,
 ) {
-    let strip_top = rect.bottom() - rect.height() * th::PARTIAL_TRAIL_FRAC;
-    let width = th::scaled_stroke(th::PARTIAL_LINE_WIDTH, scale);
-    let dash_on = th::scaled(th::PARTIAL_DASH_ON_PX, scale);
-    let dash_off = th::scaled(th::PARTIAL_DASH_OFF_PX, scale);
+    let style = TrailStyle::new(rect, scale);
     // One physical pixel, in points.
     let min_dy = 1.0 / scale.max(1e-3);
-    trail_segments(trail, rect, db_min, min_dy, |seg| {
-        let p = seg.partial;
-        let col = partial_color(p.amp_db, db_min, db_max, hue.hue(p.id, p.freq_hz), seg.alpha);
-        let stroke = Stroke::new(width, col);
-        if p.state == PartialState::Coasting {
-            paint_dashed_segment(painter, seg.p0, seg.p1, strip_top, dash_on, dash_off, stroke);
-        } else {
-            painter.line_segment([seg.p0, seg.p1], stroke);
-        }
-    });
+    trail_segments(trail, rect, db_min, min_dy, |seg| paint_trail_segment(painter, &seg, hue, db_min, db_max, &style));
 }
 
 /// Dashes a trail segment with an `on`/`off` pattern anchored at `origin_y` and measured
@@ -1098,6 +1359,8 @@ pub struct OverlayGui {
     /// item kind coming off the ring). Task 15 draws them.
     pub note_trail: NoteTrail,
     pub note_calm: CalmMarkers,
+    /// Reusable hover targets of the Notes view.
+    note_markers: Vec<(Pos2, CompactNote)>,
     /// Kind of the last item kept from the ring: 0 = partial frame, 1 = note frame.
     last_kind: Option<u8>,
     markers: Vec<(Pos2, CompactPartial)>,
@@ -1107,8 +1370,9 @@ pub struct OverlayGui {
     just_opened: bool,
     /// (source, sidechain mode for SC sources, stereo mode): a change clears the trail.
     last_key: Option<(u8, u8, u8)>,
-    last_tune: Option<(u32, u32, u32, u8, u8, u8)>,
+    last_tune: Option<(u32, u32, u32, u8, u8, u8, u32)>,
     last_source: Option<u8>,
+    last_view: Option<u8>,
     tune_open: bool,
     row_rect: Option<Rect>,
     tune_rect: Option<Rect>,
@@ -1127,6 +1391,7 @@ impl OverlayGui {
             calm: CalmMarkers::new(),
             note_trail: NoteTrail::new(),
             note_calm: CalmMarkers::new(),
+            note_markers: Vec::with_capacity(MAX_NOTES),
             last_kind: None,
             markers: Vec::with_capacity(MAX_TRACKS),
             host_bpm: 0.0,
@@ -1135,6 +1400,7 @@ impl OverlayGui {
             last_key: None,
             last_tune: None,
             last_source: None,
+            last_view: None,
             tune_open: false,
             row_rect: None,
             tune_rect: None,
@@ -1147,6 +1413,7 @@ impl OverlayGui {
         self.just_opened = true;
         self.last_tune = None;
         self.last_source = None;
+        self.last_view = None;
         self.tune_open = false;
     }
 
@@ -1163,10 +1430,20 @@ impl OverlayGui {
         s.sc_mode = (s.sc_mode == 1) as u8;
         s.matcher = (s.matcher == 1) as u8;
         s.pruning = (s.pruning == 1) as u8;
+        s.view = (s.view == 1) as u8;
+        s.note_tol_cents = note_tol_from_live(s.note_tol_cents);
         self.host_bpm = h.host_bpm.load();
         let src = effective_source(s.source, s.sc_mode);
         s.source = src as u8;
-        let tune = (s.rel_threshold_db.to_bits(), s.gate_rel.to_bits(), s.coast_hops, s.sc_mode, s.matcher, s.pruning);
+        let tune = (
+            s.rel_threshold_db.to_bits(),
+            s.gate_rel.to_bits(),
+            s.coast_hops,
+            s.sc_mode,
+            s.matcher,
+            s.pruning,
+            s.note_tol_cents.to_bits(),
+        );
         if self.last_tune != Some(tune) {
             h.tracker_rel_threshold_db.store(s.rel_threshold_db);
             h.tracker_gate_rel.store(s.gate_rel);
@@ -1174,7 +1451,12 @@ impl OverlayGui {
             h.tracker_sc_mode.store(s.sc_mode, Relaxed);
             h.tracker_matcher.store(s.matcher, Relaxed);
             h.tracker_pruning.store(s.pruning, Relaxed);
+            h.notes_tol_cents.store(s.note_tol_cents);
             self.last_tune = Some(tune);
+        }
+        if self.last_view != Some(s.view) {
+            h.overlay_view.store(s.view, Relaxed);
+            self.last_view = Some(s.view);
         }
         if self.last_source != Some(src as u8) {
             h.overlay_source.store(src as u8, Relaxed);
@@ -1240,11 +1522,44 @@ impl OverlayGui {
     ///
     /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
     pub fn hovered_marker(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32) -> Option<CompactPartial> {
-        if self.row_rect.is_some_and(|r| r.contains(cursor)) || self.tune_rect.is_some_and(|r| r.contains(cursor)) {
+        if self.over_controls(cursor) {
             return None;
         }
         collect_markers(rect, &self.calm, db_min, db_max, scale, &mut self.markers);
         hit_test_marker(cursor, &self.markers, th::scaled(th::PARTIAL_HIT_RADIUS, scale))
+    }
+
+    /// The note under `cursor` in the Notes view: the nearest drawn note marker (outline at
+    /// f0 / level, held and fading ones included) within `PARTIAL_HIT_RADIUS` (the larger of it
+    /// and the note marker radius), or `None` over the controls row / Tune panel. A note wins
+    /// over its own member dots, which are not hover targets. Same exclusions as
+    /// `hovered_marker` (the caller handles the curve_rect and node ones). UI spec §10.8.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn hovered_note(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32) -> Option<CompactNote> {
+        if self.over_controls(cursor) {
+            return None;
+        }
+        collect_note_markers(rect, &self.note_calm, db_min, db_max, scale, &mut self.note_markers);
+        let radius = th::PARTIAL_HIT_RADIUS.max(th::PARTIAL_NOTE_MARKER_RADIUS);
+        hit_test_note(cursor, &self.note_markers, th::scaled(radius, scale))
+    }
+
+    /// Hover text for `view` (0 = Partials, 1 = Notes): `format_partial_hover` of the marker
+    /// under the cursor, or `format_note_hover` of the note under it. UI spec §10.4, §10.8.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn hovered_text(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32, view: u8) -> Option<String> {
+        if view == 1 {
+            self.hovered_note(rect, cursor, db_min, db_max, scale).map(|n| format_note_hover(&n))
+        } else {
+            self.hovered_marker(rect, cursor, db_min, db_max, scale).map(|p| format_partial_hover(&p))
+        }
+    }
+
+    /// True when `cursor` is inside the controls row or the open Tune panel.
+    fn over_controls(&self, cursor: Pos2) -> bool {
+        self.row_rect.is_some_and(|r| r.contains(cursor)) || self.tune_rect.is_some_and(|r| r.contains(cursor))
     }
 
     /// The controls row at the top-right inside `curve_rect` and, when open, the Tune panel
@@ -1272,6 +1587,13 @@ impl OverlayGui {
                 ui.style_mut().override_font_id = Some(font.clone());
                 ui.horizontal(|ui| {
                     if s.enabled {
+                        if bar_button(ui, "Partials", s.view == 0, scale).clicked() {
+                            s.view = 0;
+                        }
+                        if bar_button(ui, "Notes", s.view == 1, scale).clicked() {
+                            s.view = 1;
+                        }
+                        ui.separator();
                         if bar_button(ui, "ID", s.hue_mode == 0, scale).clicked() {
                             s.hue_mode = 0;
                         }
@@ -1385,6 +1707,14 @@ impl OverlayGui {
                                     s.pruning = 1;
                                 }
                             });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Note tol").color(th::LABEL_DIM));
+                            ui.add(
+                                egui::Slider::new(&mut s.note_tol_cents, 10.0..=60.0)
+                                    .step_by(1.0)
+                                    .custom_formatter(|v, _| format!("{:.0} c", v)),
+                            );
                             ui.end_row();
 
                             ui.label(egui::RichText::new("Calm").color(th::LABEL_DIM));

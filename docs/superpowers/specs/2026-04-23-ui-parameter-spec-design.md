@@ -629,6 +629,9 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
 
 - **Toggle** "Partials", always visible. Off by default.
 - **When on**, to its left:
+  - **View** `[Partials | Notes]`, left of Hue: which layer is drawn (§10.8). Partials is the
+    default. The audio side only produces the note layer while Notes is selected (or a slot needs
+    it).
   - **Hue** `[ID | Pitch]`.
   - **Source:** channel buttons follow the stereo mode. In Linked and Independent mode:
     `[Ch 1 | Ch 2]`. In Mid/Side mode: `[M | S]`. Then the sidechain button(s): in Mono sidechain
@@ -644,15 +647,19 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
     | SC mode | `[Mono | Stereo]` | Mono | buttons |
     | Matcher | `[Simple | Full]` | Simple | buttons (Simple = greedy, Full = Hungarian assignment) |
     | Pruning | `[Level | Mask]` | Level | buttons (Level = relative threshold, Mask = Bark signal-to-mask) |
+    | Note tol | 10 .. 60 cents | 30 | `{:.0} c` (slider; Notes view only in effect, §10.8) |
     | Calm | `1/128 1/64 1/32 1/16 1/8 1/4` | 1/32 | `calm_label` (`1/32`; ms at 120 BPM when the host gives no tempo) |
 
     These are dev controls, not automatable plugin params. They apply to every tracker (SC mode to
     the sidechain only) and take effect live. Matcher and Pruning are an A/B switch between the
-    stage-1 and stage-2 tracker algorithms; a saved value other than 0 / 1 loads as 0.
+    stage-1 and stage-2 tracker algorithms; a saved value other than 0 / 1 loads as 0. Note tol is
+    the tolerance of the note layer's harmonic matching (`NoteConfig.tol_cents`); the audio side
+    clamps it to 10..60 once per block.
 - **Interaction:** the row and the open Tune panel are the only interactive parts of the overlay.
   Inside their rects they take pointer priority over curve nodes.
-- **Persistence:** toggle, hue, source, and the Tune values are saved with the editor state
-  (`partials_overlay`), not as host parameters. The Tune panel's open/closed state is not saved.
+- **Persistence:** toggle, view, hue, source, and the Tune values are saved with the editor state
+  (`partials_overlay`), not as host parameters. A saved view other than 0 (Partials) / 1 (Notes)
+  loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c. The Tune panel's open/closed state is not saved.
   If a saved source is not offered in the current mode (for example `SC R` after switching to
   Mono), it falls back to the nearest button (`SC`).
 
@@ -669,6 +676,8 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_ALPHA` | 0.55 | overall opacity of overlay strokes |
 | `PARTIAL_DASH_ON_PX` / `PARTIAL_DASH_OFF_PX` | 4.0 / 3.0 px | Coasting dash pattern |
 | `PARTIAL_HIT_RADIUS` | 10.0 px | marker hover radius |
+| `PARTIAL_NOTE_MARKER_RADIUS` | 5.0 px | Notes view: note outline radius |
+| `PARTIAL_MEMBER_DOT_RADIUS` | 1.5 px | Notes view: filled member-partial dot radius |
 | `PARTIAL_CALM_BETA_OCT` | 8.0 | Calm 1-euro speed coefficient, `log2(freq_hz)` |
 | `PARTIAL_CALM_BETA_DB` | 0.05 | Calm 1-euro speed coefficient, `amp_db` |
 | `PARTIAL_CALM_DCUTOFF_HZ` | 1.0 Hz | Calm 1-euro derivative low-pass cutoff |
@@ -682,3 +691,50 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 
 Every function that paints or hit-tests the overlay carries the opening comment required by §5.
 Overlay mapping helpers must match `bin_x` for the same frequency (checked within 0.5 px by test).
+
+### 10.8 Notes view
+
+The Notes view is a second layer of the same overlay: a display of the note tracker's analysis
+(harmonic series of tracked partials, one note per series). It draws no note boxes, offers no
+editing, and never separates or resynthesises a note. Design:
+[`2026-12-09-tracker-stage2-calm-notes-design.md`](2026-12-09-tracker-stage2-calm-notes-design.md) §4.4.
+
+- **Switch:** `View [Partials | Notes]` in the controls row (§10.5), saved as `view`. The overlay
+  dispatches on it explicitly: in Notes view only note primitives are painted and hovered, so a
+  stale partial buffer is never drawn (and the reverse). Switching clears the partial and the note
+  trail and Calm (§10.2: nothing stale is drawn).
+- **Note outline:** one unfilled circle per drawn note at (`f0_hz`, `level_db`), radius
+  `theme::PARTIAL_NOTE_MARKER_RADIUS` via `scaled()`, stroke `theme::PARTIAL_LINE_WIDTH` via
+  `scaled_stroke()`. Position: the §10.1 mapping (x from f0 on the log axis, y from `level_db`
+  through `db_y` on the headroom-aware inner rect; omitted, not pinned, when f0 is off-axis or
+  `level_db` is below `db_min`).
+- **Member dots:** per live note, one filled dot of radius `theme::PARTIAL_MEMBER_DOT_RADIUS` per
+  member partial, at the member's own (frequency, level), in the note's colour. Absent members
+  (frequency <= 0 or level <= -199 dBFS) and members off the axes or below `db_min` are skipped.
+  A **held** note (Calm's hold and fade, no longer in the newest frame) keeps stale member data,
+  so it draws only its fading outline and no dots.
+- **Non-member partials are not drawn.** Neither are partial markers or the partial trail.
+- **Trail:** the §10.2 strip over the note trail, one polyline per note id at f0 (same style:
+  Active solid, Coasting dashed, Born / Dying alpha ramps, decimated to one physical pixel).
+- **Calm:** notes go through the same Calm filter as partial markers (§10.1), keyed by note id,
+  smoothing f0 and level: appear by evidence, glide, hold, fade, take-over. The outline's alpha is
+  the Born / Dying ramp of the newest hop times the Calm alpha, as for partial markers. Calm's
+  threshold for a note frame is taken from the loudest member level (the frame carries members
+  only).
+- **Colour:** §10.3, with the note as the subject. Lightness and chroma from the note's
+  `level_db`; hue *ID* from the note id, *Pitch* from the pitch class of f0. Outline, dots and
+  trail line of a note share the colour.
+- **Hover:** the §10.4 rules apply unchanged (cursor inside `curve_rect`, not over the controls
+  row or the open Tune panel, not over a node hit target, not while a node is dragged; nearest
+  wins; replaces the §3 tooltip; through `paint_hover_text_str`). The target is the note outline
+  (held and fading ones included) within `PARTIAL_HIT_RADIUS` (the larger of it and
+  `PARTIAL_NOTE_MARKER_RADIUS`) of its centre. Member dots are not targets, so a note wins over
+  its own dots. Text, one line:
+  `"{note}{oct} {cents:+} c · {f0:.1} Hz · {level:.1} dBFS · {n} harmonics · id {id} · {state}"`,
+  e.g. `A3 +0 c · 220.0 Hz · -12.0 dBFS · 8 harmonics · id 3 · active`. Note name, octave and cents
+  are those of §10.4 for f0; `f0` and `level` are the drawn (smoothed) values; `n` is the note's
+  harmonic count; id and state are the newest hop's. State is lowercase (`born`, `active`,
+  `coasting`, `dying`).
+- **Note tol:** the Tune row of §10.5 (10..60 c, default 30, `{:.0} c`).
+- **Cost:** while the overlay is closed or in Partials view the note layer does not run on the
+  audio side (unless a slot needs notes), and no note frames are sent.

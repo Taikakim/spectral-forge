@@ -20,7 +20,7 @@ pub use masking::{bark, mask_db, mask_power, MASK_NONE_DB};
 pub use matcher::{GreedyMatcher, NO_PEAK};
 pub use tracker::PartialTracker;
 pub use overlay_msg::{
-    fill_overlay_frame, fill_overlay_note_frame, overlay_alive, tracker_config_from_live, CompactNote,
+    fill_overlay_frame, fill_overlay_note_frame, note_tol_from_live, overlay_alive, tracker_config_from_live, CompactNote,
     CompactPartial, OverlayFrame, OverlayHopClock, OverlayHopMeta, OverlayItem, OverlayNoteFrame,
     OverlayPublisher, OverlaySource, NOTE_MEMBER_ABSENT, OVERLAY_RING_FRAMES,
 };

@@ -159,6 +159,8 @@ fn theme_constants_match_spec_10_6() {
     assert_eq!(theme::PARTIAL_CALM_W_MIN, 0.25);
     assert_eq!(theme::PARTIAL_CALM_W_FULL_DB, 20.0);
     assert_eq!(theme::PARTIAL_CALM_TAKEOVER_CENTS, 50.0);
+    assert_eq!(theme::PARTIAL_NOTE_MARKER_RADIUS, 5.0);
+    assert_eq!(theme::PARTIAL_MEMBER_DOT_RADIUS, 1.5);
 }
 
 #[test]
@@ -1220,5 +1222,302 @@ mod note_overlay {
         f.notes[0].members[1] = (440.0, -45.0);
         assert_eq!(note_frame_threshold_db(&f, -40.0), -70.0);
         assert_eq!(note_frame_threshold_db(&note_frame(1, OverlaySource::Main0, 0, &[]), -40.0), -96.0);
+    }
+}
+
+// ---- Task 15: Notes view (UI spec §10.8) ----
+
+mod notes_view {
+    use nih_plug_egui::egui::{self, pos2, Rect, Shape};
+    use spectral_forge::bridge::{OverlayGuiHandles, SharedState};
+    use spectral_forge::dsp::partial_tracker::{
+        CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
+        NOTE_MEMBER_ABSENT,
+    };
+    use spectral_forge::editor::partial_overlay::{
+        calm_seconds, collect_note_primitives, format_note_hover, frame_threshold_db, note_frame_threshold_db,
+        paint_partial_overlay, CalmMarkers, NoteTrail, OverlayGui, PartialsOverlaySettings, TrailHistory,
+    };
+    use spectral_forge::params::StereoLink;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const SR: f32 = 48_000.0;
+    const FFT: u32 = 2048;
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0))
+    }
+
+    fn note(id: u32, f0: f32, level: f32, members: &[(f32, f32)]) -> CompactNote {
+        let mut n = CompactNote {
+            id,
+            f0_hz: f0,
+            level_db: level,
+            state: PartialState::Active,
+            harmonic_count: members.len() as u8,
+            ..CompactNote::EMPTY
+        };
+        for (i, &m) in members.iter().enumerate() {
+            n.members[i] = m;
+        }
+        n
+    }
+
+    fn note_frame(hop: u64, notes: &[CompactNote]) -> OverlayNoteFrame {
+        let mut f = Box::new(OverlayNoteFrame::EMPTY);
+        f.hop = hop;
+        f.sample_rate = SR;
+        f.fft_size = FFT;
+        f.count = notes.len() as u16;
+        for (i, n) in notes.iter().enumerate() {
+            f.notes[i] = *n;
+        }
+        *f
+    }
+
+    /// Notes fed for `hops` hops, then `gap` empty hops. Returns the trail and Calm.
+    fn fed(notes: &[CompactNote], hops: u64, gap: u64) -> (NoteTrail, CalmMarkers) {
+        let mut t = NoteTrail::new();
+        let mut cm = CalmMarkers::new();
+        let calm_s = calm_seconds(32, 120.0);
+        for hop in 1..=hops + gap {
+            let f = note_frame(hop, if hop <= hops { notes } else { &[] });
+            t.push(&f);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        }
+        (t, cm)
+    }
+
+    #[test]
+    fn note_hover_format() {
+        let mut n = note(3, 220.0, -12.0, &[]);
+        n.harmonic_count = 8;
+        assert_eq!(format_note_hover(&n), "A3 +0 c · 220.0 Hz · -12.0 dBFS · 8 harmonics · id 3 · active");
+        // 261.0 Hz: midi = 69 + 12 log2(261/440) = 59.955, so C4 and (59.955 - 60) * 100 = -4.5 -> -4.
+        let midi = 69.0 + 12.0 * (261.0f64 / 440.0).log2();
+        assert_eq!(((midi - midi.round()) * 100.0).round() as i32, -4);
+        let mut n = note(12, 261.0, -30.25, &[]);
+        n.harmonic_count = 3;
+        n.state = PartialState::Coasting;
+        assert_eq!(format_note_hover(&n), "C4 -4 c · 261.0 Hz · -30.2 dBFS · 3 harmonics · id 12 · coasting");
+        for (st, want) in [
+            (PartialState::Born, "born"),
+            (PartialState::Active, "active"),
+            (PartialState::Coasting, "coasting"),
+            (PartialState::Dying, "dying"),
+        ] {
+            n.state = st;
+            assert!(format_note_hover(&n).ends_with(&format!("· {want}")));
+        }
+    }
+
+    #[test]
+    fn notes_view_hides_non_members() {
+        // One note at 220 Hz with members at 220 and 440 Hz (the rest absent).
+        let n = note(7, 220.0, -20.0, &[(220.0, -22.0), (440.0, -30.0), NOTE_MEMBER_ABSENT, (660.0, -200.0)]);
+        let (trail, calm) = fed(&[n], 30, 0);
+        let p = collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0);
+        assert_eq!(p.outlines.len(), 1);
+        assert_eq!(p.outlines[0].note.id, 7);
+        assert!(p.outlines[0].live);
+        let xs = |hz: f32| spectral_forge::editor::partial_overlay::freq_to_x(hz, rect(), SR / 2.0).unwrap();
+        assert_eq!(p.dots.len(), 2, "absent members are skipped");
+        let mut dx: Vec<f32> = p.dots.iter().map(|d| d.pos.x).collect();
+        dx.sort_by(f32::total_cmp);
+        assert!((dx[0] - xs(220.0)).abs() < 0.5 && (dx[1] - xs(440.0)).abs() < 0.5, "{dx:?}");
+        assert!(p.dots.iter().all(|d| d.id == 7));
+        // The trail is the note's f0 line only.
+        assert!(!p.trail.is_empty());
+        for s in &p.trail {
+            assert!((s.p0.x - xs(220.0)).abs() < 0.5 && (s.p1.x - xs(220.0)).abs() < 0.5);
+            assert_eq!(s.partial.id, 7);
+        }
+    }
+
+    /// Paints through a headless egui context and returns the circles and line segments drawn.
+    fn painted(settings: &PartialsOverlaySettings, partial: Option<(&TrailHistory, &CalmMarkers)>, notes: (&NoteTrail, &CalmMarkers)) -> (Vec<(egui::Pos2, f32, bool)>, usize) {
+        let ctx = egui::Context::default();
+        let empty = (TrailHistory::new(), CalmMarkers::new());
+        let (pt, pc) = partial.unwrap_or((&empty.0, &empty.1));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_partial_overlay(&painter, rect(), pt, pc, notes.0, notes.1, settings, -100.0, 0.0);
+        });
+        let mut circles = Vec::new();
+        let mut lines = 0;
+        for cs in &out.shapes {
+            match &cs.shape {
+                Shape::Circle(c) => circles.push((c.center, c.radius, c.fill != egui::Color32::TRANSPARENT)),
+                Shape::LineSegment { .. } => lines += 1,
+                _ => {}
+            }
+        }
+        (circles, lines)
+    }
+
+    #[test]
+    fn paint_dispatches_on_view_and_never_draws_a_stale_partial_buffer() {
+        // A stale partial buffer (a drawn 1 kHz partial and its trail) and a note buffer.
+        let mut pt = TrailHistory::new();
+        let mut pc = CalmMarkers::new();
+        for hop in 1..=30u64 {
+            let mut f = OverlayFrame::EMPTY;
+            f.hop = hop;
+            f.sample_rate = SR;
+            f.fft_size = FFT;
+            f.count = 1;
+            f.tracks[0] = CompactPartial { id: 1, freq_hz: 1000.0, amp_db: -20.0, state: PartialState::Active };
+            pt.push(&f);
+            pc.push(&f, calm_seconds(32, 120.0), frame_threshold_db(&f, -60.0));
+        }
+        let n = note(7, 220.0, -20.0, &[(220.0, -22.0), (440.0, -30.0)]);
+        let (nt, nc) = fed(&[n], 30, 0);
+        let xs = |hz: f32| spectral_forge::editor::partial_overlay::freq_to_x(hz, rect(), SR / 2.0).unwrap();
+
+        let notes_view = PartialsOverlaySettings { enabled: true, view: 1, ..Default::default() };
+        let (circles, lines) = painted(&notes_view, Some((&pt, &pc)), (&nt, &nc));
+        assert!(lines > 0, "note trail drawn");
+        // One outline (radius 5, unfilled) and two member dots (radius 1.5, filled); nothing at 1 kHz.
+        assert_eq!(circles.len(), 3, "{circles:?}");
+        assert_eq!(circles.iter().filter(|c| c.1 == 5.0 && !c.2).count(), 1);
+        assert_eq!(circles.iter().filter(|c| c.1 == 1.5 && c.2).count(), 2);
+        assert!(circles.iter().all(|c| (c.0.x - xs(1000.0)).abs() > 1.0));
+
+        // The Partials view draws the partial marker (radius 3) and no note.
+        let partials_view = PartialsOverlaySettings { enabled: true, view: 0, ..Default::default() };
+        let (circles, _) = painted(&partials_view, Some((&pt, &pc)), (&nt, &nc));
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0].1, 3.0);
+        assert!((circles[0].0.x - xs(1000.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn held_notes_draw_no_member_dots() {
+        let n = note(7, 220.0, -20.0, &[(220.0, -22.0), (440.0, -30.0)]);
+        // Live, then the note vanishes for 2 hops (inside the 62 ms hold): held at full alpha.
+        let (trail, calm) = fed(&[n], 30, 2);
+        let p = collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0);
+        assert_eq!(p.outlines.len(), 1, "held outline still drawn");
+        assert!(!p.outlines[0].live);
+        assert_eq!(p.outlines[0].alpha, 1.0);
+        assert!(p.dots.is_empty(), "stale members of a held note are not drawn");
+        // Fading: alpha < 1, still outline only.
+        let (trail, calm) = fed(&[n], 30, 9);
+        let p = collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0);
+        assert_eq!(p.outlines.len(), 1);
+        assert!(p.outlines[0].alpha < 1.0 && p.outlines[0].alpha > 0.0, "{}", p.outlines[0].alpha);
+        assert!(p.dots.is_empty());
+        // While live, the same note has its dots.
+        let (trail, calm) = fed(&[n], 30, 0);
+        assert_eq!(collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0).dots.len(), 2);
+    }
+
+    #[test]
+    fn note_markers_follow_axis_and_level_omit_rules() {
+        // f0 below the display floor and an off-axis note are omitted like partial markers.
+        let quiet = note(1, 220.0, -150.0, &[]);
+        let low = note(2, 10.0, -20.0, &[]);
+        let (trail, calm) = fed(&[quiet, low], 30, 0);
+        assert!(collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0).outlines.is_empty());
+    }
+
+    fn open_gui(view: u8) -> (SharedState, OverlayGuiHandles, OverlayGui, PartialsOverlaySettings) {
+        let sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { enabled: true, view, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        (sh, h, gui, s)
+    }
+
+    #[test]
+    fn view_reaches_the_audio_atomic_on_change_and_on_editor_open() {
+        let (_sh, h, mut gui, mut s) = open_gui(1);
+        assert_eq!(h.overlay_view.load(Relaxed), 1, "written on the first update (editor open)");
+        s.view = 0;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(h.overlay_view.load(Relaxed), 0);
+        s.view = 1;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(h.overlay_view.load(Relaxed), 1);
+        // Re-opening the editor rewrites it from the saved settings.
+        h.overlay_view.store(0, Relaxed);
+        gui.on_editor_open();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(h.overlay_view.load(Relaxed), 1);
+        // A corrupt saved value is Partials.
+        s.view = 9;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(s.view, 0);
+        assert_eq!(h.overlay_view.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn note_tol_reaches_the_atomic_and_the_note_config() {
+        use spectral_forge::dsp::partial_tracker::PartialTrackerBank;
+        let sh = SharedState::new(2048, SR);
+        let h = OverlayGuiHandles::from_shared(&sh);
+        assert_eq!(h.notes_tol_cents.load(), 30.0, "default");
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { note_tol_cents: 45.0, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(h.notes_tol_cents.load(), 45.0);
+        let mut bank = PartialTrackerBank::new();
+        assert_eq!(bank.note_config().tol_cents, 30.0);
+        bank.set_note_tol_cents(sh.note_tol_cents());
+        assert_eq!(bank.note_config().tol_cents, 45.0);
+        // Other tunables stay at their defaults.
+        assert_eq!(bank.note_config().max_subharmonic, spectral_forge::dsp::note_tracker::NoteConfig::default().max_subharmonic);
+        // Changed in the Tune panel: written on the next update; re-open rewrites it.
+        s.note_tol_cents = 12.0;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(h.notes_tol_cents.load(), 12.0);
+        h.notes_tol_cents.store(30.0);
+        gui.on_editor_open();
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!(h.notes_tol_cents.load(), 12.0);
+    }
+
+    #[test]
+    fn note_tol_is_clamped_to_10_60() {
+        use spectral_forge::dsp::partial_tracker::PartialTrackerBank;
+        let sh = SharedState::new(2048, SR);
+        let mut bank = PartialTrackerBank::new();
+        for (raw, want) in [(5.0, 10.0), (99.0, 60.0), (10.0, 10.0), (60.0, 60.0), (f32::NAN, 30.0), (f32::INFINITY, 60.0)] {
+            sh.notes_tol_cents.store(raw);
+            bank.set_note_tol_cents(sh.note_tol_cents());
+            assert_eq!(bank.note_config().tol_cents, want, "raw {raw}");
+        }
+        // The GUI clamps what it writes, too.
+        let h = OverlayGuiHandles::from_shared(&sh);
+        let mut gui = OverlayGui::new();
+        let mut s = PartialsOverlaySettings { note_tol_cents: 99.0, ..Default::default() };
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!((s.note_tol_cents, h.notes_tol_cents.load()), (60.0, 60.0));
+        s.note_tol_cents = 5.0;
+        gui.update(&h, &mut s, StereoLink::Linked);
+        assert_eq!((s.note_tol_cents, h.notes_tol_cents.load()), (10.0, 10.0));
+    }
+
+    #[test]
+    fn notes_view_hover_hits_note_markers_and_respects_exclusions() {
+        let (mut sh, h, mut gui, mut s) = open_gui(1);
+        let n = note(3, 220.0, -12.0, &[(220.0, -14.0), (440.0, -20.0)]);
+        for hop in 1..=30 {
+            let mut f = note_frame(hop, &[n]);
+            f.source = OverlaySource::Main0 as u8;
+            sh.overlay_tx.push(OverlayItem::Notes(f)).ok().unwrap();
+        }
+        gui.update(&h, &mut s, StereoLink::Linked);
+        let p = collect_note_primitives(rect(), &gui.note_trail, &gui.note_calm, -100.0, 0.0, 1.0);
+        let pos = p.outlines[0].pos;
+        let text = gui.hovered_text(rect(), pos, -100.0, 0.0, 1.0, 1);
+        let t = text.unwrap();
+        assert!(t.starts_with("A3 +0 c · 220.0 Hz · -12.0 dBFS · ") && t.ends_with(" · id 3 · active"), "{t}");
+        // Within the hit radius (10 px) but off the member dot: still the note.
+        assert!(gui.hovered_text(rect(), pos + egui::vec2(8.0, 0.0), -100.0, 0.0, 1.0, 1).is_some());
+        assert!(gui.hovered_text(rect(), pos + egui::vec2(30.0, 30.0), -100.0, 0.0, 1.0, 1).is_none());
+        // Notes hover is for the Notes view only; the Partials view reads partial markers (none here).
+        assert!(gui.hovered_text(rect(), pos, -100.0, 0.0, 1.0, 0).is_none());
     }
 }

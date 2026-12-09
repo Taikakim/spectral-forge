@@ -67,6 +67,9 @@ pub struct SharedState {
     pub tracker_matcher: Arc<AtomicU8>,
     /// 0 = Threshold, 1 = Masking (`Pruning`).
     pub tracker_pruning: Arc<AtomicU8>,
+    /// Note layer tolerance in cents (`NoteConfig::tol_cents`), 10..=60, default 30. GUI-written
+    /// (Tune panel `Note tol`); the audio thread clamps it into the bank's note config per block.
+    pub notes_tol_cents: Arc<AtomicF32>,
     /// Host tempo in BPM, stored once per block by the audio thread (0.0 = unknown).
     /// Read by the overlay's Calm setting.
     pub host_bpm: Arc<AtomicF32>,
@@ -91,6 +94,7 @@ pub struct OverlayGuiHandles {
     pub tracker_coast_hops: Arc<AtomicU32>,
     pub tracker_matcher: Arc<AtomicU8>,
     pub tracker_pruning: Arc<AtomicU8>,
+    pub notes_tol_cents: Arc<AtomicF32>,
     pub host_bpm: Arc<AtomicF32>,
 }
 
@@ -107,6 +111,7 @@ impl OverlayGuiHandles {
             tracker_coast_hops: shared.tracker_coast_hops.clone(),
             tracker_matcher: shared.tracker_matcher.clone(),
             tracker_pruning: shared.tracker_pruning.clone(),
+            notes_tol_cents: shared.notes_tol_cents.clone(),
             host_bpm: shared.host_bpm.clone(),
         }
     }
@@ -184,8 +189,14 @@ impl SharedState {
             tracker_coast_hops: Arc::new(AtomicU32::new(cfg_default.coast_hops)),
             tracker_matcher: Arc::new(AtomicU8::new(cfg_default.matcher as u8)),
             tracker_pruning: Arc::new(AtomicU8::new(cfg_default.pruning as u8)),
+            notes_tol_cents: Arc::new(AtomicF32::new(crate::dsp::note_tracker::NoteConfig::default().tol_cents)),
             host_bpm: Arc::new(AtomicF32::new(0.0)),
         }
+    }
+
+    /// The live note tolerance in cents, clamped to 10..=60. Wait-free.
+    pub fn note_tol_cents(&self) -> f32 {
+        crate::dsp::partial_tracker::note_tol_from_live(self.notes_tol_cents.load())
     }
 
     /// Snapshot of the live tracker dev config, clamped to its ranges. Wait-free.

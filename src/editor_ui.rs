@@ -515,6 +515,7 @@ pub fn create_editor(
                     if ov_settings.enabled {
                         crate::editor::partial_overlay::paint_partial_overlay(
                             ui.painter(), curve_rect, &overlay_gui.trail, &overlay_gui.calm,
+                            &overlay_gui.note_trail, &overlay_gui.note_calm,
                             &ov_settings, db_min, db_max,
                         );
                     }
@@ -760,20 +761,17 @@ pub fn create_editor(
                             // unless the cursor is on a node hit target or a node is being
                             // dragged (UI spec §10.4).
                             if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
-                                let marker = if ov_settings.enabled
+                                let marker_text = if ov_settings.enabled
                                     && curve_rect.contains(hover)
                                     && !cwr.node_hovered
                                     && !cwr.node_dragging
                                 {
-                                    overlay_gui.hovered_marker(curve_rect, hover, db_min, db_max, scale)
+                                    overlay_gui.hovered_text(curve_rect, hover, db_min, db_max, scale, ov_settings.view)
                                 } else {
                                     None
                                 };
-                                if let Some(p) = marker {
-                                    crv::paint_hover_text_str(
-                                        ui.painter(), hover, curve_rect,
-                                        &crate::editor::partial_overlay::format_partial_hover(&p),
-                                    );
+                                if let Some(text) = marker_text {
+                                    crv::paint_hover_text_str(ui.painter(), hover, curve_rect, &text);
                                     hover_painted = true;
                                 } else if curve_rect.contains(hover) {
                                     hover_painted = true;
@@ -832,11 +830,8 @@ pub fn create_editor(
                         if !hover_painted && ov_settings.enabled {
                             if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
                                 if curve_rect.contains(hover) {
-                                    if let Some(p) = overlay_gui.hovered_marker(curve_rect, hover, db_min, db_max, scale) {
-                                        crv::paint_hover_text_str(
-                                            ui.painter(), hover, curve_rect,
-                                            &crate::editor::partial_overlay::format_partial_hover(&p),
-                                        );
+                                    if let Some(text) = overlay_gui.hovered_text(curve_rect, hover, db_min, db_max, scale, ov_settings.view) {
+                                        crv::paint_hover_text_str(ui.painter(), hover, curve_rect, &text);
                                     }
                                 }
                             }
