@@ -273,6 +273,10 @@ pub const PARTIAL_CALM_W_FULL_DB: f32 = 20.0;
 pub const PARTIAL_CALM_MEDIAN_HOPS: usize = 7;
 /// Calm take-over: a new id within this many cents of a held marker inherits it.
 pub const PARTIAL_CALM_TAKEOVER_CENTS: f32 = 50.0;
+/// Notes view: a vanished note fades linearly to nothing over this many seconds (design §5.4).
+pub const PARTIAL_NOTE_FADE_S: f32 = 2.0;
+/// Notes view: a faded note taken over by a new id relights to full alpha over this many seconds.
+pub const PARTIAL_NOTE_RELIGHT_S: f32 = 0.15;
 /// OKLCH lightness at the quietest level. UI spec §10.3 / §10.6.
 pub const PARTIAL_L_MIN:         f32 = 0.45;
 /// OKLCH lightness at the loudest level. UI spec §10.3 / §10.6.

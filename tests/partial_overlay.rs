@@ -1253,7 +1253,7 @@ mod note_overlay {
         frames.extend(vec![vec![]; 2]);
         let cm = calm_after(&frames);
         assert_eq!(cm.visible_notes().count(), 1);
-        frames.extend(vec![vec![]; 40]);
+        frames.extend(vec![vec![]; 200]); // notes fade over 2 s (about 188 hops)
         assert_eq!(calm_after(&frames).visible_notes().count(), 0);
 
         // Take-over: a new id within 50 cents of a held note replaces it (no second marker).
@@ -1328,6 +1328,109 @@ mod note_overlay {
         push(&mut cm, &[(2, 220.0 * 2f32.powf(100.0 / 1200.0), -20.0)]);
         let d = cm.visible_notes().next().unwrap();
         assert!(cents(d.note.f0_hz).abs() < 1.0, "{} Hz jumped with the first new samples", d.note.f0_hz);
+    }
+
+    // ---- Task 5: notes fade over 2 s and relight (design §5.4) ----
+
+    /// Seconds per hop of the test format.
+    fn hop_s() -> f32 {
+        (FFT / 4) as f32 / SR
+    }
+
+    /// A note drawn from 30 hops of 220 Hz, then `gone` empty hops.
+    fn vanished_after(gone: usize) -> CalmMarkers {
+        let mut frames = vec![vec![(5u32, 220.0f32, -20.0f32)]; 30];
+        frames.extend(vec![vec![]; gone]);
+        calm_after(&frames)
+    }
+
+    fn hops_for(seconds: f32) -> usize {
+        (seconds / hop_s()).round() as usize
+    }
+
+    #[test]
+    fn note_fades_linearly_over_two_seconds() {
+        let a = vanished_after(hops_for(1.0)).visible_notes().next().expect("still fading at 1 s").alpha;
+        assert!((a - 0.5).abs() < 0.05, "alpha {a} at 1 s");
+        let a = vanished_after(hops_for(1.95)).visible_notes().next().expect("still there at 1.95 s").alpha;
+        assert!(a < 0.05, "alpha {a} at 1.95 s");
+        assert_eq!(vanished_after(hops_for(2.0) + 2).visible_notes().count(), 0, "gone after 2 s");
+    }
+
+    #[test]
+    fn partial_markers_keep_hold_then_fade() {
+        use spectral_forge::dsp::partial_tracker::{CompactPartial, OverlayFrame};
+        use spectral_forge::editor::partial_overlay::frame_threshold_db;
+        let calm_s = calm_seconds(32, 120.0);
+        let alpha_after = |gone: usize| {
+            let mut cm = CalmMarkers::new();
+            for hop in 1..=(30 + gone as u64) {
+                let mut f = OverlayFrame::EMPTY;
+                f.hop = hop;
+                f.sample_rate = SR;
+                f.fft_size = FFT;
+                if hop <= 30 {
+                    f.count = 1;
+                    f.tracks[0] = CompactPartial { id: 1, freq_hz: 440.0, amp_db: -20.0, state: PartialState::Active };
+                }
+                cm.push(&f, calm_s, frame_threshold_db(&f, -60.0));
+            }
+            let a = cm.visible().next().map(|d| d.alpha);
+            a
+        };
+        // Held at alpha 1 for calm_s, then fading linearly to 0 over another calm_s.
+        assert_eq!(alpha_after(1), Some(1.0));
+        assert_eq!(alpha_after((0.9 * calm_s / hop_s()) as usize), Some(1.0));
+        let mid = alpha_after((1.5 * calm_s / hop_s()).round() as usize).expect("fading");
+        assert!((mid - 0.5).abs() < 0.2, "alpha {mid} halfway through the fade");
+        assert_eq!(alpha_after((2.0 * calm_s / hop_s()) as usize + 3), None, "gone after 2 calm");
+    }
+
+    #[test]
+    fn note_relights_without_a_pop() {
+        let calm_s = calm_seconds(32, 120.0);
+        let mut hop = 0u64;
+        let mut cm = CalmMarkers::new();
+        let mut push = |cm: &mut CalmMarkers, notes: &[(u32, f32, f32)]| {
+            hop += 1;
+            let f = note_frame(hop, OverlaySource::Main0, 0, notes);
+            cm.push_notes(&f, calm_s, note_frame_threshold_db(&f, -60.0));
+        };
+        for _ in 0..30 {
+            push(&mut cm, &[(5, 220.0, -20.0)]);
+        }
+        for _ in 0..hops_for(1.0) {
+            push(&mut cm, &[]);
+        }
+        let held = cm.visible_notes().next().expect("held").alpha;
+        assert!((held - 0.5).abs() < 0.05, "held alpha {held}");
+        // A new id 20 cents up takes over: no jump to 1.
+        let up = 220.0 * 2f32.powf(20.0 / 1200.0);
+        push(&mut cm, &[(6, up, -20.0)]);
+        let v: Vec<_> = cm.visible_notes().collect();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].note.id, 6, "taken over");
+        assert!(v[0].live);
+        assert!((v[0].alpha - held).abs() < 0.05, "alpha {} right after take-over, was {held}", v[0].alpha);
+        assert!(v[0].alpha < 0.7);
+        // Smooth, monotone, and fully lit after the relight time.
+        let mut prev = v[0].alpha;
+        for _ in 0..hops_for(0.15) + 1 {
+            push(&mut cm, &[(6, up, -20.0)]);
+            let a = cm.visible_notes().next().unwrap().alpha;
+            assert!(a >= prev && a - prev < 0.15, "step {prev} -> {a}");
+            prev = a;
+        }
+        assert!(prev >= 0.99, "alpha {prev} after 0.15 s");
+    }
+
+    #[test]
+    fn fresh_note_has_alpha_one() {
+        let cm = calm_after(&vec![vec![(5u32, 220.0f32, -20.0f32)]; 30]);
+        let v: Vec<_> = cm.visible_notes().collect();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].alpha, 1.0);
+        assert!(v[0].live);
     }
 
     #[test]
@@ -1510,15 +1613,15 @@ mod notes_view {
     #[test]
     fn held_notes_draw_no_member_dots() {
         let n = note(7, 220.0, -20.0, &[(220.0, -22.0), (440.0, -30.0)]);
-        // Live, then the note vanishes for 2 hops (inside the 62 ms hold): held at full alpha.
+        // Live, then the note vanishes for 2 hops: held, just starting its 2 s linear fade.
         let (trail, calm) = fed(&[n], 30, 2);
         let p = collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0);
         assert_eq!(p.outlines.len(), 1, "held outline still drawn");
         assert!(!p.outlines[0].live);
-        assert_eq!(p.outlines[0].alpha, 1.0);
+        assert!(p.outlines[0].alpha > 0.97 && p.outlines[0].alpha < 1.0, "{}", p.outlines[0].alpha);
         assert!(p.dots.is_empty(), "stale members of a held note are not drawn");
-        // Fading: alpha < 1, still outline only.
-        let (trail, calm) = fed(&[n], 30, 9);
+        // Fading further: lower alpha, still outline only.
+        let (trail, calm) = fed(&[n], 30, 60);
         let p = collect_note_primitives(rect(), &trail, &calm, -100.0, 0.0, 1.0);
         assert_eq!(p.outlines.len(), 1);
         assert!(p.outlines[0].alpha < 1.0 && p.outlines[0].alpha > 0.0, "{}", p.outlines[0].alpha);

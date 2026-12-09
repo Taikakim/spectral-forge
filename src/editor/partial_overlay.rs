@@ -590,6 +590,11 @@ struct CalmEntry<T: Copy> {
     drawn: bool,
     /// Seconds since the id vanished (held entries only).
     held_s: f32,
+    /// Alpha the entry had when a take-over gave it to a new id (1.0 if never taken over, and
+    /// always 1.0 in a core without `fade_s`).
+    relight_from: f32,
+    /// Seconds since that take-over (advances while live; only matters while `relight_from < 1`).
+    relight_t: f32,
     /// Scratch flag for the current push.
     seen: bool,
 }
@@ -662,10 +667,14 @@ struct CalmCore<T: Copy> {
     meta: Option<(u64, f32, u32)>,
     calm_s: f32,
     cap: usize,
+    /// `None`: a vanished entry holds for `calm_s`, then fades over another `calm_s` (partials).
+    /// `Some(s)`: it fades linearly from alpha 1 to 0 over `s` seconds, and a take-over relights
+    /// it from its faded alpha over `PARTIAL_NOTE_RELIGHT_S` (notes).
+    fade_s: Option<f32>,
 }
 
 impl<T: Copy> CalmCore<T> {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, fade_s: Option<f32>) -> Self {
         Self {
             live: Vec::with_capacity(cap),
             next: Vec::with_capacity(cap),
@@ -674,6 +683,7 @@ impl<T: Copy> CalmCore<T> {
             meta: None,
             calm_s: 0.0,
             cap,
+            fade_s,
         }
     }
 
@@ -713,7 +723,8 @@ impl<T: Copy> CalmCore<T> {
         for e in self.held.iter_mut() {
             e.held_s += dt;
         }
-        self.held.retain(|e| e.held_s < 2.0 * calm_s);
+        let keep_s = self.fade_s.unwrap_or(2.0 * calm_s);
+        self.held.retain(|e| e.held_s < keep_s);
 
         // Update ids we already track; collect the rest.
         for e in self.live.iter_mut() {
@@ -731,6 +742,7 @@ impl<T: Copy> CalmCore<T> {
                         continue; // duplicate id in one frame
                     }
                     e.seen = true;
+                    e.relight_t += dt;
                     e.ring_push(p.freq_hz.log2());
                     let raw = median_of(&e.ring, e.ring_len);
                     one_euro_step(&mut e.x[0], &mut e.dx[0], raw, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_OCT);
@@ -781,6 +793,11 @@ impl<T: Copy> CalmCore<T> {
                     h.item = p.item;
                     // The ring travels with the entry; the new id's first sample joins it.
                     h.ring_push(lf);
+                    if self.fade_s.is_some() {
+                        // Relight from the alpha the held entry has now, not from 1.
+                        h.relight_from = Self::held_alpha(&h, calm_s, self.fade_s);
+                        h.relight_t = 0.0;
+                    }
                     h.held_s = 0.0;
                     h.seen = true;
                     h
@@ -799,6 +816,8 @@ impl<T: Copy> CalmCore<T> {
                         evidence,
                         drawn: evidence >= calm_s,
                         held_s: 0.0,
+                        relight_from: 1.0,
+                        relight_t: 0.0,
                         seen: true,
                     }
                 }
@@ -809,15 +828,29 @@ impl<T: Copy> CalmCore<T> {
         std::mem::swap(&mut self.live, &mut self.next);
     }
 
+    /// Alpha of a held entry: `1 - held_s / fade` with a fade time, else alpha 1 while
+    /// `held < calm`, then fading linearly to 0 over another `calm`. May be <= 0 (expired).
+    fn held_alpha(e: &CalmEntry<T>, calm_s: f32, fade_s: Option<f32>) -> f32 {
+        let a = match fade_s {
+            Some(s) => 1.0 - e.held_s / s,
+            None if e.held_s < calm_s => 1.0,
+            None => 1.0 - (e.held_s - calm_s) / calm_s,
+        };
+        a.min(1.0)
+    }
+
     /// The entries to draw with their alpha and whether they are live (in the newest frame):
-    /// live ones with enough evidence (alpha 1), then held ones (alpha 1 while `held < calm`,
-    /// then fading linearly to 0 over another `calm`).
+    /// live ones with enough evidence (alpha 1, or relighting after a take-over), then held
+    /// ones (see `held_alpha`).
     fn visible(&self) -> impl Iterator<Item = (&CalmEntry<T>, f32, bool)> + '_ {
-        let calm_s = self.calm_s;
-        let live = self.live.iter().filter(|e| e.drawn).map(|e| (e, 1.0, true));
+        let (calm_s, fade_s) = (self.calm_s, self.fade_s);
+        let live = self.live.iter().filter(|e| e.drawn).map(|e| {
+            let k = (e.relight_t / th::PARTIAL_NOTE_RELIGHT_S).min(1.0);
+            (e, e.relight_from + (1.0 - e.relight_from) * k, true)
+        });
         let held = self.held.iter().filter_map(move |e| {
-            let alpha = if e.held_s < calm_s { 1.0 } else { 1.0 - (e.held_s - calm_s) / calm_s };
-            (alpha > 0.0).then(|| (e, alpha.min(1.0), false))
+            let alpha = Self::held_alpha(e, calm_s, fade_s);
+            (alpha > 0.0).then(|| (e, alpha, false))
         });
         live.chain(held)
     }
@@ -845,7 +878,9 @@ impl Default for CalmMarkers {
 
 impl CalmMarkers {
     pub fn new() -> Self {
-        Self { partials: CalmCore::new(MAX_TRACKS), notes: CalmCore::new(MAX_NOTES) }
+        Self { partials: CalmCore::new(MAX_TRACKS, None),
+            notes: CalmCore::new(MAX_NOTES, Some(th::PARTIAL_NOTE_FADE_S)),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -893,7 +928,8 @@ impl CalmMarkers {
         })
     }
 
-    /// `visible` for notes fed with `push_notes`.
+    /// `visible` for notes fed with `push_notes`: a vanished note fades linearly over
+    /// `PARTIAL_NOTE_FADE_S` and a take-over relights it over `PARTIAL_NOTE_RELIGHT_S`.
     pub fn visible_notes(&self) -> impl Iterator<Item = DrawnNote> + '_ {
         self.notes.visible().map(|(e, alpha, live)| DrawnNote {
             note: CompactNote { f0_hz: e.x[0].exp2(), level_db: e.x[1], ..e.item },
