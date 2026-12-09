@@ -113,6 +113,54 @@ fn bass_plus_treble_both_found() {
     }
 }
 
+/// Bass with only `nh` harmonics plus a treble: the worst cases of the round-2 review (a narrow
+/// bass must never hide treble partials). Treble found, as at a6e692d (the bass series itself may
+/// pick up a treble partial and shift by a few cents, as at the base, so only the treble is checked).
+#[test]
+fn narrow_bass_plus_treble_found() {
+    let mut f = SeriesFinder::new();
+    for &(bass, nh, treble) in &[(41.2f32, 8u32, 1000.0f32), (41.2, 8, 2000.0), (55.0, 16, 1500.0)] {
+        let mut ps = Vec::new();
+        stack(&mut ps, bass, 1..=nh, 0.1);
+        stack(&mut ps, treble, 1..=8, 0.05);
+        let out = f.find(&ps, &NoteConfig::default()).to_vec();
+        assert!(has_series_near(&out, treble), "treble {treble} over bass {bass} ({nh} harmonics) lost");
+    }
+}
+
+/// Sweep: bass harmonics 1..nh (0.1/h) plus a treble f0 swept 400-2500 Hz in 135 log steps
+/// (harmonics 1..8, 0.05/h); counts the steps where the treble is found. The counts are
+/// what a6e692d (no beyond-cap sharing) finds; the finder must not find fewer.
+#[test]
+fn bass_treble_sweep_not_worse_than_base() {
+    // rows: bass 41.2, 55, 82.4, 110 Hz; columns: nh = 8, 16, 32, 60, 100.
+    const BASE: [[u32; 5]; 4] = [
+        [135, 135, 131, 115, 72],
+        [135, 135, 127, 115, 77],
+        [132, 130, 126, 115, 92],
+        [130, 128, 126, 111, 107],
+    ];
+    let mut f = SeriesFinder::new();
+    let cfg = NoteConfig::default();
+    for (r, &bass) in [41.2f32, 55.0, 82.4, 110.0].iter().enumerate() {
+        for (c, &nh) in [8u32, 16, 32, 60, 100].iter().enumerate() {
+            let mut found = 0;
+            for k in 0..135 {
+                let tf = 400.0 * (2500.0f32 / 400.0).powf(k as f32 / 134.0);
+                let mut ps = Vec::new();
+                stack(&mut ps, bass, 1..=nh, 0.1);
+                stack(&mut ps, tf, 1..=8, 0.05);
+                let out = f.find(&ps, &cfg);
+                if out.iter().any(|s| cents(s.f0_hz, tf).abs() <= 10.0 && s.count >= 4) {
+                    found += 1;
+                }
+            }
+            eprintln!("sweep bass {bass} nh {nh}: found {found} (base {})", BASE[r][c]);
+            assert!(found >= BASE[r][c], "bass {bass} nh {nh}: {found} < base {}", BASE[r][c]);
+        }
+    }
+}
+
 #[test]
 fn three_note_chord() {
     let notes = [261.626f32, 329.628, 391.995]; // C4 E4 G4 (equal temperament)

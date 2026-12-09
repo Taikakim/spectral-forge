@@ -35,8 +35,9 @@
 //!    "not made only of shared members"; for the defaults 3 >= 2). Shared bits are set on both
 //!    the later series and the series that first claimed the partial. A partial that no series
 //!    claimed but that lies on a harmonic above the 32-harmonic cap of a selected series counts as
-//!    shared too when the later series is an integer-ratio (2..=8) ghost of that series (task 12:
-//!    otherwise a full-band saw spawns octave ghosts). The result is sorted
+//!    shared too, but only for a series with at least 3 members among h = 29..32 and up to harmonic
+//!    64, and then only within 5 cents of its harmonic or for an integer-ratio (2..=8) ghost
+//!    (task 12: otherwise a full-band saw spawns octave ghosts; see `beyond_cap`). The result is sorted
 //!    by final score, descending.
 
 use super::types::{NoteConfig, Series, MAX_NOTES, MAX_NOTE_HARMONICS};
@@ -48,6 +49,10 @@ pub const MAX_CAND_PARTIALS: usize = 64;
 pub const MAX_CANDIDATES: usize = 512;
 /// Highest `max_subharmonic` honoured.
 const MAX_SUBHARMONIC_CAP: u32 = 8;
+/// A selected series shares partials beyond its 32-harmonic cap only if at least
+/// `WIDE_BAND_MIN` of its slots h = `WIDE_BAND_H`..=32 hold members (see `beyond_cap`).
+const WIDE_BAND_H: usize = 29;
+const WIDE_BAND_MIN: usize = 3;
 /// Bonus per harmonic in the consecutive run from the lowest matched h.
 const RUN_BONUS: f32 = 0.5;
 /// Bound on re-judgements of queued series per hop in the greedy selection.
@@ -345,15 +350,19 @@ impl SeriesFinder {
     /// Without this a wide-band saw yields ghosts (f0 x 2, x 3, or a comb of unrelated f0s)
     /// whose upper members are the true series' harmonics 33 and up and look unshared.
     ///
-    /// Above harmonic ~58 a +-`tol/2` window around every harmonic covers all frequencies, so a
-    /// plain window test would swallow an unrelated higher voice over a wide-band bass. Two
-    /// narrower conditions are used instead:
+    /// Corroborated by data only: `o` must itself have at least `WIDE_BAND_MIN` members among
+    /// h = `WIDE_BAND_H`..=32 (it really is wide-band; a narrow bass must never share beyond the
+    /// cap) and partials must sit on both neighbouring harmonics (hh - 1, hh + 1, within `tol/6`) of
+    /// `o` (its comb really continues there; a bass that ends at harmonic 60 shares nothing
+    /// above ~61). Above harmonic ~58 a +-`tol/2` window around every harmonic covers all
+    /// frequencies, so even then a plain window test would swallow an unrelated higher voice;
+    /// two narrower conditions are used:
     /// - the later series is an integer-ratio ghost of `o` (`f0_later / o.f0` within `tol/2` cents
     ///   of an integer 2..=`MAX_SUBHARMONIC_CAP`: the octave, twelfth, ...), and the partial is
     ///   within `tol/2` of a harmonic of `o`; or
     /// - the partial is within `tol/6` (about the tracker's accuracy on a stationary partial, 5
     ///   cents at the default) of a harmonic of `o`: a bass's own upper partials sit that close,
-    ///   a foreign partial does so only by chance (about 30 % at harmonic 50).
+    ///   a foreign partial does so only by chance.
     fn beyond_cap(&self, i: usize, f0_later: f32, tol: f32) -> bool {
         let f = self.fr[i];
         let half_tol = 0.5 * tol;
@@ -361,21 +370,33 @@ impl SeriesFinder {
             if f < (MAX_NOTE_HARMONICS as f32 + 0.5) * o.f0_hz {
                 return false; // cheap reject: not above the cap
             }
+            // Genuinely wide-band: dense members right below the cap (a sparse sub-harmonic ghost
+            // such as f0/4, whose members are every fourth harmonic, does not qualify).
+            let dense_top = o.members[WIDE_BAND_H - 1..].iter().filter(|&&m| m != 0).count();
             let hh = (f / o.f0_hz).round();
-            // |cents| ~ 1731 |f / (hh f0) - 1| for small offsets (no log2 in this hot path).
-            let rel = (f / (hh * o.f0_hz) - 1.0).abs();
-            if rel * 1731.2 <= tol / 6.0 {
-                return true;
-            }
-            if rel * 1731.2 > half_tol * 1.05 {
+            if dense_top < WIDE_BAND_MIN {
                 return false;
             }
-            let off = abs_cents(f, hh * o.f0_hz);
-            let k = (f0_later / o.f0_hz).round();
-            k >= 2.0
-                && k <= MAX_SUBHARMONIC_CAP as f32
-                && abs_cents(f0_later, k * o.f0_hz) <= half_tol
-                && off <= half_tol
+            // |cents| ~ 1731 |f / (hh f0) - 1| for small offsets (no log2 in this hot path).
+            let rel = (f / (hh * o.f0_hz) - 1.0).abs();
+            let near = rel * 1731.2 <= tol / 6.0 || {
+                if rel * 1731.2 > half_tol * 1.05 {
+                    return false;
+                }
+                let k = (f0_later / o.f0_hz).round();
+                k >= 2.0
+                    && k <= MAX_SUBHARMONIC_CAP as f32
+                    && abs_cents(f0_later, k * o.f0_hz) <= half_tol
+                    && abs_cents(f, hh * o.f0_hz) <= half_tol
+            };
+            // The comb must continue here: partials on both neighbouring harmonics of `o` exist
+            // (within `tol/6`), so `o`'s harmonic series really reaches this frequency.
+            near && {
+                let rtol = (tol / 6.0 / 1200.0).exp2();
+                let none = [0u64; WORDS];
+                self.nearest((hh - 1.0) * o.f0_hz, rtol, &none).is_some()
+                    && self.nearest((hh + 1.0) * o.f0_hz, rtol, &none).is_some()
+            }
         })
     }
 
