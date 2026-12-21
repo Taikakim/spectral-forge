@@ -179,7 +179,8 @@ supersedes the width, range and hover-reach statements above and in §5.3.
   simulation, 0.2 and 0.3 s never read chords of weight-0.5 notes; 0.4 s reads every chord within
   1.0 s at weights 1.0 and 0.5 (`tests/note_memory.rs`).
 - **Hover help** on every Tune control (`partial_overlay::help`). Inside the open Tune panel the §3
-  curve tooltip is now suppressed too: only the marker text was suppressed there before.
+  curve tooltip is now suppressed too (except during a node drag): only the marker text was
+  suppressed there before.
 
 ### 5.1 Median before Calm
 

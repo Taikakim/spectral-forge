@@ -735,8 +735,9 @@ fn now_window_minimum_is_the_smallest_tenth_that_still_reads_chords() {
     let min = *NOW_WINDOW_RANGE.start();
     assert_eq!((min, *NOW_WINDOW_RANGE.end()), (0.4, 2.0));
     check_chord_changes(min).unwrap();
-    // One step lower, notes of weight 0.5 are never read.
-    check_chord_changes(min - 0.1).unwrap_err();
+    // One step lower, notes of weight 0.5 are never read (those of weight 1.0 still are).
+    let err = check_chord_changes(min - 0.1).unwrap_err();
+    assert!(err.contains("weight 0.5: chord 0") && err.ends_with("never shown"), "{err}");
 }
 
 #[test]

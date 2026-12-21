@@ -46,8 +46,9 @@ pub struct PartialsOverlaySettings {
     /// Peak threshold, dB below the tracker's threshold reference (-100 .. -20). The reference
     /// is release-limited: it rises instantly to the frame's loudest peak and falls at most
     /// `ref_release_db_s` (60 dB/s), so it is not the instantaneous loudest peak. Under
-    /// Pruning = Mask this has no effect: detection runs at the absolute floor and the SMR rules
-    /// decide which partials live.
+    /// Pruning = Mask it has no effect on tracking (detection runs at the absolute floor and the
+    /// SMR rules decide which partials live), but the overlay still derives Calm's evidence
+    /// threshold from it.
     pub rel_threshold_db: f32,
     /// Relative frequency gate (0.005 .. 0.1).
     pub gate_rel: f32,
@@ -3021,7 +3022,7 @@ impl OverlayGui {
 /// Hover help of every Tune panel control, in one place so it can be reviewed and tested: what the
 /// control does, what moving it does, and its default. Each at most 200 characters.
 pub mod help {
-    pub const THRESHOLD: &str = "Faintest partial tracked, in dB below the recent loudest peak. Up keeps only stronger ones, down adds fainter ones. Pruning = Mask ignores it when tracking. Default -60 dB.";
+    pub const THRESHOLD: &str = "Faintest partial tracked, in dB below the recent loudest peak. Up keeps only stronger ones, down adds fainter ones. Under Mask pruning it only weights quiet notes on screen. Default -60 dB.";
     pub const GATE: &str = "Least frequency window around where a track expects its peak (uncertain tracks look wider). Up follows bends but can swap partials, down breaks tracks more often. Default 3 %.";
     pub const COAST: &str = "Analysis hops a track carries on by prediction after losing its peak. Up bridges short dropouts but keeps dead tracks longer, down ends them sooner. Default 2.";
     pub const SC_MODE: &str = "How the sidechain is tracked: Mono follows the L+R mix, Stereo tracks left and right separately (SC L and SC R sources). The main input is not affected. Default Mono.";
@@ -3034,7 +3035,7 @@ pub mod help {
     pub const LAYER_NAMES: &str = "A line of note names at the bottom: a block per recently heard note, outlined while it sounds now. Notes view only. Default on.";
     pub const LAYER_HARMONY: &str = "Chord label under the note names (hover it for more) and key readout at the bottom left. Notes view only. Default off.";
     pub const BAR_FILL: &str = "How much of each semitone a bar fills, soft edge included. Up makes bars wider (at 100% neighbours just touch), down leaves wider gaps. Default 80%.";
-    pub const BAR_DECAY: &str = "Time constant of the memory behind bars and note names; a held note fades out over several times this. Up remembers longer, down clears faster. Default 3 s.";
+    pub const BAR_DECAY: &str = "Time constant of the memory behind bars and note names: after a note stops it fades over several times this. Up remembers longer, down clears faster. Default 3 s.";
     pub const KEY_WINDOW: &str = "Time constant of the history the key readout (Harmony) listens to. Up gives a steadier key that follows changes slowly, down reacts sooner but may waver. Default 60 s.";
     pub const NOW_WINDOW: &str = "Memory of the chord label and the sounding-now outline. Up is steadier but drops old notes later; down drops them sooner but is slower to pick up quiet ones. Default 0.5 s.";
 

@@ -4338,18 +4338,22 @@ mod tune_help {
             p.frame(vec![]);
             let texts = p.frame(vec![]);
             let at = texts.iter().find(|t| t.0 == "Tune").expect("Tune button").1.center();
+            p.click(at);
+            p.frame(vec![egui::Event::PointerMoved(pos2(5.0, 890.0))]);
+            let texts = p.frame(vec![]);
+            (p, texts)
+        }
+
+        fn click(&mut self, at: Pos2) {
             let button = |pressed| egui::Event::PointerButton {
                 pos: at,
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers: Default::default(),
             };
-            p.frame(vec![egui::Event::PointerMoved(at)]);
-            p.frame(vec![button(true)]);
-            p.frame(vec![button(false)]);
-            p.frame(vec![egui::Event::PointerMoved(pos2(5.0, 890.0))]);
-            let texts = p.frame(vec![]);
-            (p, texts)
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
         }
 
         /// The texts on screen while the pointer rests at `at`.
@@ -4418,5 +4422,25 @@ mod tune_help {
         assert!(!p.gui.over_tune_panel(away));
         let shown = p.hover(away);
         assert!(help::ALL.iter().all(|h| !shown.iter().any(|t| t == h.1)));
+    }
+
+    #[test]
+    fn over_tune_panel_is_false_once_the_panel_is_closed_or_the_overlay_off() {
+        let (mut p, texts) = Panel::open();
+        let find = |t: &str| texts.iter().rev().find(|x| x.0 == t).unwrap().1.center();
+        let (tune, inside) = (find("Tune"), find("Threshold"));
+        assert!(p.gui.over_tune_panel(inside));
+        // Closed with its button: the old rect must not linger.
+        p.click(tune);
+        p.frame(vec![]);
+        assert!(!p.gui.over_tune_panel(inside), "closed panel");
+        // Open again, then the overlay is switched off while the disclosure stays open.
+        p.time += 1.0;
+        p.click(tune);
+        p.frame(vec![]);
+        assert!(p.gui.over_tune_panel(inside), "reopened");
+        p.s.enabled = false;
+        p.frame(vec![]);
+        assert!(!p.gui.over_tune_panel(inside), "overlay off");
     }
 }
