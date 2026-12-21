@@ -772,7 +772,9 @@ pub fn create_editor(
                                 if let Some(text) = marker_text {
                                     crv::paint_hover_text_str(ui.painter(), hover, curve_rect, &text);
                                     hover_painted = true;
-                                } else if curve_rect.contains(hover) {
+                                } else if curve_rect.contains(hover)
+                                    && !overlay_gui.over_tune_panel(hover)
+                                {
                                     hover_painted = true;
                                     let hover_cfg = crate::editor::curve_config::curve_display_config(
                                         editing_type, editing_curve, slot_gain_mode_snap,

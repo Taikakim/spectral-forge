@@ -660,7 +660,13 @@ const SIM_SR: f32 = 48000.0;
 /// rank_chords -> ChordStabilizer the way the overlay does (estimate every 4th hop) and returns
 /// `(time, shown best (root, quality))` at every estimate.
 fn simulate_chords(chords: &[&[f32]], hold_s: f32, weight: f32) -> Vec<(f32, Option<(u8, Quality)>)> {
+    simulate_chords_at(TAU_CHORD_S, chords, hold_s, weight)
+}
+
+/// `simulate_chords` with the "Now window" at `now_s` seconds.
+fn simulate_chords_at(now_s: f32, chords: &[&[f32]], hold_s: f32, weight: f32) -> Vec<(f32, Option<(u8, Quality)>)> {
     let mut m = NoteMemory::new();
+    m.set_taus(MemoryTaus { chord: now_s, ..MemoryTaus::default() });
     let mut st = ChordStabilizer::new();
     let mut out = Vec::new();
     let dt = (SIM_FFT / 4) as f32 / SIM_SR;
@@ -690,32 +696,47 @@ const AM: [f32; 3] = [220.0, 261.6256, 329.6276];
 const CMAJ: [f32; 3] = [261.6256, 329.6276, 391.9954];
 const G7: [f32; 4] = [195.9977, 246.9417, 293.6648, 349.2282];
 
-#[test]
-fn chord_changes_show_within_1_3_s_and_the_old_chord_leaves() {
+/// The chord-change criteria at "Now window" `now_s`: Am -> C -> G7, 2 s each, at weights 1.0 and
+/// 0.5, every chord shows within 1.3 s of its start and the previous one does not come back.
+/// Prints the time each chord took.
+fn check_chord_changes(now_s: f32) -> Result<(), String> {
     let expect = [(9u8, Quality::Min), (0, Quality::Maj), (7, Quality::Dom7)];
     for weight in [1.0f32, 0.5] {
-        let log = simulate_chords(&[&AM, &CMAJ, &G7], 2.0, weight);
-        let at = |t: f32| log.iter().find(|(x, _)| *x >= t).map(|(_, s)| *s).unwrap();
-        eprintln!(
-            "weight {weight}: shown at 1.0/2.5/3.0/4.5/5.0/5.9 s = {:?} {:?} {:?} {:?} {:?} {:?}",
-            at(1.0), at(2.5), at(3.0), at(4.5), at(5.0), at(5.9)
-        );
+        let log = simulate_chords_at(now_s, &[&AM, &CMAJ, &G7], 2.0, weight);
         for (k, want) in expect.iter().enumerate() {
             let start = 2.0 * k as f32;
             let first = log
                 .iter()
                 .find(|(t, s)| *t >= start && *t < start + 2.0 && *s == Some(*want))
-                .unwrap_or_else(|| panic!("weight {weight}: chord {k} {want:?} never shown"))
+                .ok_or_else(|| format!("now {now_s} weight {weight}: chord {k} {want:?} never shown"))?
                 .0;
-            assert!(first - start <= 1.3, "weight {weight}: chord {k} shown after {} s", first - start);
+            eprintln!("now {now_s} weight {weight}: chord {k} shown after {:.2} s", first - start);
+            if first - start > 1.3 {
+                return Err(format!("now {now_s} weight {weight}: chord {k} shown after {} s", first - start));
+            }
             if k > 0 {
                 let prev = expect[k - 1];
-                for (t, s) in log.iter().filter(|(t, _)| *t > first && *t < start + 2.0) {
-                    assert_ne!(*s, Some(prev), "weight {weight}: chord {} still shown at {t} s after {k} appeared", k - 1);
+                if let Some((t, _)) = log.iter().find(|(t, s)| *t > first && *t < start + 2.0 && *s == Some(prev)) {
+                    return Err(format!("now {now_s} weight {weight}: old chord still shown at {t} s"));
                 }
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn chord_changes_show_within_1_3_s_and_the_old_chord_leaves() {
+    check_chord_changes(TAU_CHORD_S).unwrap();
+}
+
+#[test]
+fn now_window_minimum_is_the_smallest_tenth_that_still_reads_chords() {
+    let min = *NOW_WINDOW_RANGE.start();
+    assert_eq!((min, *NOW_WINDOW_RANGE.end()), (0.4, 2.0));
+    check_chord_changes(min).unwrap();
+    // One step lower, notes of weight 0.5 are never read.
+    check_chord_changes(min - 0.1).unwrap_err();
 }
 
 #[test]
@@ -731,6 +752,7 @@ fn a_long_held_chord_replaces_the_old_one_too() {
 // ---- Task 12: tunable decay constants ----
 
 use spectral_forge::dsp::note_tracker::memory::MemoryTaus;
+use spectral_forge::editor::partial_overlay::NOW_WINDOW_RANGE;
 
 #[test]
 fn defaults_are_the_tuned_taus() {

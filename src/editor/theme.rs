@@ -283,14 +283,10 @@ pub const PARTIAL_BAR_S_MIN: f32 = 0.05;
 pub const PARTIAL_BAR_L0: f32 = 0.05;
 /// Aurora bar half-length gained at strength 1, as a fraction of the rect height.
 pub const PARTIAL_BAR_L1: f32 = 0.34;
-/// Half-width (1x px) of an aurora bar's full-opacity core at the "Bar width" setting 1.0 (half
-/// the note marker radius; the setting multiplies it).
-pub const PARTIAL_BAR_CORE_PX: f32 = 2.5;
-/// Width (1x px) of the soft horizontal falloff on each side of an aurora bar's core at "Bar
-/// width" 1.0 (the setting multiplies it).
-pub const PARTIAL_BAR_FALLOFF_PX: f32 = 6.0;
-/// Aurora bar hover: how far (1x px) beyond the full-opacity core the hit column reaches on each side.
-pub const PARTIAL_BAR_HIT_MARGIN_PX: f32 = 6.0;
+/// Share of an aurora bar's half-width that is its flat, full-opacity core; the rest is the soft
+/// gradient down to zero alpha. The half-width itself follows the semitone spacing on screen and
+/// the "Bar fill" setting (`bar_half_width`), so it has no pixel constant.
+pub const PARTIAL_BAR_CORE_FRAC: f32 = 0.3;
 /// Notes view "now" outline: stroke width (1x px) around the name block of a note playing now.
 pub const PARTIAL_NOW_OUTLINE_PX: f32 = 2.0;
 /// "Now" outline: OKLCH lightness at full strength (brighter than the block, `PARTIAL_NOTE_BLOCK_L`).

@@ -2276,7 +2276,7 @@ mod aurora_bars {
 
     fn bars(mem: &NoteMemory, calm: &CalmMarkers) -> Vec<AuroraBar> {
         let mut out = Vec::new();
-        collect_aurora_bars(rect(), mem, calm, DB_MIN, DB_MAX, 1.0, &mut out);
+        collect_aurora_bars(rect(), mem, calm, DB_MIN, DB_MAX, 1.0, 0.8, &mut out);
         out
     }
 
@@ -2420,7 +2420,7 @@ mod aurora_bars {
         let ctx = egui::Context::default();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            paint_aurora_bars(&painter, bars, rect(), DB_MIN, DB_MAX, 1.0, 1.0, None);
+            paint_aurora_bars(&painter, bars, rect(), DB_MIN, DB_MAX, None);
         });
         let mut meshes = 0;
         let mut verts = 0;
@@ -2535,6 +2535,7 @@ mod bar_hover {
             x,
             y_centre: y,
             half_len,
+            half_w: 8.0,
             strength: 0.62,
             brightness: 1.0,
             live_cents: None,
@@ -2553,13 +2554,16 @@ mod bar_hover {
             bar(57, f32::NAN, 200.0, 50.0),
             bar(57, 100.0, f32::NAN, 50.0),
             bar(57, f32::INFINITY, 200.0, 50.0),
+            AuroraBar { half_w: 0.0, ..bar(57, 100.0, 200.0, 50.0) },
+            AuroraBar { half_w: f32::NAN, ..bar(57, 100.0, 200.0, 50.0) },
+            AuroraBar { half_w: f32::INFINITY, ..bar(57, 100.0, 200.0, 50.0) },
         ];
         for b in bad {
-            assert_eq!(hit_test_bar(pos2(100.0, 200.0), &[b], r, 6.0), None, "{b:?}");
+            assert_eq!(hit_test_bar(pos2(100.0, 200.0), &[b], r), None, "{b:?}");
         }
         // A drawn bar next to a skipped one at the same x still answers.
         let both = [bar(57, 100.0, 200.0, 0.0), bar(58, 102.0, 200.0, 20.0)];
-        assert_eq!(hit_test_bar(pos2(100.0, 200.0), &both, r, 6.0), Some(1));
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0), &both, r), Some(1));
     }
 
     #[test]
@@ -2575,21 +2579,21 @@ mod bar_hover {
     fn bar_hit_anywhere_along_the_column() {
         let b = [bar(57, 100.0, 200.0, 80.0)];
         let r = rect();
-        // Top quarter of the column, inside the core.
-        assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 60.0), &b, r, 6.0), Some(0));
-        assert_eq!(hit_test_bar(pos2(103.0, 200.0 + 70.0), &b, r, 6.0), Some(0));
-        // Within core (2.5 px) + margin (6 px) sideways, but past it misses.
-        assert_eq!(hit_test_bar(pos2(100.0 + 8.0, 200.0), &b, r, 6.0), Some(0));
-        assert_eq!(hit_test_bar(pos2(100.0 + 9.0, 200.0), &b, r, 6.0), None);
+        // Top quarter of the column.
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 60.0), &b, r), Some(0));
+        assert_eq!(hit_test_bar(pos2(103.0, 200.0 + 70.0), &b, r), Some(0));
+        // Sideways exactly the bar's drawn half-width (8 px here).
+        assert_eq!(hit_test_bar(pos2(100.0 + 8.0, 200.0), &b, r), Some(0));
+        assert_eq!(hit_test_bar(pos2(100.0 + 8.1, 200.0), &b, r), None);
         // 30 px beside: miss. Beyond the length: miss.
-        assert_eq!(hit_test_bar(pos2(130.0, 200.0), &b, r, 6.0), None);
-        assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 81.0), &b, r, 6.0), None);
+        assert_eq!(hit_test_bar(pos2(130.0, 200.0), &b, r), None);
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0 - 81.0), &b, r), None);
         // Outside the rect: miss.
-        assert_eq!(hit_test_bar(pos2(100.0, 200.0), &b, Rect::from_min_max(pos2(300.0, 0.0), pos2(800.0, 400.0)), 6.0), None);
+        assert_eq!(hit_test_bar(pos2(100.0, 200.0), &b, Rect::from_min_max(pos2(300.0, 0.0), pos2(800.0, 400.0))), None);
         // Several: the nearest by |dx|.
         let two = [bar(57, 100.0, 200.0, 80.0), bar(58, 108.0, 200.0, 80.0)];
-        assert_eq!(hit_test_bar(pos2(105.0, 200.0), &two, r, 6.0), Some(1));
-        assert_eq!(hit_test_bar(pos2(101.0, 200.0), &two, r, 6.0), Some(0));
+        assert_eq!(hit_test_bar(pos2(105.0, 200.0), &two, r), Some(1));
+        assert_eq!(hit_test_bar(pos2(101.0, 200.0), &two, r), Some(0));
     }
 
     fn note(id: u32, f0: f32, level: f32) -> CompactNote {
@@ -2857,7 +2861,7 @@ mod note_line {
         let (blocks, _) = collect(&mem);
         let mut bars: Vec<AuroraBar> = Vec::new();
         // No Calm sample rate: the bars use the memory's.
-        collect_aurora_bars(rect(), &mem, &CalmMarkers::new(), DB_MIN, DB_MAX, 1.0, &mut bars);
+        collect_aurora_bars(rect(), &mem, &CalmMarkers::new(), DB_MIN, DB_MAX, 1.0, 0.8, &mut bars);
         assert_eq!(bars.len(), blocks.len(), "{bars:?}");
         for (bar, block) in bars.iter().zip(&blocks) {
             assert_eq!(bar.midi, block.midi);
@@ -3853,7 +3857,7 @@ mod aurora_tuning {
         CompactNote, OverlayItem, OverlayNoteFrame, OverlaySource, PartialState,
     };
     use spectral_forge::editor::partial_overlay::{
-        collect_note_line, freq_to_x, note_line_layout, paint_aurora_bars, paint_partial_overlay, AuroraBar, CalmMarkers,
+        collect_aurora_bars, collect_note_line, freq_to_x, note_line_layout, paint_aurora_bars, paint_partial_overlay, AuroraBar, CalmMarkers,
         NoteTrail, NotesLayers, OverlayGui, PartialsOverlaySettings, TrailHistory,
     };
     use spectral_forge::editor::theme as th;
@@ -3875,14 +3879,15 @@ mod aurora_tuning {
         freq_to_x(freq_of_midi(midi), rect(), SR / 2.0).unwrap()
     }
 
-    // ---- bar width ----
+    // ---- bar fill: width relative to the semitone spacing ----
 
-    fn one_bar() -> AuroraBar {
+    fn one_bar(half_w: f32) -> AuroraBar {
         AuroraBar {
             midi: 57,
             x: 400.0,
             y_centre: 200.0,
             half_len: 100.0,
+            half_w,
             strength: 1.0,
             brightness: 1.0,
             live_cents: None,
@@ -3891,46 +3896,107 @@ mod aurora_tuning {
         }
     }
 
-    /// (full x extent, x extent of the full-opacity core) of the vertices of the one bar painted
-    /// with width multiplier `mul`, over the rows nearest the centre.
-    fn bar_extents(mul: f32) -> (f32, f32) {
+    fn mesh_vertices(bars: &[AuroraBar], r: Rect) -> Vec<Vec<egui::epaint::Vertex>> {
         let ctx = egui::Context::default();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            paint_aurora_bars(&painter, &[one_bar()], rect(), DB_MIN, DB_MAX, 1.0, mul, None);
+            paint_aurora_bars(&painter, bars, r, DB_MIN, DB_MAX, None);
         });
-        let mut verts = Vec::new();
-        for cs in &out.shapes {
-            if let Shape::Mesh(m) = &cs.shape {
-                verts.extend(m.vertices.iter().filter(|v| (v.pos.y - 200.0).abs() < 100.0 / 11.0 + 0.01).copied());
-            }
-        }
-        assert!(!verts.is_empty());
-        let (lo, hi) = verts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.pos.x), hi.max(v.pos.x)));
-        let amax = verts.iter().map(|v| v.color.a()).max().unwrap();
-        let core: Vec<f32> = verts.iter().filter(|v| v.color.a() == amax).map(|v| v.pos.x).collect();
-        let (clo, chi) = core.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-        (hi - lo, chi - clo)
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Mesh(m) => Some(m.vertices.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn x_extent<'a>(v: impl Iterator<Item = &'a egui::epaint::Vertex>) -> (f32, f32) {
+        v.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.pos.x), hi.max(v.pos.x)))
     }
 
     #[test]
-    fn bar_width_scales_core_and_falloff() {
-        assert_eq!((th::PARTIAL_BAR_CORE_PX, th::PARTIAL_BAR_FALLOFF_PX), (2.5, 6.0), "half the old widths");
+    fn bar_is_drawn_to_its_half_width_with_a_core_fraction() {
+        assert_eq!(th::PARTIAL_BAR_CORE_FRAC, 0.3);
         // The rows nearest the centre are at t = +-1/11: the bar is narrowed by sqrt(1 - t^2).
         let narrow = (1.0f32 - 1.0 / 121.0).sqrt();
-        let (full1, core1) = bar_extents(1.0);
-        assert!((full1 - 2.0 * (2.5 + 6.0) * narrow).abs() < 0.05, "{full1}");
-        assert!((core1 - 2.0 * 2.5 * narrow).abs() < 0.05, "{core1}");
-        for mul in [0.5, 2.0, 3.0] {
-            let (full, core) = bar_extents(mul);
-            assert!((full / full1 - mul).abs() < 0.01, "full width x{mul}: {full} vs {full1}");
-            assert!((core / core1 - mul).abs() < 0.01, "core width x{mul}: {core} vs {core1}");
+        for half_w in [2.0f32, 6.5] {
+            let meshes = mesh_vertices(&[one_bar(half_w)], rect());
+            let verts: Vec<_> =
+                meshes[0].iter().filter(|v| (v.pos.y - 200.0).abs() < 100.0 / 11.0 + 0.01).copied().collect();
+            let (lo, hi) = x_extent(verts.iter());
+            assert!((hi - lo - 2.0 * half_w * narrow).abs() < 0.01, "total width {} at {half_w}", hi - lo);
+            let amax = verts.iter().map(|v| v.color.a()).max().unwrap();
+            let (clo, chi) = x_extent(verts.iter().filter(|v| v.color.a() == amax));
+            assert!((chi - clo - 2.0 * 0.3 * half_w * narrow).abs() < 0.01, "core width {}", chi - clo);
+            // The gradient ends at zero alpha.
+            assert!(verts.iter().filter(|v| v.pos.x == lo || v.pos.x == hi).all(|v| v.color.a() == 0));
         }
-        // Out of range / non-finite multipliers are clamped, never a panic.
-        let (wide, _) = bar_extents(50.0);
-        assert!((wide / full1 - 3.0).abs() < 0.01);
-        let (nan, _) = bar_extents(f32::NAN);
-        assert!((nan / full1 - 1.0).abs() < 0.01);
+    }
+
+    /// Bars of every semitone of `midis`, all strong, collected on `r` with `bar_fill`.
+    fn neighbour_bars(r: Rect, midis: std::ops::Range<i32>, bar_fill: f32) -> Vec<AuroraBar> {
+        let mut m = NoteMemory::new();
+        m.begin_hop(1, SR, 2048);
+        for midi in midis {
+            m.add(freq_of_midi(midi), -20.0, 1.0, 1.0, 5.0);
+        }
+        let mut out = Vec::new();
+        collect_aurora_bars(r, &m, &CalmMarkers::new(), DB_MIN, DB_MAX, 1.0, bar_fill, &mut out);
+        out
+    }
+
+    /// x distance of one semitone on `r`'s axis.
+    fn semitone_px(r: Rect) -> f32 {
+        freq_to_x(freq_of_midi(70), r, SR / 2.0).unwrap() - freq_to_x(freq_of_midi(69), r, SR / 2.0).unwrap()
+    }
+
+    #[test]
+    fn adjacent_bars_never_overlap() {
+        for width in [400.0f32, 800.0, 1600.0] {
+            let r = Rect::from_min_max(pos2(10.0, 20.0), pos2(10.0 + width, 420.0));
+            let spacing = semitone_px(r);
+            for bar_fill in [0.3f32, 0.55, 0.8, 1.0] {
+                let bars = neighbour_bars(r, 16..100, bar_fill);
+                assert_eq!(bars.len(), 84);
+                // What is drawn, not only what the field says.
+                let extents: Vec<_> = mesh_vertices(&bars, r).iter().map(|v| x_extent(v.iter())).collect();
+                assert_eq!(extents.len(), bars.len());
+                for w in extents.windows(2) {
+                    let gap = w[1].0 - w[0].1;
+                    assert!(gap > -0.01, "overlap {gap} px at width {width}, fill {bar_fill}");
+                }
+                for (w, b) in bars.windows(2).zip(&bars) {
+                    let gap = (w[1].x - w[1].half_w) - (w[0].x + w[0].half_w);
+                    assert!((gap - (1.0 - bar_fill) * spacing).abs() < 0.01, "gap {gap} at fill {bar_fill}");
+                    assert!((b.half_w - 0.5 * bar_fill * spacing).abs() < 0.01);
+                }
+            }
+        }
+        // The default leaves a fifth of the spacing free; out of range / NaN fills are clamped.
+        let r = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0));
+        let spacing = semitone_px(r);
+        let half = |fill: f32| neighbour_bars(r, 57..58, fill)[0].half_w;
+        let default = PartialsOverlaySettings::default().bar_fill;
+        assert_eq!(default, 0.8);
+        assert!((spacing - 2.0 * half(default) - 0.2 * spacing).abs() < 0.01);
+        assert_eq!(half(50.0), half(1.0));
+        assert_eq!(half(0.0), half(0.3));
+        assert_eq!(half(f32::NAN), half(0.8));
+    }
+
+    #[test]
+    fn narrow_rect_bars_keep_a_positive_finite_width() {
+        for width in [1.0f32, 20.0, 100.0] {
+            let r = Rect::from_min_max(pos2(0.0, 0.0), pos2(width, 400.0));
+            let bars = neighbour_bars(r, 16..100, 0.3);
+            assert_eq!(bars.len(), 84);
+            assert!(bars.iter().all(|b| b.half_w.is_finite() && b.half_w > 0.0), "width {width}");
+            assert!(mesh_vertices(&bars, r).iter().flatten().all(|v| v.pos.x.is_finite()));
+        }
+        // No width at all: no bar rather than a degenerate one.
+        let r = Rect::from_min_max(pos2(0.0, 0.0), pos2(0.0, 400.0));
+        assert!(neighbour_bars(r, 16..100, 0.8).is_empty());
     }
 
     fn calm_note(id: u32) -> CompactNote {
@@ -3938,9 +4004,10 @@ mod aurora_tuning {
     }
 
     #[test]
-    fn bar_hover_hit_width_follows_bar_width() {
+    fn bar_hover_hit_width_is_the_drawn_half_width() {
         let r = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0));
-        let hover = |bar_width: f32, dx: f32| {
+        let spacing = semitone_px(r);
+        for bar_fill in [0.3f32, 0.8, 1.0] {
             let mut gui = OverlayGui::new();
             for hop in 1..=30 {
                 let mut f = Box::new(OverlayNoteFrame::EMPTY);
@@ -3956,21 +4023,21 @@ mod aurora_tuning {
             for _ in 0..200 {
                 gui.layers.memory.add(A3, -50.0, 1.0, 1.0, 0.05);
             }
-            let s = PartialsOverlaySettings { enabled: true, view: 1, bar_width, ..Default::default() };
+            let s = PartialsOverlaySettings { enabled: true, view: 1, bar_fill, ..Default::default() };
             let ctx = egui::Context::default();
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 gui.paint(&painter, r, None, &s, DB_MIN, DB_MAX);
             });
             let b = gui.layers.bar_scratch[0];
-            let on = pos2(b.x + dx, b.y_centre - b.half_len * 0.75);
-            gui.hovered_text(r, on, DB_MIN, DB_MAX, 1.0, 1).is_some()
-        };
-        // Hit half-width is core * width + 6 px: 8.5 px at 1x, 13.5 at 3x, 7.25 at 0.5x.
-        assert!(hover(1.0, 8.0) && !hover(1.0, 9.0));
-        assert!(hover(3.0, 13.0), "3x hit");
-        assert!(!hover(3.0, 14.0), "3x miss");
-        assert!(hover(0.5, 7.0) && !hover(0.5, 7.6));
+            let want = 0.5 * bar_fill * spacing;
+            let mut hover = |dx: f32| {
+                let on = pos2(b.x + dx, b.y_centre - b.half_len * 0.75);
+                gui.hovered_text(r, on, DB_MIN, DB_MAX, 1.0, 1).is_some()
+            };
+            assert!(hover(want - 0.02) && hover(-(want - 0.02)), "fill {bar_fill}");
+            assert!(!hover(want + 0.02) && !hover(-(want + 0.02)), "fill {bar_fill}");
+        }
     }
 
     // ---- settings -> memory ----
@@ -4048,16 +4115,16 @@ mod aurora_tuning {
         let h = OverlayGuiHandles::from_shared(&sh);
         let mut gui = OverlayGui::new();
         let mut s = PartialsOverlaySettings {
-            bar_width: 9.0,
+            bar_fill: 9.0,
             bar_decay_s: f32::NAN,
             key_window_s: 1.0,
             now_window_s: 0.2,
             ..Default::default()
         };
         gui.update(&h, &mut s, StereoLink::Linked);
-        assert_eq!((s.bar_width, s.bar_decay_s, s.key_window_s, s.now_window_s), (3.0, TAU_BARS_S, 5.0, 0.2));
+        assert_eq!((s.bar_fill, s.bar_decay_s, s.key_window_s, s.now_window_s), (1.0, TAU_BARS_S, 10.0, 0.4));
         let t = gui.layers.memory.taus();
-        assert_eq!((t.bars, t.key, t.chord), (TAU_BARS_S, 5.0, 0.2));
+        assert_eq!((t.bars, t.key, t.chord), (TAU_BARS_S, 10.0, 0.4));
         s.now_window_s = TAU_CHORD_S;
         s.key_window_s = TAU_KEY_S;
         gui.update(&h, &mut s, StereoLink::Linked);
@@ -4205,5 +4272,151 @@ mod aurora_tuning {
             assert!(line.contains_rect(r.3), "outline clip {:?} not inside the line {:?}", r.3, line);
         }
         assert!(o.iter().any(|r| r.0 - 11.0 < line.left()), "one block overhangs the line without the clip");
+    }
+}
+
+// ---- Note aurora Task 13: hover help of the Tune panel ----
+
+mod tune_help {
+    use nih_plug_egui::egui::{self, pos2, Pos2, Rect, Shape};
+    use spectral_forge::editor::partial_overlay::{help, OverlayGui, PartialsOverlaySettings};
+    use spectral_forge::params::StereoLink;
+
+    const LABELS: [&str; 13] = [
+        "Threshold", "Gate", "Coast", "SC mode", "Matcher", "Pruning", "Note tol", "Calm", "Layers", "Bar fill",
+        "Bar decay", "Key window", "Now window",
+    ];
+
+    #[test]
+    fn every_tune_control_has_short_help() {
+        let ids: Vec<&str> = help::ALL.iter().map(|h| h.0).collect();
+        for label in LABELS.iter().chain(&["Bars", "Names", "Harmony"]) {
+            assert!(ids.contains(label), "no help entry for {label}");
+        }
+        assert_eq!(ids.len(), LABELS.len() + 3);
+        for (id, text) in help::ALL {
+            assert!(!text.trim().is_empty(), "{id}");
+            assert!(text.chars().count() <= 200, "{id}: {} chars", text.chars().count());
+        }
+    }
+
+    struct Panel {
+        ctx: egui::Context,
+        gui: OverlayGui,
+        s: PartialsOverlaySettings,
+        /// Clock of the fed input, seconds (egui measures pointer velocity and click age by it).
+        time: f64,
+    }
+
+    impl Panel {
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1400.0, 900.0));
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, ..Default::default() };
+            let (gui, s) = (&mut self.gui, &mut self.s);
+            let out = self.ctx.run(input, |ctx| {
+                gui.controls_ui(ctx, screen.shrink(50.0), s, StereoLink::Linked, 1.0);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(t) => Some((t.galley.job.text.clone(), t.galley.rect.translate(t.pos.to_vec2()))),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// A panel with the Tune disclosure open, and its texts.
+        fn open() -> (Self, Vec<(String, Rect)>) {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|st| {
+                st.interaction.tooltip_delay = 0.0;
+                st.interaction.show_tooltips_only_when_still = false;
+            });
+            let s = PartialsOverlaySettings { enabled: true, view: 1, ..Default::default() };
+            let mut p = Self { ctx, gui: OverlayGui::new(), s, time: 0.0 };
+            p.frame(vec![]);
+            let texts = p.frame(vec![]);
+            let at = texts.iter().find(|t| t.0 == "Tune").expect("Tune button").1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            p.frame(vec![egui::Event::PointerMoved(at)]);
+            p.frame(vec![button(true)]);
+            p.frame(vec![button(false)]);
+            p.frame(vec![egui::Event::PointerMoved(pos2(5.0, 890.0))]);
+            let texts = p.frame(vec![]);
+            (p, texts)
+        }
+
+        /// The texts on screen while the pointer rests at `at`.
+        fn hover(&mut self, at: Pos2) -> Vec<String> {
+            self.frame(vec![egui::Event::PointerGone]);
+            // egui shows no tooltip while the last click is more recent than the last pointer
+            // movement: let the click age, then move between two positions (egui counts
+            // movement only from a velocity).
+            self.time += 1.0;
+            self.frame(vec![]);
+            self.frame(vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![]);
+            self.frame(vec![]).into_iter().map(|t| t.0).collect()
+        }
+    }
+
+    fn help_of(id: &str) -> &'static str {
+        help::ALL.iter().find(|h| h.0 == id).unwrap().1
+    }
+
+    #[test]
+    fn hovering_each_label_and_control_shows_its_help() {
+        let (mut p, texts) = Panel::open();
+        let find = |t: &str| texts.iter().rev().find(|x| x.0 == t).unwrap_or_else(|| panic!("no text {t}")).1.center();
+        // (control id, point to hover): every label, every button, every slider's rail and value.
+        let mut points: Vec<(&str, Pos2)> = LABELS.iter().map(|l| (*l, find(l))).collect();
+        for (id, button) in [
+            ("SC mode", "Mono"),
+            ("SC mode", "Stereo"),
+            ("Matcher", "Simple"),
+            ("Matcher", "Full"),
+            ("Pruning", "Level"),
+            ("Pruning", "Mask"),
+            ("Bars", "Bars"),
+            ("Names", "Names"),
+            ("Harmony", "Harmony"),
+        ] {
+            points.push((id, find(button)));
+        }
+        for d in ["1/128", "1/64", "1/32", "1/16", "1/8", "1/4"] {
+            points.push(("Calm", find(d)));
+        }
+        // The second grid column starts at the first button of the SC mode row.
+        let column_x = find("Mono").x;
+        for (id, value) in [
+            ("Threshold", "-60 dB"),
+            ("Gate", "3.0 %"),
+            ("Coast", "2 hops"),
+            ("Note tol", "30 c"),
+            ("Bar fill", "80%"),
+            ("Bar decay", "3.0 s"),
+            ("Key window", "60.0 s"),
+            ("Now window", "0.5 s"),
+        ] {
+            points.push((id, pos2(column_x + 20.0, find(id).y)));
+            points.push((id, find(value)));
+        }
+        for (id, at) in points {
+            let shown = p.hover(at);
+            assert!(shown.iter().any(|t| t == help_of(id)), "{id} at {at:?}: {shown:?}");
+            assert!(p.gui.over_tune_panel(at), "{id} at {at:?} is inside the Tune panel");
+        }
+        // Away from the panel no help shows.
+        let away = pos2(100.0, 800.0);
+        assert!(!p.gui.over_tune_panel(away));
+        let shown = p.hover(away);
+        assert!(help::ALL.iter().all(|h| !shown.iter().any(|t| t == h.1)));
     }
 }

@@ -75,9 +75,10 @@ pub struct PartialsOverlaySettings {
     pub show_note_line: bool,
     /// Notes view layer: the chord label and key readout. A missing field loads as false.
     pub show_harmony: bool,
-    /// Aurora bar width multiplier of the core and falloff widths (`BAR_WIDTH_RANGE`, default 1).
-    #[serde(deserialize_with = "bar_width_from_saved")]
-    pub bar_width: f32,
+    /// How much of the semitone spacing an aurora bar fills, gradient included
+    /// (`BAR_FILL_RANGE`, default 0.8; at 1.0 neighbouring gradients just touch).
+    #[serde(deserialize_with = "bar_fill_from_saved")]
+    pub bar_fill: f32,
     /// Time constant of the bar memory, seconds (`BAR_DECAY_RANGE`, default 3).
     #[serde(deserialize_with = "bar_decay_from_saved")]
     pub bar_decay_s: f32,
@@ -90,15 +91,17 @@ pub struct PartialsOverlaySettings {
     pub now_window_s: f32,
 }
 
-/// Allowed range and default of `PartialsOverlaySettings::bar_width`.
-pub const BAR_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
-pub const BAR_WIDTH_DEFAULT: f32 = 1.0;
+/// Allowed range and default of `PartialsOverlaySettings::bar_fill`. At most 1.0, so bars of
+/// adjacent semitones never overlap.
+pub const BAR_FILL_RANGE: std::ops::RangeInclusive<f32> = 0.3..=1.0;
+pub const BAR_FILL_DEFAULT: f32 = 0.8;
 /// Allowed range of `bar_decay_s` (the default is `TAU_BARS_S`).
 pub const BAR_DECAY_RANGE: std::ops::RangeInclusive<f32> = 1.0..=12.0;
 /// Allowed range of `key_window_s` (the default is `TAU_KEY_S`).
-pub const KEY_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 5.0..=600.0;
-/// Allowed range of `now_window_s` (the default is `TAU_CHORD_S`).
-pub const NOW_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 0.2..=2.0;
+pub const KEY_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 10.0..=600.0;
+/// Allowed range of `now_window_s` (the default is `TAU_CHORD_S`). Below 0.4 s notes of evidence
+/// weight 0.5 never reach the chord threshold (`tests/note_memory.rs`, the minimum-window test).
+pub const NOW_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 0.4..=2.0;
 
 /// `v` clamped into `range`; `default` for a non-finite `v`.
 fn clamp_setting(v: f32, range: &std::ops::RangeInclusive<f32>, default: f32) -> f32 {
@@ -106,8 +109,8 @@ fn clamp_setting(v: f32, range: &std::ops::RangeInclusive<f32>, default: f32) ->
 }
 
 /// Serde helpers: a saved value outside its range loads clamped, a non-finite one as the default.
-fn bar_width_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
-    Ok(clamp_setting(f32::deserialize(d)?, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT))
+fn bar_fill_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(clamp_setting(f32::deserialize(d)?, &BAR_FILL_RANGE, BAR_FILL_DEFAULT))
 }
 fn bar_decay_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     Ok(clamp_setting(f32::deserialize(d)?, &BAR_DECAY_RANGE, TAU_BARS_S))
@@ -143,7 +146,7 @@ impl Default for PartialsOverlaySettings {
             show_bars: true,
             show_note_line: true,
             show_harmony: false,
-            bar_width: BAR_WIDTH_DEFAULT,
+            bar_fill: BAR_FILL_DEFAULT,
             bar_decay_s: TAU_BARS_S,
             key_window_s: TAU_KEY_S,
             now_window_s: TAU_CHORD_S,
@@ -1128,27 +1131,25 @@ pub fn format_bar_hover(midi: i32, live_cents: Option<f32>, strength: f32) -> St
     }
 }
 
-/// The bar under `cursor`, if any: the bar whose rectangle `[x ± (core + hit_margin)] ×
-/// [y_centre ± half_len]` contains the cursor (`core` = `PARTIAL_BAR_CORE_PX`, so the hit column
-/// is the bar's full-opacity core plus a margin, over its whole length). The cursor must also be
-/// inside `rect`. The nearest bar by horizontal distance wins when several qualify. Returns the
-/// index into `bars`. Bars the painter skips (`half_len <= 0` or a non-finite field) are never
-/// hit. Design §5.6.
+/// The bar under `cursor`, if any: the bar whose rectangle `[x ± half_w] × [y_centre ±
+/// half_len]` contains the cursor, `half_w` being the drawn total half-width (so a hover never
+/// reaches over a neighbouring semitone's bar), over the bar's whole length. The cursor must also
+/// be inside `rect`. The nearest bar by horizontal distance wins when several qualify. Returns the
+/// index into `bars`. Bars the painter skips (`bar_is_drawn`) are never hit. Design §5.6.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
-pub fn hit_test_bar(cursor: Pos2, bars: &[AuroraBar], rect: Rect, hit_margin: f32) -> Option<usize> {
+pub fn hit_test_bar(cursor: Pos2, bars: &[AuroraBar], rect: Rect) -> Option<usize> {
     if !rect.contains(cursor) {
         return None;
     }
-    let half_w = th::PARTIAL_BAR_CORE_PX + hit_margin;
     let mut best: Option<(f32, usize)> = None;
     for (i, b) in bars.iter().enumerate() {
         // Same skip rule as the painter: no hit on a bar that is not drawn.
-        if !(b.half_len > 0.0 && b.x.is_finite() && b.y_centre.is_finite() && b.half_len.is_finite()) {
+        if !bar_is_drawn(b) {
             continue;
         }
         let dx = (cursor.x - b.x).abs();
-        if dx <= half_w && (cursor.y - b.y_centre).abs() <= b.half_len && best.map_or(true, |(bd, _)| dx < bd) {
+        if dx <= b.half_w && (cursor.y - b.y_centre).abs() <= b.half_len && best.map_or(true, |(bd, _)| dx < bd) {
             best = Some((dx, i));
         }
     }
@@ -1344,6 +1345,8 @@ pub struct AuroraBar {
     pub y_centre: f32,
     /// Half the bar's length, capped so the bar stays inside the rect.
     pub half_len: f32,
+    /// Half the bar's total width, gradient included (`bar_half_width`).
+    pub half_w: f32,
     /// Memory strength of the semitone, 0..1.
     pub strength: f32,
     /// Display brightness, `PARTIAL_BAR_BRIGHT_MIN..=1`.
@@ -1356,13 +1359,39 @@ pub struct AuroraBar {
     pub level_db: f32,
 }
 
+/// True when the painter draws `b` (and so the hover may hit it): positive finite half-length
+/// and half-width at a finite position.
+fn bar_is_drawn(b: &AuroraBar) -> bool {
+    b.x.is_finite()
+        && b.y_centre.is_finite()
+        && b.half_len.is_finite()
+        && b.half_len > 0.0
+        && b.half_w.is_finite()
+        && b.half_w > 0.0
+}
+
+/// Total half-width (core and gradient) of the aurora bar of semitone `midi`: `bar_fill` (clamped
+/// to `BAR_FILL_RANGE`) times half the x distance between adjacent semitones there, measured with
+/// `freq_to_x` at `midi - 0.5` and `midi + 0.5`. So neighbouring bars never overlap: at 1.0 their
+/// gradients touch, below it a gap of `1 - bar_fill` of the spacing stays. 0 on a rect of no width.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn bar_half_width(midi: i32, rect: Rect, axis_max_hz: f32, bar_fill: f32) -> f32 {
+    let x_at = |m: f32| freq_to_x(440.0 * 2f32.powf((m - 69.0) / 12.0), rect, axis_max_hz);
+    let spacing_at = |m: f32| Some(x_at(m + 0.5)? - x_at(m - 0.5)?);
+    // A semitone with an edge off the axis: on a log axis all are equally wide, so take A4's.
+    let spacing = spacing_at(midi as f32).or_else(|| spacing_at(69.0)).unwrap_or(0.0);
+    0.5 * spacing * clamp_setting(bar_fill, &BAR_FILL_RANGE, BAR_FILL_DEFAULT)
+}
+
 /// Fills `out` (cleared first) with one bar per semitone of `memory` whose strength exceeds
 /// `PARTIAL_BAR_S_MIN` and whose frequency is on the axis (`freq_to_x`; the sample rate comes
 /// from `calm`, else from the memory). Bars are placed at the semitone centre; the y is that of
 /// the live note's smoothed (f0, level) when a live note of `calm` maps to the semitone, else of
 /// the bin's last level (`point_pos`, so a level below `db_min` omits the bar). The half-length
-/// is `rect.height() * (L0 + L1 * strength) * (0.5 + 0.5 * conf)`, capped to the rect. At most
-/// `MEMORY_BINS` (120) bars.
+/// is `rect.height() * (L0 + L1 * strength) * (0.5 + 0.5 * conf)`, capped to the rect; the
+/// half-width is `bar_half_width` for `bar_fill` (a bar without width, on a rect of none, is
+/// omitted). At most `MEMORY_BINS` (120) bars.
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
 pub fn collect_aurora_bars(
@@ -1372,6 +1401,7 @@ pub fn collect_aurora_bars(
     db_min: f32,
     db_max: f32,
     scale: f32,
+    bar_fill: f32,
     out: &mut Vec<AuroraBar>,
 ) {
     out.clear();
@@ -1403,11 +1433,16 @@ pub fn collect_aurora_bars(
         let conf = if bin.conf.is_finite() { bin.conf.clamp(0.0, 1.0) } else { 0.0 };
         let want = rect.height() * (th::PARTIAL_BAR_L0 + th::PARTIAL_BAR_L1 * strength) * (0.5 + 0.5 * conf);
         let half_len = want.min(y_centre - rect.top()).min(rect.bottom() - y_centre).max(0.0);
+        let half_w = bar_half_width(midi, rect, axis_max, bar_fill);
+        if !(half_w > 0.0) {
+            continue;
+        }
         out.push(AuroraBar {
             midi,
             x,
             y_centre,
             half_len,
+            half_w,
             strength,
             brightness: th::PARTIAL_BAR_BRIGHT_MIN + (1.0 - th::PARTIAL_BAR_BRIGHT_MIN) * strength,
             live_cents,
@@ -1436,9 +1471,9 @@ fn bar_falloff(u: f32) -> f32 {
 }
 
 /// Paints `bars` as one `egui::Mesh` each, clipped to `rect`: a grid with per-vertex alpha, a
-/// smoothstep from 0 at the tips to full at the centre along the length, a flat core of
-/// `PARTIAL_BAR_CORE_PX` then a Gaussian-like falloff over `PARTIAL_BAR_FALLOFF_PX` across (both
-/// times `width_mul`, the `bar_width` setting), narrowing toward the tips (soft rounded ends). The colour is the overlay colour of the bar's
+/// smoothstep from 0 at the tips to full at the centre along the length; across, a flat core of
+/// `PARTIAL_BAR_CORE_FRAC` of the bar's `half_w` then a Gaussian-like falloff to zero alpha at
+/// `half_w`, narrowing toward the tips (soft rounded ends). The colour is the overlay colour of the bar's
 /// level with the bar's pitch-class hue; alpha is the overlay alpha times the bar's brightness.
 /// `dim` (indexed by `midi.rem_euclid(12)`) multiplies the alpha by `PARTIAL_BAR_DIM` for classes
 /// that are `false`. Draws no background, border or axis.
@@ -1450,22 +1485,18 @@ pub fn paint_aurora_bars(
     rect: Rect,
     db_min: f32,
     db_max: f32,
-    scale: f32,
-    width_mul: f32,
     dim: Option<&[bool; 12]>,
 ) {
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    let width_mul = clamp_setting(width_mul, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT);
-    let core = th::scaled(th::PARTIAL_BAR_CORE_PX * width_mul, scale);
-    let fall = th::scaled(th::PARTIAL_BAR_FALLOFF_PX * width_mul, scale);
-    // Column offsets in units of the full half-width: core edge, then Gaussian samples.
+    // Column offsets in units of the half-width: core edge, then Gaussian samples.
+    let core = th::PARTIAL_BAR_CORE_FRAC;
+    let fall = 1.0 - core;
     let cols: [f32; BAR_COLS] = {
-        let w = core + fall;
-        let at = |f: f32| (core + fall * f) / w;
-        [-1.0, -at(0.6), -at(0.3), -core / w, 0.0, core / w, at(0.3), at(0.6), 1.0]
+        let at = |f: f32| core + fall * f;
+        [-1.0, -at(0.6), -at(0.3), -core, 0.0, core, at(0.3), at(0.6), 1.0]
     };
     for bar in bars {
-        if !(bar.x.is_finite() && bar.y_centre.is_finite() && bar.half_len.is_finite() && bar.half_len > 0.0) {
+        if !bar_is_drawn(bar) {
             continue;
         }
         let base = partial_color(bar.level_db, db_min, db_max, bar.hue_deg, 1.0);
@@ -1482,8 +1513,8 @@ pub fn paint_aurora_bars(
             let narrow = (1.0 - v * v).max(0.0).sqrt();
             let y = bar.y_centre + t * bar.half_len;
             for &c in cols.iter() {
-                let dx = c * (core + fall) * narrow;
-                let u = if c.abs() * (core + fall) <= core { 0.0 } else { (c.abs() * (core + fall) - core) / fall };
+                let dx = c * bar.half_w * narrow;
+                let u = if c.abs() <= core { 0.0 } else { (c.abs() - core) / fall };
                 let alpha = peak * along * bar_falloff(u);
                 let col = egui::Color32::from_rgba_unmultiplied(r, g, b, (alpha * 255.0).round().clamp(0.0, 255.0) as u8);
                 mesh.colored_vertex(pos2(bar.x + dx, y), col);
@@ -1995,8 +2026,8 @@ fn paint_notes_view(
     // Bars first: under the trail, the member dots and the outlines. The one call site.
     if settings.show_bars {
         let NotesLayers { memory, bar_scratch, .. } = layers;
-        collect_aurora_bars(rect, memory, calm, db_min, db_max, scale, bar_scratch);
-        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, scale, settings.bar_width, dim);
+        collect_aurora_bars(rect, memory, calm, db_min, db_max, scale, settings.bar_fill, bar_scratch);
+        paint_aurora_bars(painter, bar_scratch, rect, db_min, db_max, dim);
     } else {
         // No bars this frame: the bar hover must not read last frame's.
         layers.bar_scratch.clear();
@@ -2406,8 +2437,6 @@ pub struct OverlayGui {
     /// (source, sidechain mode for SC sources, stereo mode): a change clears the trail.
     last_key: Option<(u8, u8, u8)>,
     last_tune: Option<(u32, u32, u32, u8, u8, u8, u32)>,
-    /// `bar_width` of the last `paint`, so the bar hover uses the width that was drawn.
-    bar_width: f32,
     last_source: Option<u8>,
     last_view: Option<u8>,
     tune_open: bool,
@@ -2442,7 +2471,6 @@ impl OverlayGui {
             just_opened: true,
             last_key: None,
             last_tune: None,
-            bar_width: BAR_WIDTH_DEFAULT,
             last_source: None,
             last_view: None,
             tune_open: false,
@@ -2485,7 +2513,7 @@ impl OverlayGui {
     pub fn update_at(&mut self, now: std::time::Instant, h: &OverlayGuiHandles, s: &mut PartialsOverlaySettings, stereo: StereoLink) {
         // The memory's decay constants follow the sliders (clamped to their ranges); cheap, so
         // pushed every call. Changing one only changes later decay.
-        s.bar_width = clamp_setting(s.bar_width, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT);
+        s.bar_fill = clamp_setting(s.bar_fill, &BAR_FILL_RANGE, BAR_FILL_DEFAULT);
         s.bar_decay_s = clamp_setting(s.bar_decay_s, &BAR_DECAY_RANGE, TAU_BARS_S);
         s.key_window_s = clamp_setting(s.key_window_s, &KEY_WINDOW_RANGE, TAU_KEY_S);
         s.now_window_s = clamp_setting(s.now_window_s, &NOW_WINDOW_RANGE, TAU_CHORD_S);
@@ -2690,17 +2718,12 @@ impl OverlayGui {
     /// Design §5.6.
     ///
     /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
-    pub fn hovered_bar(&self, rect: Rect, cursor: Pos2, scale: f32) -> Option<String> {
+    pub fn hovered_bar(&self, rect: Rect, cursor: Pos2) -> Option<String> {
         if self.over_controls(cursor) {
             return None;
         }
-        // `hit_test_bar` adds the 1x core itself; scale core + margin together.
-        // The hit column follows the drawn width: core * bar_width, plus the margin.
-        let core = th::PARTIAL_BAR_CORE_PX;
-        let wide = core * self.bar_width;
-        let margin = th::scaled(wide + th::PARTIAL_BAR_HIT_MARGIN_PX, scale) - core;
         let bars = &self.layers.bar_scratch;
-        hit_test_bar(cursor, bars, rect, margin).map(|i| {
+        hit_test_bar(cursor, bars, rect).map(|i| {
             let b = &bars[i];
             format_bar_hover(b.midi, b.live_cents, b.strength)
         })
@@ -2734,7 +2757,6 @@ impl OverlayGui {
         db_max: f32,
     ) {
         let cursor = cursor.filter(|c| !self.over_controls(*c));
-        self.bar_width = clamp_setting(settings.bar_width, &BAR_WIDTH_RANGE, BAR_WIDTH_DEFAULT);
         paint_partial_overlay(
             painter, rect, &self.trail, &self.calm, &self.note_trail, &self.note_calm, &mut self.layers, cursor, settings,
             db_min, db_max,
@@ -2752,7 +2774,7 @@ impl OverlayGui {
             self.hovered_note(rect, cursor, db_min, db_max, scale)
                 .map(|n| format_note_hover(&n))
                 .or_else(|| self.hovered_chord_label(cursor))
-                .or_else(|| self.hovered_bar(rect, cursor, scale))
+                .or_else(|| self.hovered_bar(rect, cursor))
         } else {
             self.hovered_marker(rect, cursor, db_min, db_max, scale).map(|p| format_partial_hover(&p))
         }
@@ -2761,6 +2783,14 @@ impl OverlayGui {
     /// True when `cursor` is inside the controls row or the open Tune panel.
     fn over_controls(&self, cursor: Pos2) -> bool {
         self.row_rect.is_some_and(|r| r.contains(cursor)) || self.tune_rect.is_some_and(|r| r.contains(cursor))
+    }
+
+    /// True when `cursor` is inside the open Tune panel. The editor shows no plot tooltip there:
+    /// the panel's controls have their own hover help (`help`). UI spec §10.4, §10.5.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn over_tune_panel(&self, cursor: Pos2) -> bool {
+        self.tune_rect.is_some_and(|r| r.contains(cursor))
     }
 
     /// The controls row at the top-right inside `curve_rect` and, when open, the Tune panel
@@ -2848,15 +2878,16 @@ impl OverlayGui {
                     .inner_margin(margin)
                     .show(ui, |ui| {
                         egui::Grid::new("partials_overlay_tune_grid").show(ui, |ui| {
-                            ui.label(egui::RichText::new("Threshold").color(th::LABEL_DIM));
+                            tune_label(ui, "Threshold", help::THRESHOLD);
                             ui.add(
                                 egui::Slider::new(&mut s.rel_threshold_db, -100.0..=-20.0)
                                     .step_by(1.0)
                                     .custom_formatter(|v, _| format!("{:.0} dB", v)),
-                            );
+                            )
+                            .on_hover_text(help::THRESHOLD);
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Gate").color(th::LABEL_DIM));
+                            tune_label(ui, "Gate", help::GATE);
                             let mut pct = s.gate_rel * 100.0;
                             if ui
                                 .add(
@@ -2864,118 +2895,173 @@ impl OverlayGui {
                                         .step_by(0.1)
                                         .custom_formatter(|v, _| format!("{:.1} %", v)),
                                 )
+                                .on_hover_text(help::GATE)
                                 .changed()
                             {
                                 s.gate_rel = pct / 100.0;
                             }
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Coast").color(th::LABEL_DIM));
+                            tune_label(ui, "Coast", help::COAST);
                             ui.add(
                                 egui::Slider::new(&mut s.coast_hops, 0..=8)
                                     .custom_formatter(|v, _| format!("{} hops", v as u32)),
-                            );
+                            )
+                            .on_hover_text(help::COAST);
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("SC mode").color(th::LABEL_DIM));
+                            tune_label(ui, "SC mode", help::SC_MODE);
                             ui.horizontal(|ui| {
-                                if bar_button(ui, "Mono", s.sc_mode == 0, scale).clicked() {
+                                if bar_button(ui, "Mono", s.sc_mode == 0, scale).on_hover_text(help::SC_MODE).clicked() {
                                     s.sc_mode = 0;
                                 }
-                                if bar_button(ui, "Stereo", s.sc_mode == 1, scale).clicked() {
+                                if bar_button(ui, "Stereo", s.sc_mode == 1, scale).on_hover_text(help::SC_MODE).clicked() {
                                     s.sc_mode = 1;
                                 }
                             });
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Matcher").color(th::LABEL_DIM));
+                            tune_label(ui, "Matcher", help::MATCHER);
                             ui.horizontal(|ui| {
-                                if bar_button(ui, "Simple", s.matcher == 0, scale).clicked() {
+                                if bar_button(ui, "Simple", s.matcher == 0, scale).on_hover_text(help::MATCHER).clicked() {
                                     s.matcher = 0;
                                 }
-                                if bar_button(ui, "Full", s.matcher == 1, scale).clicked() {
+                                if bar_button(ui, "Full", s.matcher == 1, scale).on_hover_text(help::MATCHER).clicked() {
                                     s.matcher = 1;
                                 }
                             });
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Pruning").color(th::LABEL_DIM));
+                            tune_label(ui, "Pruning", help::PRUNING);
                             ui.horizontal(|ui| {
-                                if bar_button(ui, "Level", s.pruning == 0, scale).clicked() {
+                                if bar_button(ui, "Level", s.pruning == 0, scale).on_hover_text(help::PRUNING).clicked() {
                                     s.pruning = 0;
                                 }
-                                if bar_button(ui, "Mask", s.pruning == 1, scale).clicked() {
+                                if bar_button(ui, "Mask", s.pruning == 1, scale).on_hover_text(help::PRUNING).clicked() {
                                     s.pruning = 1;
                                 }
                             });
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Note tol").color(th::LABEL_DIM));
+                            tune_label(ui, "Note tol", help::NOTE_TOL);
                             ui.add(
                                 egui::Slider::new(&mut s.note_tol_cents, 10.0..=60.0)
                                     .step_by(1.0)
                                     .custom_formatter(|v, _| format!("{:.0} c", v)),
-                            );
+                            )
+                            .on_hover_text(help::NOTE_TOL);
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Calm").color(th::LABEL_DIM));
+                            tune_label(ui, "Calm", help::CALM);
                             ui.horizontal(|ui| {
                                 for d in CALM_DIVS {
-                                    if bar_button(ui, &format!("1/{d}"), s.calm_div == d, scale).clicked() {
+                                    let button = bar_button(ui, &format!("1/{d}"), s.calm_div == d, scale);
+                                    if button.on_hover_text(help::CALM).clicked() {
                                         s.calm_div = d;
                                     }
                                 }
-                                ui.label(egui::RichText::new(calm_label(s.calm_div, host_bpm)).color(th::LABEL_DIM));
+                                tune_label(ui, &calm_label(s.calm_div, host_bpm), help::CALM);
                             });
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Layers").color(th::LABEL_DIM));
+                            tune_label(ui, "Layers", help::LAYERS);
                             ui.horizontal(|ui| {
-                                if bar_button(ui, "Bars", s.show_bars, scale).clicked() {
+                                if bar_button(ui, "Bars", s.show_bars, scale).on_hover_text(help::LAYER_BARS).clicked() {
                                     s.show_bars = !s.show_bars;
                                 }
-                                if bar_button(ui, "Names", s.show_note_line, scale).clicked() {
+                                if bar_button(ui, "Names", s.show_note_line, scale).on_hover_text(help::LAYER_NAMES).clicked() {
                                     s.show_note_line = !s.show_note_line;
                                 }
-                                if bar_button(ui, "Harmony", s.show_harmony, scale).clicked() {
+                                if bar_button(ui, "Harmony", s.show_harmony, scale).on_hover_text(help::LAYER_HARMONY).clicked() {
                                     s.show_harmony = !s.show_harmony;
                                 }
                             });
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Bar width").color(th::LABEL_DIM));
+                            tune_label(ui, "Bar fill", help::BAR_FILL);
                             ui.add(
-                                egui::Slider::new(&mut s.bar_width, BAR_WIDTH_RANGE)
-                                    .custom_formatter(|v, _| format!("{:.1}x", v)),
-                            );
+                                egui::Slider::new(&mut s.bar_fill, BAR_FILL_RANGE)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .custom_parser(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
+                            )
+                            .on_hover_text(help::BAR_FILL);
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Bar decay").color(th::LABEL_DIM));
+                            tune_label(ui, "Bar decay", help::BAR_DECAY);
                             ui.add(
                                 egui::Slider::new(&mut s.bar_decay_s, BAR_DECAY_RANGE)
                                     .custom_formatter(|v, _| format!("{:.1} s", v)),
-                            );
+                            )
+                            .on_hover_text(help::BAR_DECAY);
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Key window").color(th::LABEL_DIM));
+                            tune_label(ui, "Key window", help::KEY_WINDOW);
                             ui.add(
                                 egui::Slider::new(&mut s.key_window_s, KEY_WINDOW_RANGE)
                                     .logarithmic(true)
                                     .custom_formatter(|v, _| format!("{:.1} s", v)),
-                            );
+                            )
+                            .on_hover_text(help::KEY_WINDOW);
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Now window").color(th::LABEL_DIM));
+                            tune_label(ui, "Now window", help::NOW_WINDOW);
                             ui.add(
                                 egui::Slider::new(&mut s.now_window_s, NOW_WINDOW_RANGE)
                                     .custom_formatter(|v, _| format!("{:.1} s", v)),
-                            );
+                            )
+                            .on_hover_text(help::NOW_WINDOW);
                             ui.end_row();
                         });
                     });
             });
         self.tune_rect = Some(panel.response.rect);
     }
+}
+
+/// Hover help of every Tune panel control, in one place so it can be reviewed and tested: what the
+/// control does, what moving it does, and its default. Each at most 200 characters.
+pub mod help {
+    pub const THRESHOLD: &str = "Faintest partial tracked, in dB below the recent loudest peak. Up keeps only stronger ones, down adds fainter ones. Pruning = Mask ignores it when tracking. Default -60 dB.";
+    pub const GATE: &str = "Least frequency window around where a track expects its peak (uncertain tracks look wider). Up follows bends but can swap partials, down breaks tracks more often. Default 3 %.";
+    pub const COAST: &str = "Analysis hops a track carries on by prediction after losing its peak. Up bridges short dropouts but keeps dead tracks longer, down ends them sooner. Default 2.";
+    pub const SC_MODE: &str = "How the sidechain is tracked: Mono follows the L+R mix, Stereo tracks left and right separately (SC L and SC R sources). The main input is not affected. Default Mono.";
+    pub const MATCHER: &str = "How peaks are assigned to tracks. Simple: loudest first, each takes its nearest track. Full: the best overall pairing, for more CPU; differs where partials are close. Default Simple.";
+    pub const PRUNING: &str = "Which peaks become tracks. Level: those above the Threshold setting. Mask: those rising above a hearing-based mask cast by the other peaks. Default Level.";
+    pub const NOTE_TOL: &str = "How many cents a partial may be off an exact harmonic and still count toward a note. Up accepts detuned or stretched overtones, down is stricter. Default 30 c.";
+    pub const CALM: &str = "Display smoothing as a note value at host tempo: how long a marker takes to appear and settle. Longer (1/4) is steadier, shorter (1/128) livelier. Default 1/32.";
+    pub const LAYERS: &str = "What the Notes view draws besides the notes: aurora bars, the note-name line, and the chord and key readout. Each switches on its own. Default: Bars and Names on.";
+    pub const LAYER_BARS: &str = "Soft vertical bars at recently heard notes, longer and brighter the more a note was heard. Notes view only. Default on.";
+    pub const LAYER_NAMES: &str = "A line of note names at the bottom: a block per recently heard note, outlined while it sounds now. Notes view only. Default on.";
+    pub const LAYER_HARMONY: &str = "Chord label under the note names (hover it for more) and key readout at the bottom left. Notes view only. Default off.";
+    pub const BAR_FILL: &str = "How much of each semitone a bar fills, soft edge included. Up makes bars wider (at 100% neighbours just touch), down leaves wider gaps. Default 80%.";
+    pub const BAR_DECAY: &str = "Time constant of the memory behind bars and note names; a held note fades out over several times this. Up remembers longer, down clears faster. Default 3 s.";
+    pub const KEY_WINDOW: &str = "Time constant of the history the key readout (Harmony) listens to. Up gives a steadier key that follows changes slowly, down reacts sooner but may waver. Default 60 s.";
+    pub const NOW_WINDOW: &str = "Memory of the chord label and the sounding-now outline. Up is steadier but drops old notes later; down drops them sooner but is slower to pick up quiet ones. Default 0.5 s.";
+
+    /// Every Tune panel control (its label or button text) with its help.
+    pub const ALL: [(&str, &str); 16] = [
+        ("Threshold", THRESHOLD),
+        ("Gate", GATE),
+        ("Coast", COAST),
+        ("SC mode", SC_MODE),
+        ("Matcher", MATCHER),
+        ("Pruning", PRUNING),
+        ("Note tol", NOTE_TOL),
+        ("Calm", CALM),
+        ("Layers", LAYERS),
+        ("Bars", LAYER_BARS),
+        ("Names", LAYER_NAMES),
+        ("Harmony", LAYER_HARMONY),
+        ("Bar fill", BAR_FILL),
+        ("Bar decay", BAR_DECAY),
+        ("Key window", KEY_WINDOW),
+        ("Now window", NOW_WINDOW),
+    ];
+}
+
+/// A dim Tune panel label with its hover help.
+fn tune_label(ui: &mut egui::Ui, text: &str, help: &str) {
+    ui.label(egui::RichText::new(text).color(th::LABEL_DIM)).on_hover_text(help);
 }
 
 /// Top-bar button style (lit = filled `BORDER` with `BG` text, unlit = `BG` with dim text).

@@ -103,7 +103,7 @@ fn partials_overlay_survives_save_load() {
         show_bars: false,
         show_note_line: false,
         show_harmony: true,
-        bar_width: 1.5,
+        bar_fill: 0.6,
         bar_decay_s: 4.0,
         key_window_s: 120.0,
         now_window_s: 0.8,
@@ -226,7 +226,7 @@ fn settings_roundtrip_keeps_layer_flags() {
 fn settings_new_fields_default_and_roundtrip() {
     use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
     let d = PartialsOverlaySettings::default();
-    assert_eq!((d.bar_width, d.bar_decay_s, d.key_window_s, d.now_window_s), (1.0, 3.0, 60.0, 0.5));
+    assert_eq!((d.bar_fill, d.bar_decay_s, d.key_window_s, d.now_window_s), (0.8, 3.0, 60.0, 0.5));
     // (The params struct is large: two instances only, to keep the test thread's stack small.)
     let p = SpectralForgeParams::default();
     let q = SpectralForgeParams::default();
@@ -240,10 +240,10 @@ fn settings_new_fields_default_and_roundtrip() {
     // A save from before the fields existed loads the defaults and keeps the rest.
     let got = load(r#"{"enabled":true,"view":1,"show_harmony":true}"#);
     assert!(got.enabled && got.show_harmony && got.view == 1);
-    assert_eq!((got.bar_width, got.bar_decay_s, got.key_window_s, got.now_window_s), (1.0, 3.0, 60.0, 0.5));
+    assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s), (0.8, 3.0, 60.0, 0.5));
     // Values round-trip through serde_json.
     let want = PartialsOverlaySettings {
-        bar_width: 2.5,
+        bar_fill: 0.55,
         bar_decay_s: 7.5,
         key_window_s: 240.0,
         now_window_s: 1.25,
@@ -252,12 +252,21 @@ fn settings_new_fields_default_and_roundtrip() {
     let got = load(&serde_json::to_string(&want).unwrap());
     assert_eq!(got, want);
     // Out-of-range values clamp; nothing panics.
-    let got = load(r#"{"bar_width":99.0,"bar_decay_s":0.0,"key_window_s":-5.0,"now_window_s":1e30}"#);
-    assert_eq!((got.bar_width, got.bar_decay_s, got.key_window_s, got.now_window_s), (3.0, 1.0, 5.0, 2.0));
-    let got = load(r#"{"bar_width":0.01,"bar_decay_s":100.0,"key_window_s":1e9,"now_window_s":0.0}"#);
-    assert_eq!((got.bar_width, got.bar_decay_s, got.key_window_s, got.now_window_s), (0.5, 12.0, 600.0, 0.2));
+    let got = load(r#"{"bar_fill":99.0,"bar_decay_s":0.0,"key_window_s":-5.0,"now_window_s":1e30}"#);
+    assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s), (1.0, 1.0, 10.0, 2.0));
+    let got = load(r#"{"bar_fill":0.01,"bar_decay_s":100.0,"key_window_s":1e9,"now_window_s":0.0}"#);
+    assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s), (0.3, 12.0, 600.0, 0.4));
+    // Values below the raised minima of a save from the previous build.
+    let got = load(r#"{"key_window_s":5.0,"now_window_s":0.2}"#);
+    assert_eq!((got.key_window_s, got.now_window_s), (10.0, 0.4));
+    // A value too large for f32 reads as infinity: the default.
+    let got = load(r#"{"bar_fill":1e39}"#);
+    assert_eq!(got.bar_fill, 0.8);
+    // A save that still holds the removed `bar_width` loads: the unknown key is ignored.
+    let got = load(r#"{"enabled":true,"view":1,"bar_width":2.5,"bar_decay_s":4.0}"#);
+    assert_eq!((got.enabled, got.view, got.bar_fill, got.bar_decay_s), (true, 1, 0.8, 4.0));
     // A value of the wrong type fails the whole blob: the previous value stays, no panic.
     let before = *q.partials_overlay.lock();
-    let got = load(r#"{"bar_width":"NaN"}"#);
+    let got = load(r#"{"bar_fill":"NaN"}"#);
     assert_eq!(got, before);
 }
