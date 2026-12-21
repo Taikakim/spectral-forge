@@ -164,6 +164,23 @@ view. What changed, and why:
   the block. It is one more field on `NoteBlock` (`now`), no new layer or switch.
 - Not changed: the key estimator and the chord scoring (mode-aware key estimation is a separate item).
 
+**After the second Bitwig look (Task 13).** Kim: the aurora of adjacent semitones should not
+overlap; the Tune parameters need hover help; no useless options that can break the experience. This
+supersedes the width, range and hover-reach statements above and in §5.3.
+- **Bar fill replaces Bar width.** The old half-width was 8.5 px at 1x, wider than the distance
+  between adjacent semitones (about 6.5 px on an 800 px plot). The total half-width is now
+  `bar_fill` (0.3..1, default 0.8) times half the semitone spacing, a `PARTIAL_BAR_CORE_FRAC` = 0.3
+  core and the rest gradient, so bars cannot overlap. The hover reach is the drawn half-width (the
+  6 px hit margin is gone). `PARTIAL_BAR_CORE_PX`, `_FALLOFF_PX`, `_HIT_MARGIN_PX` and `bar_width`
+  are removed; an old save with `bar_width` still loads. The price: bars are about a third as wide
+  as before, and thinner still on a narrow plot.
+- **Ranges.** `Bar decay` stays 1..12 s (Kim: 1000 ms is usable for fast music, 500 ms is not
+  wanted). `Key window` 10..600 s (was 5). `Now window` 0.4..2 s (was 0.2): in the Am -> C -> G7
+  simulation, 0.2 and 0.3 s never read chords of weight-0.5 notes; 0.4 s reads every chord within
+  1.0 s at weights 1.0 and 0.5 (`tests/note_memory.rs`).
+- **Hover help** on every Tune control (`partial_overlay::help`). Inside the open Tune panel the §3
+  curve tooltip is now suppressed too: only the marker text was suppressed there before.
+
 ### 5.1 Median before Calm
 
 `CalmCore` keeps, per entry, a small ring of the last `PARTIAL_CALM_MEDIAN_HOPS = 7` input values of

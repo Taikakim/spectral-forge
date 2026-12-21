@@ -629,7 +629,9 @@ line are drawn, and when it is off nothing on screen differs from today.
   signed offset from that semitone (-50..+50, rounded), `state` is lowercase
   (`born`, `active`, `coasting`, `dying`). Minus signs are ASCII `-`.
 - **One tooltip at a time.** While a marker is hovered its text replaces the usual
-  `"440 Hz  /  -18.3 dBFS"` tooltip; otherwise the §3 tooltip shows as today.
+  `"440 Hz  /  -18.3 dBFS"` tooltip; otherwise the §3 tooltip shows as today. Inside the open Tune
+  panel neither shows (no marker text and no §3 readout): there the controls' own hover help (§10.5)
+  is the only tooltip.
 - **Routing:** through `paint_hover_text`. Per §3 there is no second hover path, so that function is extended
   with a pre-formatted-text variant that reuses its box, font (`FONT_SIZE_HOVER`), colours, and
   edge-flip logic, and skips the frequency/physical-value formatting.
@@ -661,11 +663,16 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
     | Pruning | `[Level | Mask]` | Level | buttons (Level = relative threshold, Mask = Bark signal-to-mask) |
     | Note tol | 10 .. 60 cents | 30 | `{:.0} c` (slider; applies to the note layer whenever it runs, so also to `ctx.notes` for any slot that needs notes, §10.8) |
     | Calm | `1/128 1/64 1/32 1/16 1/8 1/4` | 1/32 | `calm_label` (`1/32`; ms at 120 BPM when the host gives no tempo) |
-| Layers | `Bars`, `Names`, `Harmony` (three independent on/off buttons) | Bars on, Names on, Harmony off | lit = on; the layers act in the Notes view only (§10.9) |
-    | Bar width | 0.5 .. 3.0 | 1.0 | `{:.1}x` (multiplies the bar core and falloff widths) |
+    | Layers | `Bars`, `Names`, `Harmony` (three independent on/off buttons) | Bars on, Names on, Harmony off | lit = on; the layers act in the Notes view only (§10.9) |
+    | Bar fill | 30 .. 100 % of the semitone spacing | 80 % | `{:.0}%` (total bar width, soft edges included; §10.9) |
     | Bar decay | 1 .. 12 s | 3 s | `{:.1} s` (time constant of the bar memory) |
-    | Key window | 5 .. 600 s, logarithmic slider | 60 s | `{:.1} s` (time constant of the key histogram) |
-    | Now window | 0.2 .. 2 s | 0.5 s | `{:.1} s` (time constant of the fast "now" memory: chord label, "now" outline) |
+    | Key window | 10 .. 600 s, logarithmic slider | 60 s | `{:.1} s` (time constant of the key histogram) |
+    | Now window | 0.4 .. 2 s | 0.5 s | `{:.1} s` (time constant of the fast "now" memory: chord label, "now" outline) |
+
+    **Hover help.** Every control of the panel (its label and its slider or buttons; each Layers
+    button has its own text, and the Calm time readout shares Calm's) shows a short explanation on
+    hover: what it does, what moving it does, the default, at most 200 characters. The strings are
+    in one place, `partial_overlay::help` (`help::ALL`), and are egui's own tooltips.
 
     These are dev controls, not automatable plugin params. They apply to every tracker (SC mode to
     the sidechain only) and take effect live. Matcher and Pruning are an A/B switch between the
@@ -679,7 +686,8 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
   (`partials_overlay`), not as host parameters. A saved view other than 0 (Partials) / 1 (Notes)
   loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c; an old
   save without `show_bars` / `show_note_line` / `show_harmony` loads true / true / false, and one
-  without `bar_width` / `bar_decay_s` / `key_window_s` / `now_window_s` loads 1.0 / 3 / 60 / 0.5; a
+  without `bar_fill` / `bar_decay_s` / `key_window_s` / `now_window_s` loads 0.8 / 3 / 60 / 0.5 (the
+  `bar_width` of an earlier build is an unknown key and is ignored); a
   saved value outside a slider's range loads clamped to it, and `update` clamps the live value again.
   A non-finite value cannot be saved (serde_json writes `null`, which, like any wrong type, is
   rejected with the whole blob, below). A value of
@@ -717,9 +725,7 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_NOTE_RELIGHT_S` | 0.15 s | Notes view: a faded note taken over relights over this |
 | `PARTIAL_BAR_S_MIN` | 0.05 | memory strength at or below which a semitone has no bar and no name block |
 | `PARTIAL_BAR_L0` / `PARTIAL_BAR_L1` | 0.05 / 0.34 | bar half-length at strength 0 / gained at strength 1, fraction of `curve_rect` height |
-| `PARTIAL_BAR_CORE_PX` | 2.5 px | half-width of a bar's full-opacity core at "Bar width" 1.0 (the setting multiplies it); half of the stage-3 original 5.0 |
-| `PARTIAL_BAR_FALLOFF_PX` | 6.0 px | width of the soft falloff on each side of the core at "Bar width" 1.0 (multiplied by the setting); half of the original 12.0 |
-| `PARTIAL_BAR_HIT_MARGIN_PX` | 6.0 px | bar hover reach beyond the (width-scaled) core on each side |
+| `PARTIAL_BAR_CORE_FRAC` | 0.3 | share of a bar's half-width that is its flat full-opacity core; the rest is the gradient to zero (the half-width has no pixel constant, §10.9) |
 | `PARTIAL_NOW_OUTLINE_PX` | 2.0 px | stroke width of the "now" outline round a name block (scaled with `scaled_stroke`) |
 | `PARTIAL_NOW_OUTLINE_L` / `PARTIAL_NOW_OUTLINE_C` | 0.85 / 0.10 | OKLCH lightness / chroma of the "now" outline at full strength; the hue is the block's pitch-class hue |
 | `PARTIAL_NOW_MIN` | 0.15 | minimum strength in the fast "now" memory for a note to count as playing now |
@@ -753,7 +759,8 @@ Every function that paints or hit-tests the overlay carries the opening comment 
 Overlay mapping helpers must match `bin_x` for the same frequency (checked within 0.5 px by test).
 
 - `src/editor/partial_overlay.rs`: `paint_partial_overlay` (dispatch), `paint_notes_view` (the
-  Notes-view paint order, §10.9), `collect_aurora_bars` / `paint_aurora_bars` / `hit_test_bar`,
+  Notes-view paint order, §10.9), `collect_aurora_bars` / `bar_half_width` / `paint_aurora_bars` /
+  `hit_test_bar`, `OverlayGui::controls_ui` with `help` and `over_tune_panel` (the Tune panel),
   `note_line_layout` / `collect_note_line` / `resolve_block_overlaps(_with)` / `paint_note_line`,
   `collect_chord_label` / `hit_test_chord_label` / `collect_missing_blocks` /
   `collect_chord_missing` / `paint_chord_label`,
@@ -841,7 +848,9 @@ with the entry. Levels are not medianed. A real step in pitch is followed once 4
 new: after the 4th new sample, about 3-4 hops, roughly 35-46 ms at FFT 2048 (44.1 / 48 kHz).
 
 **Tuning sliders** (Tune panel, §10.5, saved with the overlay settings, added after the first Bitwig
-test): `Bar width`, `Bar decay`, `Key window` and `Now window`, see the memory below.
+test): `Bar fill` (a width setting, see the bars below), `Bar decay`, `Key window` and `Now window`,
+see the memory below. `Bar fill` replaced a `Bar width` pixel multiplier after the second Bitwig look
+(adjacent semitones' bars overlapped).
 
 **Switches.** The Tune panel's **Layers** row (§10.5) holds `Bars`, `Names` and `Harmony`, saved as
 `show_bars` (default on), `show_note_line` (default on) and `show_harmony` (default off). Harmony
@@ -855,10 +864,12 @@ the Calm evidence weight of the note's level above the tracker threshold (`PARTI
 accumulators decay by `exp(-dt / tau)`; the bar tau is the **Bar decay** slider, default
 `TAU_BARS_S` = 3 s (1..12 s). Strength is `s = 1 - exp(-acc /
 ACC_REF)` (`ACC_REF` = 1), so repeated notes saturate. A pitch-class histogram, fed the same way,
-decays with the **Key window** slider, default `TAU_KEY_S` = 60 s (5..600 s). A third accumulator
+decays with the **Key window** slider, default `TAU_KEY_S` = 60 s (10..600 s). A third accumulator
 per semitone, fed the same way with the same weight, decays with the **Now window** slider,
-default `TAU_CHORD_S` = 0.5 s (0.2..2 s; `1 - exp(-acc / ACC_REF)` read by `sounding_now`): it is
-the input of the chord reading (below) and of the "now" outline. The bar memory keeps an old
+default `TAU_CHORD_S` = 0.5 s (0.4..2 s; `1 - exp(-acc / ACC_REF)` read by `sounding_now`): it is
+the input of the chord reading (below) and of the "now" outline. 0.4 s is the smallest tenth at
+which notes of evidence weight 0.5 still reach the chord threshold (at 0.3 s no chord of such notes
+is ever read; `tests/note_memory.rs`). The bar memory keeps an old
 chord's notes for several seconds after a change (a saturated bar needs about 4 taus to fall
 under `PARTIAL_BAR_S_MIN`: about 12 s at 3 s), so the chord label reads this fast one; the key and the bars keep the slow
 ones. The three values are the settings `bar_decay_s`, `key_window_s`, `now_window_s`, clamped to
@@ -893,17 +904,22 @@ the curves and nodes), one `egui::Mesh` each, clipped to `curve_rect`.
 - **Half-length:** `rect.height() * (PARTIAL_BAR_L0 + PARTIAL_BAR_L1 * s) * (0.5 + 0.5 * conf)`,
   capped so the bar stays inside the rect. Ends are soft: the alpha follows a smoothstep to 0 at the
   tips and the width narrows toward them.
-- **Width:** a flat core of half-width `PARTIAL_BAR_CORE_PX` (2.5 px), then a Gaussian-like falloff
-  over `PARTIAL_BAR_FALLOFF_PX` (6 px) to exactly 0, both multiplied by the **Bar width** setting
-  `bar_width` (0.5..3, default 1).
+- **Width:** relative to the semitone spacing on screen, so bars of adjacent semitones never
+  overlap. Total half-width (core and gradient) = **Bar fill** `bar_fill` (0.3..1, default 0.8)
+  times half the x distance between adjacent semitones at the bar's pitch (§10.1 axis, at
+  `midi - 0.5` and `midi + 0.5`; `bar_half_width`). At 100 % neighbouring gradients just touch; at
+  the default a gap of 20 % of the spacing stays. Across it: a flat core of
+  `PARTIAL_BAR_CORE_FRAC` (0.3) of the half-width, then a Gaussian-like falloff to exactly 0 at the
+  half-width. The width follows the curve area's width and is in no other way scaled with the
+  window; a rect of no width has no bars.
 - **Colour and brightness:** the §10.3 colour of the bar's level with the semitone's pitch-class hue
   (whatever the Hue buttons say); alpha is the overlay alpha times the brightness
   `PARTIAL_BAR_BRIGHT_MIN + (1 - PARTIAL_BAR_BRIGHT_MIN) * s`.
 - **Life:** a note that stops no longer adds, so the bar shortens and dims by itself over a few
   bar taus (3 s by default); a pitch that returns adds again and relights.
-- **Hover:** a bar is a target over its whole length and over the half-width `PARTIAL_BAR_CORE_PX *
-  bar_width + PARTIAL_BAR_HIT_MARGIN_PX` (scaled; the width of the last paint), cursor inside `curve_rect`; the nearest by horizontal
-  distance wins. Text: `"{note}{oct} · {cents:+} c · strength {s:.2}"`, e.g. `A3 · +4 c · strength
+- **Hover:** a bar is a target over its whole length and over its drawn half-width (no extra
+  margin, so the target never reaches over a neighbouring semitone's bar), cursor inside
+  `curve_rect`; the nearest by horizontal distance wins. Text: `"{note}{oct} · {cents:+} c · strength {s:.2}"`, e.g. `A3 · +4 c · strength
   0.62` (cents of the live note's smoothed f0 from the semitone, whole cents, ASCII minus), or
   `"{note}{oct} · strength {s:.2}"` when no live note sounds.
 
@@ -929,7 +945,7 @@ above the trail strip (§10.2).
 
 **Chord label** (Harmony layer; the chord row of `PARTIAL_CHORD_ROW_PX` directly under the note-name
 line, reserved only while `show_harmony` is on). Every 4th fed note frame the readings are recomputed
-from the fast chord memory (`TAU_CHORD_S` = 0.5 s, the default of the Now window slider, 0.2..2 s, so
+from the fast chord memory (`TAU_CHORD_S` = 0.5 s, the default of the Now window slider, 0.4..2 s, so
 a changed chord is read within about a second at the default and the old notes are gone): the pitch classes with chord strength at or above `CHORD_MIN_STRENGTH`
 (0.15) are scored against 12 roots times the 9 templates maj, min, dim, aug, sus2, sus4, maj7, m7, 7. Score
 = strength-weighted share of chord tones present, minus `0.6` times the missing share, minus the share

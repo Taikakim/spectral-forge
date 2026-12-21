@@ -56,7 +56,7 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     was stopped (the memory keeps ageing by the clock while no notes arrive). With `Harmony` on, the
     chord label has gone; the key text stays for minutes at the default 60 s `Key window` (a minute
     of a triad takes about 280 s to fall under the evidence floor). To see it drop back to `—`, set
-    `Key window` to 5 s first. (Both are refreshed while no notes arrive, so a stopped host does
+    `Key window` to 10 s first; then it shows `—` after about 35 seconds. (Both are refreshed while no notes arrive, so a stopped host does
     not leave them up for good.)
 15. Switch the view to Partials for about 10 seconds and back to Notes. Look for: most bars are
     gone (the bar memory is 3 s, so a short note is gone after 10 s); only a note that was held for
@@ -164,14 +164,13 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 
 ## 10. Tuning sliders and the "now" outline (added after your first Bitwig test)
 
-43. Open Tune, look at the Layers group. Look for: four sliders under the Layers row: `Bar width`
-    (1.0x), `Bar decay` (3.0 s), `Key window` (60.0 s, logarithmic) and `Now window` (0.5 s). The bars are
-    now half as wide as in the first build (the slider's 1.0x is the new half width).
-44. Drag `Bar width` from 0.5x to 3.0x with a chord held. Look for: the bars get narrower and wider, the
-    soft falloff with them. The hover hit half-width is core times the slider plus 6 px, while the visible
-    glow reaches (core plus falloff) times the slider: they match at 1.0x (8.5 px each side), but
-    at 3.0x the hit is 13.5 px against a glow of 25.5 px, so at the soft outer edge of a wide bar
-    the tooltip does not show yet.
+43. Open Tune, look at the Layers group. Look for: four sliders under the Layers row: `Bar fill`
+    (80%), `Bar decay` (3.0 s), `Key window` (60.0 s, logarithmic) and `Now window` (0.5 s).
+44. Play two or three neighbouring semitones (C, C#, D) with `Bar fill` at 80 %. Look for: each bar
+    stands alone, with a slight gap to its neighbour. Drag `Bar fill` to 100 %: the soft edges just
+    touch, never overlap. Drag it to 30 %: thin lines with wide gaps. The bars are much narrower than
+    before (about 5 px in total at 80 % on an 800 px plot, wider on a wider one). The hover area is
+    exactly the drawn width: tell me if the bars are now too thin to see or to hover.
 45. Play a note, release it, and drag `Bar decay` to 1 s and to 12 s. Look for: at 1 s the bar is gone
     within about two to four seconds, at 12 s it lingers for around half a minute. The change does not
     make the bars jump, it only changes how fast they decay from then on.
@@ -180,10 +179,17 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     (the `Now window`), while the blocks and bars of those notes stay for the bar memory. That is the
     long list of recently active notes, with the outline marking what sounds now. Hover the chord
     label: the outlines of unexplained notes dim with their blocks.
-47. Drag `Now window` to 0.2 s and to 2 s. Look for: the outline (and the chord label's reading) follows
-    a changing chord faster or slower. Drag `Key window` to 5 s and to 600 s. Look for: the key text
-    follows a modulation within seconds at 5 s, and takes many minutes to move at 600 s.
+47. Drag `Now window` to 0.4 s and to 2 s. Look for: the outline (and the chord label's reading) follows
+    a changing chord faster or slower. At 0.4 s a chord tone less than about 4 dB above the tracker
+    threshold no longer counts (about 2 dB at 0.5 s). Drag `Key window` to 10 s and to 600 s. Look
+    for: the key text follows a modulation within some tens of seconds at 10 s, and takes many
+    minutes to move at 600 s.
 48. Close and reopen the plugin window, or reload the project. Look for: the four slider values are kept.
+    A project saved with the previous build loads with `Bar fill` at 80 %.
+49. Rest the pointer on each Tune control, both its name and its slider or buttons (`Threshold` down
+    to `Now window`, and each of `Bars`, `Names`, `Harmony`). Look for: a short explanation with the
+    default, and no `440 Hz / -18.3 dBFS` curve readout or marker text while the pointer is inside
+    the panel. Tell me any text that is unclear or does not match what you see.
 
 ## Known limits to expect (not bugs)
 
