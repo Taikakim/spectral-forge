@@ -30,6 +30,9 @@ pub struct HarmonyModule {
     inharmonic_submode: HarmonyInharmonicSubmode,
     pitch_source:       crate::dsp::pitch_hub::PitchSource,
     chord_snap:         crate::dsp::pitch_hub::ChordSnap,
+    /// Chordification: the tones last snapped to, per channel. When the target is lost the snap
+    /// fades out over one hop with these (spec 5.5) instead of stopping dead.
+    snap_prev:          [Option<[bool; 12]>; 2],
     sample_rate:        f32,
     fft_size:           usize,
     num_bins:           usize,
@@ -71,6 +74,7 @@ impl HarmonyModule {
             inharmonic_submode: HarmonyInharmonicSubmode::default(),
             pitch_source: crate::dsp::pitch_hub::PitchSource::default(),
             chord_snap: crate::dsp::pitch_hub::ChordSnap::default(),
+            snap_prev: [None; 2],
             sample_rate: 48_000.0,
             fft_size: 2048,
             num_bins: 1025,
@@ -90,7 +94,13 @@ impl HarmonyModule {
         }
     }
 
-    pub fn set_mode(&mut self, m: HarmonyMode) { self.mode = m; }
+    pub fn set_mode(&mut self, m: HarmonyMode) {
+        if m != self.mode {
+            // A snap left over from another mode must not fade in when Chordification returns.
+            self.snap_prev = [None; 2];
+        }
+        self.mode = m;
+    }
     pub fn set_inharmonic_submode(&mut self, m: HarmonyInharmonicSubmode) {
         self.inharmonic_submode = m;
     }
@@ -447,22 +457,69 @@ impl HarmonyModule {
     }
 }
 
+/// Weight of the last chord on the one hop after the target is lost (spec 5.5): a linear
+/// one-hop ramp from 1 to 0 sampled at its middle, then the module passes the audio through.
+const SNAP_FADE_WEIGHT: f32 = 0.5;
+
 impl HarmonyModule {
+    /// The chord tones for `channel` from the selected pitch source, `None` when it has none.
+    /// Spectrum without a hub (unit-test contexts) reads the chromagram directly, with the same
+    /// template pick the hub makes.
+    fn chord_tones(&self, channel: usize, ctx: &ModuleContext) -> Option<[bool; 12]> {
+        use crate::dsp::modules::harmony_helpers::{best_chord_template, CHORD_TEMPLATES_24};
+        use crate::dsp::pitch_hub::PitchSource;
+
+        if let Some(t) = ctx.pitch.and_then(|h| h.target(self.pitch_source, channel)) {
+            return Some(t.tones);
+        }
+        if self.pitch_source == PitchSource::Spectrum {
+            let (i, _) = best_chord_template(ctx.chromagram?);
+            let mut tones = [false; 12];
+            for (t, &v) in tones.iter_mut().zip(CHORD_TEMPLATES_24[i].iter()) {
+                *t = v > 0.5;
+            }
+            return Some(tones);
+        }
+        None
+    }
+
     fn process_chordification(
         &mut self,
+        channel: usize,
         bins: &mut [Complex<f32>],
         curves: &[&[f32]],
         ctx: &ModuleContext,
     ) {
-        use crate::dsp::modules::harmony_helpers::{best_chord_template, CHORD_TEMPLATES_24};
-
-        let n = self.num_bins;
-        let chroma = match ctx.chromagram {
-            Some(c) => c,
-            None => return,
+        let ch = channel.min(1);
+        // No target: pass through, except for one fading hop with the last chord after a loss.
+        let (tones, weight) = match self.chord_tones(ch, ctx) {
+            Some(t) => {
+                self.snap_prev[ch] = Some(t);
+                (t, 1.0)
+            }
+            None => match self.snap_prev[ch].take() {
+                Some(t) => (t, SNAP_FADE_WEIGHT),
+                None => return,
+            },
         };
-        let (chord_idx, _score) = best_chord_template(chroma);
-        let chord = &CHORD_TEMPLATES_24[chord_idx];
+        match self.chord_snap {
+            crate::dsp::pitch_hub::ChordSnap::ByBin => self.snap_by_bin(bins, curves, ctx, &tones, weight),
+            // By note arrives with its own implementation; until then it moves bins like By bin.
+            crate::dsp::pitch_hub::ChordSnap::ByNote => self.snap_by_bin(bins, curves, ctx, &tones, weight),
+        }
+    }
+
+    /// By bin: every bin whose pitch class is not in `tones` moves toward the nearest tone.
+    /// `weight` scales MIX (1.0 = as the curves say).
+    fn snap_by_bin(
+        &mut self,
+        bins: &mut [Complex<f32>],
+        curves: &[&[f32]],
+        ctx: &ModuleContext,
+        tones: &[bool; 12],
+        weight: f32,
+    ) {
+        let n = self.num_bins;
 
         let amount    = curves.get(0).copied().unwrap_or(&[]);
         let threshold = curves.get(1).copied().unwrap_or(&[]);
@@ -488,12 +545,12 @@ impl HarmonyModule {
             let pc = ((midi.round() as i32).rem_euclid(12)) as usize;
 
             // If already in chord, skip.
-            if chord[pc] > 0.5 { continue; }
+            if tones[pc] { continue; }
 
             // Find nearest in-chord PC.
             let mut nearest_d = 12_i32;
             for cpc in 0..12 {
-                if chord[cpc] < 0.5 { continue; }
+                if !tones[cpc] { continue; }
                 let d = ((pc as i32 - cpc as i32) + 6).rem_euclid(12) - 6; // signed −6..=5
                 if d.abs() < nearest_d.abs() { nearest_d = d; }
             }
@@ -508,7 +565,7 @@ impl HarmonyModule {
             if target_bin == 0 || target_bin >= n - 1 { continue; }
             if target_bin == k { continue; }
 
-            let mix_v = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            let mix_v = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0) * weight;
             let original = bins[k];
             bins[k] = original * (1.0 - mix_v);
             bins[target_bin] += original * mix_v;
@@ -663,6 +720,7 @@ impl HarmonyModule {
 impl SpectralModule for HarmonyModule {
     fn reset(&mut self, sample_rate: f32, fft_size: usize) {
         self.rng_state   = 0xC0FFEE_u32;
+        self.snap_prev   = [None; 2];
         self.sample_rate = sample_rate;
         self.fft_size    = fft_size;
         self.num_bins    = fft_size / 2 + 1;
@@ -685,7 +743,7 @@ impl SpectralModule for HarmonyModule {
 
     fn process(
         &mut self,
-        _channel: usize,
+        channel: usize,
         _stereo_link: StereoLink,
         _target: FxChannelTarget,
         bins: &mut [Complex<f32>],
@@ -705,7 +763,7 @@ impl SpectralModule for HarmonyModule {
         if amount_centre.abs() < 1e-9 { return; }
 
         match self.mode {
-            HarmonyMode::Chordification    => self.process_chordification(bins, curves, ctx),
+            HarmonyMode::Chordification    => self.process_chordification(channel, bins, curves, ctx),
             HarmonyMode::Undertone         => self.process_undertone(bins, curves, ctx),
             HarmonyMode::Companding        => self.process_companding(bins, curves, ctx),
             HarmonyMode::FormantRotation   => self.process_formant_rotation(bins, curves, ctx),

@@ -556,3 +556,318 @@ fn fx_matrix_pushes_pitch_source_and_snap_to_harmony_slots() {
     assert_eq!(*seen[0].lock().unwrap(), (PitchSource::Notes, ChordSnap::ByNote));
     assert_eq!(*seen[1].lock().unwrap(), (PitchSource::Midi, ChordSnap::ByBin));
 }
+
+// ── Chordification By bin follows the pitch hub ──────────────────────────────────────────────
+
+use spectral_forge::dsp::modules::harmony_helpers::CHORD_TEMPLATES_24;
+use spectral_forge::dsp::pitch_hub::{HubRequests, PitchHub};
+
+const N: usize = 1025;
+const BIN_HZ: f32 = 48_000.0 / 2048.0;
+
+/// Today's `process_chordification`, copied verbatim from before the hub (the test oracle).
+fn old_chordification(bins: &mut [Complex<f32>], curves: &[&[f32]], ctx: &ModuleContext) {
+    let n = 1025;
+    let chroma = match ctx.chromagram {
+        Some(c) => c,
+        None => return,
+    };
+    let (chord_idx, _score) = best_chord_template(chroma);
+    let chord = &CHORD_TEMPLATES_24[chord_idx];
+
+    let amount    = curves.get(0).copied().unwrap_or(&[]);
+    let threshold = curves.get(1).copied().unwrap_or(&[]);
+    let spread    = curves.get(3).copied().unwrap_or(&[]);
+    let mix       = curves.get(5).copied().unwrap_or(&[]);
+    let bin_freq = ctx.sample_rate / ctx.fft_size as f32;
+    for k in 1..n {
+        let mag = bins[k].norm();
+        let thr = threshold.get(k).copied().unwrap_or(0.0);
+        if mag < thr { continue; }
+        let amt = amount.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        if amt < 1e-9 { continue; }
+        let f = match ctx.instantaneous_freq {
+            Some(if_buf) => if_buf.get(k).copied().unwrap_or(0.0),
+            None => k as f32 * bin_freq,
+        };
+        if f < 27.5 { continue; }
+        let midi = 12.0 * (f / 440.0).log2() + 69.0;
+        let pc = ((midi.round() as i32).rem_euclid(12)) as usize;
+        if chord[pc] > 0.5 { continue; }
+        let mut nearest_d = 12_i32;
+        for cpc in 0..12 {
+            if chord[cpc] < 0.5 { continue; }
+            let d = ((pc as i32 - cpc as i32) + 6).rem_euclid(12) - 6;
+            if d.abs() < nearest_d.abs() { nearest_d = d; }
+        }
+        let delta_semitones = -(nearest_d as f32);
+        let s = spread.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        let snap = amt * s;
+        let new_midi = midi + snap * delta_semitones;
+        let new_freq = 440.0 * 2.0_f32.powf((new_midi - 69.0) / 12.0);
+        let target_bin = (new_freq / bin_freq + 0.5) as usize;
+        if target_bin == 0 || target_bin >= n - 1 { continue; }
+        if target_bin == k { continue; }
+        let mix_v = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        let original = bins[k];
+        bins[k] = original * (1.0 - mix_v);
+        bins[target_bin] += original * mix_v;
+    }
+}
+
+struct Curves {
+    amount: Vec<f32>,
+    threshold: Vec<f32>,
+    stability: Vec<f32>,
+    spread: Vec<f32>,
+    coefficient: Vec<f32>,
+    mix: Vec<f32>,
+}
+
+impl Curves {
+    fn flat(amount: f32, threshold: f32, spread: f32, mix: f32) -> Self {
+        Self {
+            amount: vec![amount; N],
+            threshold: vec![threshold; N],
+            stability: vec![0.0; N],
+            spread: vec![spread; N],
+            coefficient: vec![0.0; N],
+            mix: vec![mix; N],
+        }
+    }
+    fn refs(&self) -> Vec<&[f32]> {
+        vec![&self.amount, &self.threshold, &self.stability, &self.spread, &self.coefficient, &self.mix]
+    }
+}
+
+fn chord_module() -> HarmonyModule {
+    let mut m = HarmonyModule::new();
+    m.reset(48_000.0, 2048);
+    m.set_mode(HarmonyMode::Chordification);
+    m
+}
+
+fn run(m: &mut HarmonyModule, ch: usize, bins: &mut [Complex<f32>], curves: &Curves, ctx: &ModuleContext) {
+    let mut sup = vec![0.0_f32; N];
+    m.process(ch, StereoLink::Linked, FxChannelTarget::All, bins, None, &curves.refs(), &mut sup, None, ctx);
+}
+
+/// A busy, deterministic spectrum with an IF buffer that puts every bin off its own centre.
+fn busy_fixture() -> (Vec<Complex<f32>>, Vec<f32>) {
+    let mut bins = vec![Complex::new(0.0_f32, 0.0); N];
+    let mut if_buf = vec![0.0_f32; N];
+    for k in 1..N - 1 {
+        let ph = (k as f32 * 0.37).sin() * 3.0;
+        let mag = ((k * 7919) % 101) as f32 / 40.0;
+        bins[k] = Complex::from_polar(mag, ph);
+        if_buf[k] = (k as f32 + ((k * 31) % 17) as f32 / 17.0 - 0.5) * BIN_HZ;
+    }
+    (bins, if_buf)
+}
+
+fn bits(b: &[Complex<f32>]) -> Vec<(u32, u32)> {
+    b.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect()
+}
+
+/// A hub whose MIDI target is the given held keys.
+fn midi_hub(keys: &[usize]) -> PitchHub {
+    let mut h = PitchHub::new();
+    h.begin_block(HubRequests { midi: true, ..Default::default() });
+    let mut held = [false; 128];
+    for &k in keys {
+        held[k] = true;
+    }
+    h.update_midi(&held);
+    h
+}
+
+#[test]
+fn spectrum_by_bin_is_bit_identical_to_before() {
+    let (bins0, if_buf) = busy_fixture();
+    let mut curves = Curves::flat(0.8, 0.3, 0.7, 0.6);
+    for k in 0..N {
+        curves.amount[k] = 0.4 + 0.6 * ((k % 13) as f32 / 12.0);
+        curves.spread[k] = 0.3 + 0.7 * ((k % 7) as f32 / 6.0);
+        curves.mix[k] = 0.5 + 0.5 * ((k % 5) as f32 / 4.0);
+    }
+    let chromas: [&[usize]; 4] = [&[0, 4, 7], &[9, 0, 4], &[6, 10, 1], &[2, 5, 9, 0]];
+    for pcs in chromas {
+        let mut chroma = [0.0_f32; 12];
+        for &p in pcs {
+            chroma[p] = 1.0;
+        }
+        // Oracle: today's function on the chromagram.
+        let mut ctx = ctx_with_if(&if_buf);
+        ctx.chromagram = Some(&chroma);
+        let mut want = bins0.clone();
+        old_chordification(&mut want, &curves.refs(), &ctx);
+        assert_ne!(bits(&want), bits(&bins0), "the fixture must make the snap move something");
+
+        // Hub path: Spectrum source, the hub's Spectrum target.
+        let mut hub = PitchHub::new();
+        hub.begin_block(HubRequests { spectrum: true, ..Default::default() });
+        hub.update_spectrum(0, &chroma);
+        let mut hub_ctx = ctx_with_if(&if_buf);
+        hub_ctx.chromagram = Some(&chroma);
+        hub_ctx.pitch = Some(&hub);
+        let mut m = chord_module();
+        let mut got = bins0.clone();
+        run(&mut m, 0, &mut got, &curves, &hub_ctx);
+        assert_eq!(bits(&got), bits(&want), "hub path, chroma {pcs:?}");
+
+        // No hub (unit-test context): the chromagram path, still identical.
+        let mut m = chord_module();
+        let mut got = bins0.clone();
+        run(&mut m, 0, &mut got, &curves, &ctx);
+        assert_eq!(bits(&got), bits(&want), "chromagram fallback, chroma {pcs:?}");
+    }
+}
+
+/// The D5 bin of the 48 kHz / 2048 grid and the C5 bin the snap should move it to.
+const D5_BIN: usize = 100;
+const D5_HZ: f32 = 587.33;
+const C5_BIN: usize = 22; // 523.25 Hz / 23.4375
+
+fn d5_bins() -> (Vec<Complex<f32>>, Vec<f32>) {
+    let mut bins = vec![Complex::new(0.0_f32, 0.0); N];
+    bins[D5_BIN] = Complex::new(1.0, 0.5);
+    let mut if_buf = vec![0.0_f32; N];
+    if_buf[D5_BIN] = D5_HZ;
+    (bins, if_buf)
+}
+
+#[test]
+fn midi_target_snaps_toward_held_pitch_classes() {
+    let (bins0, if_buf) = d5_bins();
+    let hub = midi_hub(&[60]); // C only
+    let mut ctx = ctx_with_if(&if_buf);
+    ctx.pitch = Some(&hub);
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+    assert_eq!(bins[D5_BIN].norm(), 0.0, "the off-target bin is emptied (mix 1)");
+    assert_eq!(bins[C5_BIN], bins0[D5_BIN], "and lands on C5, no chromagram involved");
+}
+
+#[test]
+fn no_target_is_passthrough() {
+    // [RF 3] MIDI selected, no key held: bins unchanged; keys pressed: snapping on the next call.
+    let (bins0, if_buf) = d5_bins();
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+
+    let empty = midi_hub(&[]);
+    let mut ctx = ctx_with_if(&if_buf);
+    ctx.pitch = Some(&empty);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx);
+    assert_eq!(bits(&bins), bits(&bins0), "no keys held: pass-through");
+
+    // No hub at all behaves the same for a non-Spectrum source.
+    let mut no_hub = ctx_with_if(&if_buf);
+    no_hub.pitch = None;
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &no_hub);
+    assert_eq!(bits(&bins), bits(&bins0), "no hub: pass-through");
+
+    let held = midi_hub(&[60]);
+    ctx.pitch = Some(&held);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx);
+    assert_eq!(bins[C5_BIN], bins0[D5_BIN], "key held: snapping");
+}
+
+#[test]
+fn source_switch_has_no_stale_chord() {
+    // [RF 1] A slot switched from MIDI to Notes does not keep snapping to the MIDI chord: it snaps
+    // to the Notes target, or (none there) fades the old snap for one hop and then passes through.
+    let (bins0, if_buf) = d5_bins();
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+
+    // (a) The new source has no target.
+    let hub = midi_hub(&[60]);
+    let mut ctx = ctx_with_if(&if_buf);
+    ctx.pitch = Some(&hub);
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx);
+    assert_eq!(bins[C5_BIN], bins0[D5_BIN]);
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Notes);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx); // the fade hop
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx);
+    assert_eq!(bits(&bins), bits(&bins0), "stale MIDI chord one hop after the switch");
+
+    // (b) The new source has another chord: D is in it, so the D5 bin is left alone.
+    let mut hub = PitchHub::new();
+    hub.begin_block(HubRequests { midi: true, notes: true, ..Default::default() });
+    let mut held = [false; 128];
+    held[60] = true;
+    hub.update_midi(&held);
+    // Make the Notes target D major by driving the chord logic with D F# A notes.
+    use spectral_forge::dsp::note_tracker::Note;
+    use spectral_forge::dsp::partial_tracker::PartialState;
+    let n = |f: f32| Note { f0_hz: f, level_db: -20.0, confidence: 0.9, age: 50, state: PartialState::Active, ..Note::EMPTY };
+    let d_major = [n(146.83), n(185.0), n(220.0)];
+    for _ in 0..80 {
+        hub.begin_block(HubRequests { midi: true, notes: true, ..Default::default() });
+        hub.update_midi(&held);
+        hub.update_notes(PitchSource::Notes, 0, &d_major, &[]);
+    }
+    assert!(hub.target(PitchSource::Notes, 0).is_some(), "Notes target for the fixture");
+    let mut ctx = ctx_with_if(&if_buf);
+    ctx.pitch = Some(&hub);
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx);
+    assert_eq!(bins[C5_BIN], bins0[D5_BIN], "MIDI: C only, D5 moves to C5");
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Notes);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &curves, &ctx);
+    assert_eq!(bits(&bins), bits(&bins0), "Notes: D5 is a chord tone of D major, left alone");
+}
+
+#[test]
+fn target_loss_fades_over_one_hop() {
+    // Spec 5.5: when the target goes from some to none the snap does not stop dead: the next hop
+    // snaps at half weight with the last target, then nothing.
+    let (bins0, if_buf) = d5_bins();
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+
+    let held = midi_hub(&[60]);
+    let mut ctx = ctx_with_if(&if_buf);
+    ctx.pitch = Some(&held);
+    let mut full = bins0.clone();
+    run(&mut m, 0, &mut full, &curves, &ctx);
+    assert_eq!(full[C5_BIN].norm(), bins0[D5_BIN].norm());
+
+    let none = midi_hub(&[]);
+    ctx.pitch = Some(&none);
+    let mut fade = bins0.clone();
+    run(&mut m, 0, &mut fade, &curves, &ctx);
+    let want_half = bins0[D5_BIN] * 0.5;
+    assert_eq!(fade[C5_BIN], want_half, "half of the energy has moved");
+    assert_eq!(fade[D5_BIN], want_half, "and half stayed");
+
+    let mut after = bins0.clone();
+    run(&mut m, 0, &mut after, &curves, &ctx);
+    assert_eq!(bits(&after), bits(&bins0), "then pass-through");
+
+    // The two channels fade independently.
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+    ctx.pitch = Some(&held);
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &curves, &ctx);
+    ctx.pitch = Some(&none);
+    let mut b = bins0.clone();
+    run(&mut m, 1, &mut b, &curves, &ctx);
+    assert_eq!(bits(&b), bits(&bins0), "channel 1 never had a target, so nothing to fade");
+}

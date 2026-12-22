@@ -67,6 +67,8 @@ fn sidechain_notes_without_aux_is_passthrough() {
                 shared: SharedState::new(FFT, SR),
             };
             *reference.params.slot_module_types.lock() = empty_types;
+            reference.params.migrate_legacy_if_needed();
+            reference.params.mix.smoothed.reset(1.0);
             let mut loud = 0.0f32;
             for b in 0..200 {
                 let x = tone(&[G2, B2, D3], b * BLOCK, BLOCK);
@@ -140,6 +142,32 @@ fn switching_source_drops_the_old_chord() {
     play_chord(&mut r, b + 4, 3, false);
     assert!(r.pipeline.pitch_hub().target(PitchSource::Spectrum, 0).is_none(), "stale Spectrum target");
     assert!(r.pipeline.pitch_hub().target(PitchSource::Notes, 0).is_none(), "restarts clean");
+}
+
+#[test]
+fn midi_chord_changes_the_audio_through_the_real_pipeline() {
+    // Chordification By bin follows the hub end to end: with a MIDI key held the slot snaps and the
+    // output differs from the same pipeline with no key held (pass-through).
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let mut held = rig(&[(0, PitchSource::Midi, ChordSnap::ByBin)]);
+            let mut idle = rig(&[(0, PitchSource::Midi, ChordSnap::ByBin)]);
+            held.pipeline.note_on(60);
+            let mut differs = false;
+            for b in 0..60 {
+                let x = tone(&[G2, B2, D3], b * BLOCK, BLOCK);
+                let mut a = [x.clone(), x.clone()];
+                let mut c = [x.clone(), x];
+                process_block(&mut held, &mut a, None);
+                process_block(&mut idle, &mut c, None);
+                differs |= a != c;
+            }
+            assert!(differs, "a held key must change the output");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

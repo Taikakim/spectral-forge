@@ -39,6 +39,11 @@ pub fn rig(sources: &[(usize, PitchSource, ChordSnap)]) -> Rig {
         params.slot_pitch_source.lock()[s] = src;
         params.slot_chord_snap.lock()[s] = snap;
     }
+    // The plugin wrapper initialises the smoothers and `initialize()` migrates the routing matrix;
+    // without both the wet path is silent (matrix cells and Mix at 0) and the output is the dry
+    // signal.
+    params.migrate_legacy_if_needed();
+    params.mix.smoothed.reset(1.0);
     let pipeline = Pipeline::new(SR, 2, FFT, &types, 1.0);
     let shared = SharedState::new(FFT, SR);
     Rig { pipeline, params, shared }
