@@ -50,7 +50,7 @@ trails and hover stay; the new layers are options.
   read any of this yet (see §6).
 - No wind dispersal on the bars' upper half (Kim's idea, parked: §7).
 - No note boxes, no editing, no separation or resynthesis (stage-2 design §8).
-- No mode names beyond major / minor (Dorian etc. share a pitch set with a major key; parked).
+- Mode names were parked here; the key readout has since learned them (see "Key in three steps" in §5).
 - Bars are Notes-view only. The Partials view keeps its dots, trails and hover as now.
 
 **Anti-goals** (a failure even if it works)
@@ -162,7 +162,7 @@ view. What changed, and why:
   label): a note with strength `>= PARTIAL_NOW_MIN` (0.15) in it gets the outline, alpha = that
   strength clamped to 0.35..1, hue = the block's, lightness 0.85, dimmed by the chord-hover mask like
   the block. It is one more field on `NoteBlock` (`now`), no new layer or switch.
-- Not changed: the key estimator and the chord scoring (mode-aware key estimation is a separate item).
+- Not changed in this round: the key estimator and the chord scoring (the key readout became mode-aware later, see "Key in three steps" below).
 
 **After the second Bitwig look (Task 13).** Kim: the aurora of adjacent semitones should not
 overlap; the Tune parameters need hover help; no useless options that can break the experience. This
@@ -245,15 +245,42 @@ display does not clutter (my call).
   moves up by the line height when the line is on). It is drawn with no background fill and with
   opacity falling with age, so the old end almost disappears into the curves (my call).
 
+**Key in three steps (2026-12-22, after Kim's bassline C, A#, D#).** The 24-key correlation read the
+Phrygian piece C, C#, D#, F, G, G#, A# as "C minor", and Kim's tunes often keep one note set while the
+centre moves through the modes. `harmony.rs` now reads the key in three steps (UI spec §10.9 has the
+full rules):
+
+1. *Note set*: the pitch classes with at least `SET_MIN_SHARE` (1.5 %) of the slow key histogram
+   (the Key window), so a rare deciding note such as a C# at about 2 % counts and 1 % noise does not.
+2. *Centre*: from a second, shorter histogram, weighted towards the bass (`centre_weight`: 1.0 from
+   middle C up, 2.0 at C2 and below) with its own slider, `Centre window` (default 12 s, 3..60 s). The
+   heaviest pitch class when it leads the runner-up by `CENTRE_LEAD` (1.25x), otherwise the
+   Krumhansl-Kessler tonic of that histogram; `KeyTracker` changes the held centre only when a
+   challenger outweighs it by `CENTRE_SWITCH` (1.2x).
+3. *Mode*: the modes whose scale around the centre contains the whole set; one candidate is named
+   ("C Phrygian"), several or none give "major" or "minor" by the third and stay undecided. Where
+   several modes fit, quieter notes below the set threshold may break the tie (needed so that the
+   same notes read "A# Dorian" with the centre on A# rather than undecided between Dorian and
+   Aeolian). Locrian is never offered as a candidate: without it the bass-only loop reads Dorian,
+   Phrygian or Aeolian (as expected), and a set that fits Locrian also fits a minor mode with a
+   missing fifth.
+
+Hovering the key text shows `KeyReading::explain`: the mode, the major key with the same notes and
+the centre's source for a decided reading; the candidate modes and the notes that would settle it for
+an undecided one. Limits: the deciding note counts only after `SET_MIN_SHARE`; on a busy mix
+spurious tracker series can add stray pitch classes that keep the mode undecided. The constants
+(`SET_MIN_SHARE`, `CENTRE_LEAD`, `CENTRE_SWITCH`, `TIEBREAK_MIN_SHARE`) are `pub` and tunable.
+
 ### 5.6 Harmony readout and UI spec amendments
 
 `NoteMemory` also holds a **pitch-class histogram** with a longer decay (`tau_key` default 60 s, 20 s in
 the first build; the "Key window" slider),
 fed the same way. Estimates, recomputed at most a few times a second:
 
-- **Key:** correlate the histogram with the 24 Krumhansl-Kessler major and minor profiles; report
-  `Tonic major|minor` with a confidence (best minus second best, normalised). Below a confidence
-  floor, or with fewer than a minimum amount of evidence, show "—".
+- **Key:** first built as a correlation of the histogram with the 24 Krumhansl-Kessler major and
+  minor profiles (`Tonic major|minor`, "—" below a confidence floor or minimum evidence). Replaced by
+  the three-step reading (note set, centre, mode) described under "Key in three steps" in §5; the
+  Krumhansl-Kessler profiles remain the fallback for the centre and for major / minor.
 - **Chord (one reading shown, alternatives on hover).** Input: the pitch classes of notes whose
   strength is above a small threshold (so an arpeggio still reads as a chord, and a note that just
   stopped does not vanish at once). As built this is the fast 0.5 s chord memory, not the 6 s bar
@@ -301,7 +328,7 @@ view only too (the Partials view has no notes).
 
 - Harmonic modules reading the same memory: move `NoteMemory` to the audio side and expose it on
   `ctx` once that module's design exists (the pure struct is built for this).
-- Mode names (Dorian and so on), per-pitch click-to-pin of a bar, tinting out-of-key notes.
+- Per-pitch click-to-pin of a bar, tinting out-of-key notes (mode names are done, see "Key in three steps").
 
 ## 7. Noted for later: wind
 
@@ -319,8 +346,8 @@ can be added as one more option without touching the memory.
   remove it; the sets of dimmed notes and of missing chord tones for a hovered reading are correct, and a missing tone is placed at the octave nearest the sounding chord notes.
 - Memory lifetime: a hop gap ages the memory by the gap instead of clearing it; an FFT-size change
   clears it.
-- Key estimate: a C major scale gives C major, an A natural-minor scale gives A minor, noise or an
-  empty history gives "—". Chord: Am, C, G7 triads/sevenths from note sets, slash bass, fewer than two
+- Key: a C major scale gives C major, a bassline C, A#, D# gives an undecided C minor, the piece C, C#,
+  D#, F, G, G#, A# gives C Phrygian, noise or an empty history gives "—". Chord: Am, C, G7 triads/sevenths from note sets, slash bass, fewer than two
   pitch classes gives "—", the dwell time holds the previous text.
 - Median: a single-hop outlier does not move the glide; a real step passes after about 3 hops; a
   take-over keeps the ring.

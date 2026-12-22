@@ -127,6 +127,16 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     reasonably sure of).
 32. Change to a clearly different key and play on for a minute or two. Look for: the text changes over
     time, not at once (a shorter `Key window` follows sooner).
+32a. Loop a bass-only line, C, A#, D# with the C played twice as often, for about 20 seconds. Look
+    for: `C minor`. Hover the key text. Look for: a short explanation naming the candidate modes
+    (Dorian, Phrygian and Aeolian) and the notes that would settle it (a D, a C#, an A, a G#).
+32b. Keep looping, and now also play a C#. Look for: after a little while (the note must reach about
+    1.5 % of the minute's history) the text becomes `C Phrygian`, and the hover says which major key
+    has the same notes (G# major).
+32c. With the same notes, move the bass to A# for a few bars and then to G#. Look for: the centre
+    follows the bass (`A# Dorian`, `G# major`), within about the `Centre window` (12 s), without
+    flickering between neighbours. Drag `Centre window` down to 3 s: it follows sooner; to 60 s:
+    it stays on the old centre much longer.
 
 ## 7. Steadier markers (median) and the fade
 
@@ -164,8 +174,9 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
 
 ## 10. Tuning sliders and the "now" outline (added after your first Bitwig test)
 
-43. Open Tune, look at the Layers group. Look for: four sliders under the Layers row: `Bar fill`
-    (80%), `Bar decay` (3.0 s), `Key window` (60.0 s, logarithmic) and `Now window` (0.5 s).
+43. Open Tune, look at the Layers group. Look for: five sliders under the Layers row: `Bar fill`
+    (80%), `Bar decay` (3.0 s), `Key window` (60.0 s, logarithmic), `Centre window` (12.0 s,
+    logarithmic) and `Now window` (0.5 s).
 44. Play two or three neighbouring semitones (C, C#, D) with `Bar fill` at 80 %. Look for: each bar
     stands alone, with a slight gap to its neighbour. Drag `Bar fill` to 100 %: the soft edges just
     touch, never overlap. Drag it to 30 %: thin lines with wide gaps. The bars are much narrower than
@@ -209,8 +220,9 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
   is still open for you to decide (see the stage-2 checklist, "Things I could not check").
 - The paint order (bars over the spectrum, under everything else the overlay draws) is a first
   guess: judge it by feel (item 39).
-- The key readout knows major and minor only (no modes such as Dorian). Mode-aware key estimation is
-  not part of this round.
+- The key readout names a mode only when exactly one fits the notes heard (Locrian is never named);
+  otherwise it shows major or minor. A rare deciding note counts after 1.5 % of the history, and on a
+  busy mix a spurious tracker note can keep the mode undecided.
 - The harmonic modules do not read any of this yet; it is display only.
 
 ## Decisions for you

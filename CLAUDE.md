@@ -144,11 +144,15 @@ src/
                         gate 100 c and timbre 5 dB), Kalman f0, births/coasting/fades (coast_ms / fade_ms = 40,
                         derived into finder hops; an unmatched note holds its f0); finder every 2nd hop
       sc_ring.rs      — ScNoteRing: per-block ring of sidechain note frames, read by hop index
-      memory.rs       — NoteMemory: decaying per-semitone pitch memory (MIDI 16..=135, tau 6 s),
-                        pitch-class histogram (tau 20 s) and a fast chord accumulator (tau 0.5 s,
-                        read by `sounding_now` for the chord label); pure, GUI-side, fixed arrays
-      harmony.rs      — estimate_key (Krumhansl-Kessler), rank_chords / ChordStabilizer (9 chord
-                        qualities, 0.3 s dwell), missing_tones; pure, GUI-side
+      memory.rs       — NoteMemory: decaying per-semitone pitch memory (MIDI 16..=135, tau 3 s),
+                        pitch-class histogram (tau 60 s, the key's note set), a bass-weighted centre
+                        histogram (`centre_weight`, tau 12 s, the key's centre) and a fast chord
+                        accumulator (tau 0.5 s, read by `sounding_now` for the chord label); pure,
+                        GUI-side, fixed arrays
+      harmony.rs      — key readout in three steps (note set, centre, mode): read_key / KeyTracker /
+                        KeyReading (Krumhansl-Kessler only as the centre and major-minor fallback),
+                        rank_chords / ChordStabilizer (9 chord qualities, 0.3 s dwell),
+                        missing_tones; pure, GUI-side
     utils.rs          — shared DSP helpers (linear_to_db, etc.)
     engines/
       mod.rs          — SpectralEngine trait + BinParams<'_> struct + EngineSelection enum

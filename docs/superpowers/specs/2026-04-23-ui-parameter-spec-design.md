@@ -667,7 +667,8 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
     | Layers | `Bars`, `Names`, `Harmony` (three independent on/off buttons) | Bars on, Names on, Harmony off | lit = on; the layers act in the Notes view only (§10.9) |
     | Bar fill | 30 .. 100 % of the semitone spacing | 80 % | `{:.0}%` (total bar width, soft edges included; §10.9) |
     | Bar decay | 1 .. 12 s | 3 s | `{:.1} s` (time constant of the bar memory) |
-    | Key window | 10 .. 600 s, logarithmic slider | 60 s | `{:.1} s` (time constant of the key histogram) |
+    | Key window | 10 .. 600 s, logarithmic slider | 60 s | `{:.1} s` (time constant of the key histogram: how far back the key readout's note set reaches) |
+    | Centre window | 3 .. 60 s, logarithmic slider | 12 s | `{:.1} s` (time constant of the bass-weighted centre histogram: how fast the key readout's centre follows the bass) |
     | Now window | 0.4 .. 2 s | 0.5 s | `{:.1} s` (time constant of the fast "now" memory: chord label, "now" outline) |
 
     **Hover help.** Every control of the panel (its label and its slider or buttons; each Layers
@@ -687,7 +688,7 @@ header ("Editing: ...") keeps the top-left. Buttons use the existing top-bar but
   (`partials_overlay`), not as host parameters. A saved view other than 0 (Partials) / 1 (Notes)
   loads as Partials; an old save without `view` or `note_tol_cents` loads Partials and 30 c; an old
   save without `show_bars` / `show_note_line` / `show_harmony` loads true / true / false, and one
-  without `bar_fill` / `bar_decay_s` / `key_window_s` / `now_window_s` loads 0.8 / 3 / 60 / 0.5 (the
+  without `bar_fill` / `bar_decay_s` / `key_window_s` / `now_window_s` / `centre_window_s` loads 0.8 / 3 / 60 / 0.5 / 12 (the
   `bar_width` of an earlier build is an unknown key and is ignored); a
   saved value outside a slider's range loads clamped to it, and `update` clamps the live value again.
   A non-finite value cannot be saved (serde_json writes `null`, which, like any wrong type, is
@@ -750,8 +751,8 @@ All in `editor/theme.rs` (§4 rule 1); no literal in drawing code. Sizes are 1x 
 | `PARTIAL_TRAIL_AGE_MIN_ALPHA` | 0.25 | Notes-view trail alpha at the oldest end of the strip |
 
 The pure-logic constants of the pitch memory and the harmony readings are `pub const`s of
-`dsp/note_tracker/memory.rs` (`TAU_BARS_S` 3 s, `TAU_KEY_S` 60 s, `TAU_CHORD_S` 0.5 s, `ACC_REF` 1;
-the three taus are only the defaults of the Tune sliders, §10.9)
+`dsp/note_tracker/memory.rs` (`TAU_BARS_S` 3 s, `TAU_KEY_S` 60 s, `TAU_CHORD_S` 0.5 s, `TAU_CENTRE_S` 12 s, `ACC_REF` 1;
+the four taus are only the defaults of the Tune sliders, §10.9)
 and `harmony.rs` (listed in §10.9), not theme constants.
 
 ### 10.7 Code reference
@@ -765,7 +766,7 @@ Overlay mapping helpers must match `bin_x` for the same frequency (checked withi
   `note_line_layout` / `collect_note_line` / `resolve_block_overlaps(_with)` / `paint_note_line`,
   `collect_chord_label` / `hit_test_chord_label` / `collect_missing_blocks` /
   `collect_chord_missing` / `paint_chord_label`,
-  `format_key_text` / `collect_key_text`, `NotesLayers` (the layers' state), `feed_note_memory`.
+  `format_key_text` / `collect_key_text` / `hit_test_key_text` / `OverlayGui::hovered_key`, `NotesLayers` (the layers' state), `feed_note_memory`.
 - `src/dsp/note_tracker/memory.rs` and `harmony.rs`: the pure logic behind the layers (no egui).
 - Tests: `tests/partial_overlay.rs` (primitive collectors, hover, layout, settings), `tests/note_memory.rs`
   (memory, key, chords).
@@ -814,8 +815,8 @@ editing, and never separates or resynthesises a note. Design:
   trail line of a note share the colour.
 - **Hover:** the §10.4 rules apply unchanged (cursor inside `curve_rect`, not over the controls
   row or the open Tune panel, not over a node hit target, not while a node is dragged; nearest
-  wins; replaces the §3 tooltip; through `paint_hover_text_str`). §10.9 adds two lower-priority
-  hover targets, the chord label and the aurora bars. The target is the note outline
+  wins; replaces the §3 tooltip; through `paint_hover_text_str`). §10.9 adds three lower-priority
+  hover targets, the chord label, the key readout and the aurora bars. The target is the note outline
   (held and fading ones included) within the hit radius of its centre. The hit radius is the
   larger of `PARTIAL_HIT_RADIUS` and `PARTIAL_NOTE_MARKER_RADIUS`, scaled by `scaled()`. Member dots are not targets, so a note wins over
   its own dots. Text, one line:
@@ -849,7 +850,7 @@ with the entry. Levels are not medianed. A real step in pitch is followed once 4
 new: after the 4th new sample, about 3-4 hops, roughly 35-46 ms at FFT 2048 (44.1 / 48 kHz).
 
 **Tuning sliders** (Tune panel, §10.5, saved with the overlay settings, added after the first Bitwig
-test): `Bar fill` (a width setting, see the bars below), `Bar decay`, `Key window` and `Now window`,
+test): `Bar fill` (a width setting, see the bars below), `Bar decay`, `Key window`, `Centre window` and `Now window`,
 see the memory below. `Bar fill` replaced a `Bar width` pixel multiplier after the second Bitwig look
 (adjacent semitones' bars overlapped).
 
@@ -865,7 +866,7 @@ the Calm evidence weight of the note's level above the tracker threshold (`PARTI
 accumulators decay by `exp(-dt / tau)`; the bar tau is the **Bar decay** slider, default
 `TAU_BARS_S` = 3 s (1..12 s). Strength is `s = 1 - exp(-acc /
 ACC_REF)` (`ACC_REF` = 1), so repeated notes saturate. A pitch-class histogram, fed the same way,
-decays with the **Key window** slider, default `TAU_KEY_S` = 60 s (10..600 s). A third accumulator
+decays with the **Key window** slider, default `TAU_KEY_S` = 60 s (10..600 s): it is the key readout's note set. A second histogram, the centre histogram, is fed the same way but each contribution counts `centre_weight(midi)` times (1.0 from middle C up, rising linearly to 2.0 at C2 and below, so low notes count up to twice) and decays with the **Centre window** slider, default `TAU_CENTRE_S` = 12 s (3..60 s, logarithmic): it is the key readout's centre. A third accumulator
 per semitone, fed the same way with the same weight, decays with the **Now window** slider,
 default `TAU_CHORD_S` = 0.5 s (0.4..2 s; `1 - exp(-acc / ACC_REF)` read by `sounding_now`): it is
 the input of the chord reading (below) and of the "now" outline. 0.4 s is the smallest tenth at
@@ -873,7 +874,7 @@ which notes of evidence weight 0.5 still reach the chord threshold (at 0.3 s no 
 is ever read; `tests/note_memory.rs`). The bar memory keeps an old
 chord's notes for several seconds after a change (a saturated bar needs about 4 taus to fall
 under `PARTIAL_BAR_S_MIN`: about 12 s at 3 s), so the chord label reads this fast one; the key and the bars keep the slow
-ones. The three values are the settings `bar_decay_s`, `key_window_s`, `now_window_s`, clamped to
+ones. The four values are the settings `bar_decay_s`, `key_window_s`, `centre_window_s`, `now_window_s`, clamped to
 their ranges and pushed into the memory (`NoteMemory::set_taus`, which clamps to 0.05..3600 s and
 ignores non-finite values) on every overlay update. Changing one never clears or jumps the
 memory, it only changes the decay of later hops. `NoteMemory::clear` keeps the configured taus.
@@ -988,21 +989,44 @@ led for `CHORD_DWELL_S` (0.3 s).
 **Key readout** (Harmony layer). Text at the bottom left of the curve area directly above the
 note-name line (above the chord row if the line is off), font `PARTIAL_KEY_TEXT_PX`, inset
 `PARTIAL_KEY_PAD_PX` from the left edge and the line, on a faint backing `PARTIAL_KEY_BACKING`. Text
-`"{Tonic} {major|minor}"` (sharps: `A minor`, `C# major`) in the tonic's pitch-class hue, or an em dash
-`"—"` (`LABEL_DIM`) while unsure. The key is the best Pearson correlation of the memory's
-pitch-class histogram with the 24 Krumhansl-Kessler profiles; it is "unsure" when the histogram
-sums to less than `KEY_MIN_EVIDENCE` (1.0), is flat, or the winner leads the runner-up by less than
-`KEY_MIN_CONFIDENCE` (0.05). It is recomputed with the chords (every 4th fed note frame) and, with
-the key window (60 s by default), firms up over about a minute of music (a shorter **Key window**
-follows modulations sooner). The readout never states a key it is not
-sure of. No mode names beyond major and minor.
+`"{Centre} {Mode}"` (sharps: `C Phrygian`, `A# Dorian`, `A minor`, `C# major`; Ionian shows as
+major and Aeolian as minor) in the centre's pitch-class hue, or an em dash `"—"` (`LABEL_DIM`) while
+unsure. It is read in three steps (`harmony.rs`, pure, GUI side):
 
-**Hover priority** in the Notes view, and the tooltip: note outline, then chord label, then aurora
+1. **Note set**: the pitch classes whose share of the slow key histogram (**Key window**) is at
+   least `SET_MIN_SHARE` (1.5 %), so a rare deciding note counts and 1 % noise does not.
+2. **Centre**: from the bass-weighted centre histogram (**Centre window**). The pitch class with
+   the largest weight when it leads the runner-up by at least `CENTRE_LEAD` (1.25x); otherwise the
+   tonic of the best Krumhansl-Kessler key of that histogram. `KeyTracker` keeps the held centre
+   until a challenger outweighs it by `CENTRE_SWITCH` (1.2x), so it does not flicker.
+3. **Mode**: the candidates are the modes (Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian;
+   Locrian is never offered) whose scale around the centre contains every pitch class of the set.
+   One candidate decides the mode. With several, quieter notes below `SET_MIN_SHARE` may still
+   break the tie (the candidate leaving clearly the least histogram weight outside its scale,
+   `TIEBREAK_MIN_SHARE` 0.2 %); if they do not, or no mode fits (a stray note), the reading is
+   undecided and shows `major` or `minor` by the third (the set holds the minor and not the major
+   third or the reverse, else the better Krumhansl-Kessler class of the centre histogram).
+
+It is unsure (the dash) when the key histogram sums to less than `KEY_MIN_EVIDENCE` (1.0), is flat
+or non-finite, or the centre is unsure (no leader and a Krumhansl-Kessler margin under
+`KEY_MIN_CONFIDENCE`, 0.05, with no centre held). It is recomputed with the chords (every 4th fed
+note frame). Undecided and decided readings look the same. The readout never states a key it is
+not sure of. A rare deciding note counts once it passes `SET_MIN_SHARE`; on a busy mix spurious
+tracker series can add stray pitch classes that keep the mode undecided. The constants are `pub`
+and tunable.
+
+**Key hover.** Over the painted key text (its backing rectangle, `hit_test_key_text`) the hover
+text is `KeyReading::explain`, one short paragraph (at most 220 characters): a decided reading
+says which mode the notes of the last key window fit, which major key has the same notes and
+where the centre comes from; an undecided one names the modes that all fit and which notes
+(derived from the candidate scales) would settle it.
+
+**Hover priority** in the Notes view, and the tooltip: note outline, then chord label, then key readout, then aurora
 bar, all under the §10.4 exclusions (cursor inside `curve_rect`, not over the controls row or the
 open Tune panel, not over a node hit target, not while a node is dragged). The hovered text replaces
 the §3 curve tooltip, so a **bar hover replaces the curve tooltip across the whole bar column**
 (the bar's whole length): the marker text wins unless a node is hovered or dragged. A bar tooltip
-shows only when no outline and no chord label is hit.
+shows only when no outline, no chord label and no key readout is hit.
 
 **Paint order** inside the overlay slot (after the spectrum, before the curves and nodes), Notes view:
 aurora bars, trail strip (age-faded), member dots, note outlines, note-name line (with the dashed
