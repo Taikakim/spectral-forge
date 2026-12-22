@@ -21,7 +21,9 @@
 //!    the note's prediction and profile distance ≤ `timbre_max_db`; cost =
 //!    `cents/pitch_gate + dist/timbre_max`, taken greedily lowest first;
 //! 5. matched notes update (Kalman, member ids and powers, profile one-pole); unmatched notes
-//!    coast (`coast_hops`), then report `Dying` (`fade_hops`), then are removed;
+//!    coast (`coast_ms`), then report `Dying` (`fade_ms`), then are removed. An unmatched note
+//!    keeps reporting the f0 it had when last matched (the Kalman prediction still runs, and still gates
+//!    linking, but it is not shown: a coasting note must not drift away from its pitch);
 //! 6. series that matched no note (and are neither ghosts of a matched note nor more than
 //!    `birth_range_db` below the loudest series) are candidates: one that is seen again on the next hop
 //!    (pitch gate + timbre rule against the previous hop's candidate) becomes a note.
@@ -35,14 +37,18 @@
 //! **Finder throttling** (`NoteConfig::finder_every`, default 2): the series finder is the costly
 //! part, so steps 1, 3, 4 and 6 run only on every `finder_every`-th hop (the first hop after a
 //! `reset` included). On the hops in between (`coast_hop`) every note's Kalman filter predicts one
-//! hop and the note reports the prediction as its f0; state, members, profile, level and
-//! `harmonic_count` are held, `age` still counts hops, and the candidates wait. Ids are untouched
+//! hop; a Born or Active note reports the prediction as its f0, a Coasting or Dying one holds
+//! the f0 it had when last matched; state, members, profile, level and `harmonic_count` are held,
+//! `age` still counts hops, and the candidates wait. Ids are untouched
 //! (a note only ever starts or ends on a finder hop), and the finder hops are exactly the hops a
 //! `finder_every = 1` tracker would see, so the linking logic is unchanged: only its clock is
-//! slower. `coast_hops`, `fade_hops` and the `BIRTH_HOPS` confirmation therefore count finder
-//! hops (at the default, a note that stops sounding is reported for up to 2 + 2 finder hops =
-//! 8 hops, and a new note is born two finder hops = 3 hops after its series first appears).
-//! `finder_every = 1` is exactly the unthrottled behaviour.
+//! slower. The coast and fade phases and the `BIRTH_HOPS` confirmation therefore count finder
+//! hops. The coast and fade counts are derived from time: `NoteConfig::coast_ms` / `fade_ms`
+//! become `ceil(ms / 1000 / (hop_s * finder_every))` finder hops (at least 1), so a dead note is
+//! reported for about the same time at every FFT size. At 2048 / 48 kHz and the default 40 ms
+//! that is 2 + 2 finder hops = 8 hops (85 ms); at 8192 it is 1 + 1 finder hops = 4 hops (171 ms).
+//! A new note is born two finder hops = 3 hops after its series first appears.
+//! `finder_every = 1` is exactly the unthrottled behaviour (with `ms` giving more hops).
 //!
 //! Partial ids: the partial tracker numbers its partials from 0, so `Note::members` stores
 //! `Partial::id + 1` (0 = absent).
@@ -147,6 +153,9 @@ struct Slot {
     total_pow: f32,
     /// Score of the series that last matched.
     score: f32,
+    /// The f0 the note had when a series last matched it (Kalman posterior). An unmatched note
+    /// reports this, not the prediction.
+    f0_matched: f32,
     /// Hops in the current Coasting / Dying state (1 on entry).
     state_hops: u32,
 }
@@ -197,6 +206,7 @@ impl NoteTracker {
             mem_pow: [0.0; MAX_NOTE_HARMONICS],
             total_pow: 0.0,
             score: 0.0,
+            f0_matched: 0.0,
             state_hops: 0,
         };
         let cand = Candidate {
@@ -259,6 +269,9 @@ impl NoteTracker {
         let nyq = 0.5 * self.sample_rate;
         let gate = cfg.pitch_gate_cents.max(1e-3);
         let tmax = cfg.timbre_max_db.max(1e-3);
+        let every = cfg.finder_every.max(1);
+        let coast_n = finder_hops(cfg.coast_ms, dt, every);
+        let fade_n = finder_hops(cfg.fade_ms, dt, every);
 
         // ── 1. Series and their profiles ───────────────────────────────────
         let ns = {
@@ -355,6 +368,7 @@ impl NoteTracker {
                 let (series, sprof) = (&self.series[s as usize], &self.sprof[s as usize]);
                 sl.kf.update(series.f0_hz.clamp(0.5, nyq), dt);
                 sl.note.f0_hz = sl.kf.freq().clamp(0.0, nyq);
+                sl.f0_matched = sl.note.f0_hz;
                 set_members(sl, series, partials);
                 sl.note.harmonic_count = series.count;
                 sl.score = series.score;
@@ -367,10 +381,11 @@ impl NoteTracker {
                     sl.note.profile[b] = if p <= PROFILE_ABSENT_DB { v } else { p + alpha * (v - p) };
                 }
                 sl.state_hops = 0;
-                sl.note.state = state_for_age(sl.note.age, cfg);
+                sl.note.state = state_for_age(sl.note.age, fade_n);
             } else {
-                // Unmatched: follow the prediction, hold the level.
-                sl.note.f0_hz = sl.pred.clamp(0.0, nyq);
+                // Unmatched: hold the level and the f0 it had when last matched (`pred` still
+                // gates linking, but is not shown: the rate would carry the note off its pitch).
+                sl.note.f0_hz = sl.f0_matched;
                 sl.note.harmonic_count = 0;
                 if !(sl.pred.is_finite() && sl.pred > 0.0 && sl.pred < nyq) {
                     remove[n] = true;
@@ -378,10 +393,10 @@ impl NoteTracker {
                 }
                 match sl.note.state {
                     PartialState::Born | PartialState::Active => {
-                        if cfg.coast_hops > 0 {
+                        if coast_n > 0 {
                             sl.note.state = PartialState::Coasting;
                             sl.state_hops = 1;
-                        } else if cfg.fade_hops > 0 {
+                        } else if fade_n > 0 {
                             sl.note.state = PartialState::Dying;
                             sl.state_hops = 1;
                         } else {
@@ -390,8 +405,8 @@ impl NoteTracker {
                     }
                     PartialState::Coasting => {
                         sl.state_hops += 1;
-                        if sl.state_hops > cfg.coast_hops {
-                            if cfg.fade_hops > 0 {
+                        if sl.state_hops > coast_n {
+                            if fade_n > 0 {
                                 sl.note.state = PartialState::Dying;
                                 sl.state_hops = 1;
                             } else {
@@ -401,7 +416,7 @@ impl NoteTracker {
                     }
                     PartialState::Dying => {
                         sl.state_hops += 1;
-                        if sl.state_hops > cfg.fade_hops {
+                        if sl.state_hops > fade_n {
                             remove[n] = true;
                         }
                     }
@@ -530,7 +545,7 @@ impl NoteTracker {
                 if series_cand[s] != NONE {
                     // Seen on `BIRTH_HOPS` consecutive hops: becomes a note (if there is room).
                     if self.n_notes < MAX_NOTES {
-                        self.birth(s, partials, cfg);
+                        self.birth(s, partials, fade_n);
                     }
                 } else if n_next < MAX_NOTES {
                     let cd = &mut self.next_cands[n_next];
@@ -560,8 +575,9 @@ impl NoteTracker {
         self.emit()
     }
 
-    /// A hop without the series finder: every note predicts one hop and reports the prediction;
-    /// everything else is held (module doc). A note whose prediction leaves `(0, nyquist)` is
+    /// A hop without the series finder: every note predicts one hop; a Born or Active note
+    /// reports the prediction, a Coasting or Dying one holds its f0; everything else is held
+    /// (module doc). A note whose prediction leaves `(0, nyquist)` is
     /// dropped, as in the unmatched case.
     fn coast_hop(&mut self) -> &[Note] {
         let dt = self.hop_s;
@@ -573,7 +589,10 @@ impl NoteTracker {
             if !(sl.pred.is_finite() && sl.pred > 0.0 && sl.pred < nyq) {
                 continue;
             }
-            sl.note.f0_hz = sl.pred;
+            // Born / Active notes report the prediction; Coasting / Dying ones hold their f0.
+            if matches!(sl.note.state, PartialState::Born | PartialState::Active) {
+                sl.note.f0_hz = sl.pred;
+            }
             sl.note.age = sl.note.age.saturating_add(1);
             self.notes[w] = sl;
             w += 1;
@@ -597,7 +616,7 @@ impl NoteTracker {
     }
 
     /// Creates a note from series `s`; its age starts at the hops it has been seen.
-    fn birth(&mut self, s: usize, partials: &[Partial], cfg: &NoteConfig) {
+    fn birth(&mut self, s: usize, partials: &[Partial], fade_n: u32) {
         let series = self.series[s];
         let mut note = Note::EMPTY;
         note.id = self.next_id;
@@ -606,7 +625,7 @@ impl NoteTracker {
         note.harmonic_count = series.count;
         note.profile = self.sprof[s];
         note.age = BIRTH_HOPS;
-        note.state = state_for_age(note.age, cfg);
+        note.state = state_for_age(note.age, fade_n);
         let mut sl = Slot {
             note,
             kf: Kalman2::new(series.f0_hz),
@@ -614,6 +633,7 @@ impl NoteTracker {
             mem_pow: [0.0; MAX_NOTE_HARMONICS],
             total_pow: 0.0,
             score: series.score,
+            f0_matched: series.f0_hz,
             state_hops: 0,
         };
         set_members(&mut sl, &series, partials);
@@ -627,11 +647,22 @@ fn hash(key: u32) -> usize {
     (key.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
 }
 
-/// Born while the note is younger than `fade_hops + 1` hops (the partial tracker's fade-in
-/// length), Active after.
+/// Finder hops that span `ms` milliseconds: `ceil(ms / 1000 / (hop_s * finder_every))`, at least
+/// 1; 0 for `ms <= 0` (no such phase) or a non-finite `ms`.
 #[inline]
-fn state_for_age(age: u32, cfg: &NoteConfig) -> PartialState {
-    if age <= cfg.fade_hops {
+fn finder_hops(ms: f32, hop_s: f32, finder_every: u32) -> u32 {
+    if !(ms > 0.0 && ms.is_finite()) {
+        return 0;
+    }
+    let n = (ms * 1e-3 / (hop_s * finder_every as f32)).ceil();
+    (n.min(u16::MAX as f32) as u32).max(1)
+}
+
+/// Born while the note is younger than `fade_n + 1` hops (the partial tracker's fade-in
+/// length, `fade_n` = the fade time in finder hops), Active after.
+#[inline]
+fn state_for_age(age: u32, fade_n: u32) -> PartialState {
+    if age <= fade_n {
         PartialState::Born
     } else {
         PartialState::Active

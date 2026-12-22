@@ -26,10 +26,12 @@ pub struct NoteConfig {
     /// A series needs at least this many matched harmonics among h = 1..=4.
     pub min_low_harmonics: u32,
     /// Linking by pitch: a series may continue a note when its f0 is within this many cents of
-    /// the note's Kalman-predicted f0.
+    /// the note's Kalman-predicted f0. Default 100 (was 150): a wider gate let consecutive notes
+    /// join into one gliding note on busy material; a +-100 cent vibrato can now split a note once.
     pub pitch_gate_cents: f32,
     /// Linking by timbre: largest mean absolute dB difference over the profile bins present in
-    /// both the series and the note's average profile.
+    /// both the series and the note's average profile. Default 5 (was 9): the old limit linked
+    /// different notes with similar-enough spectra.
     pub timbre_max_db: f32,
     /// Time constant (s) of the note's one-pole average harmonic profile.
     pub profile_tau_s: f32,
@@ -38,10 +40,17 @@ pub struct NoteConfig {
     /// builds out of short-lived partials (about -28 dB in the portamento test) from becoming
     /// notes; existing notes are not affected.
     pub birth_range_db: f32,
-    /// Hops an unmatched note coasts on its Kalman prediction before it starts dying.
-    pub coast_hops: u32,
-    /// Hops a dying note is still reported (state `Dying`) before it is removed.
-    pub fade_hops: u32,
+    /// Time (ms) an unmatched note is reported as `Coasting` before it starts dying. The tracker
+    /// derives a count of finder hops from it, `ceil(coast_ms / 1000 / (hop_s * finder_every))`
+    /// (at least 1; `<= 0` means no coasting phase), where `hop_s = fft_size / 4 / sample_rate`.
+    /// The count therefore follows the FFT size instead of being fixed: at 2048 / 48 kHz the
+    /// default 40 ms is 2 finder hops, at 8192 it is 1. A coasting note holds the f0 it had when
+    /// it was last matched.
+    pub coast_ms: f32,
+    /// Time (ms) a dying note is still reported (state `Dying`) before it is removed; derived
+    /// into finder hops like `coast_ms`. A new note is `Born` while its age
+    /// (in plain hops) is at most that derived finder-hop count.
+    pub fade_ms: f32,
     /// The series finder runs on every `finder_every`-th hop (the first hop after a reset
     /// included); on the hops in between the notes coast on their Kalman prediction, see
     /// `NoteTracker::process_hop`. 1 = every hop. 0 is treated as 1.
@@ -57,12 +66,12 @@ impl Default for NoteConfig {
             f0_max_hz: 5000.0,
             min_harmonics: 3,
             min_low_harmonics: 2,
-            pitch_gate_cents: 150.0,
-            timbre_max_db: 9.0,
+            pitch_gate_cents: 100.0,
+            timbre_max_db: 5.0,
             birth_range_db: 24.0,
             profile_tau_s: 0.5,
-            coast_hops: 2,
-            fade_hops: 2,
+            coast_ms: 40.0,
+            fade_ms: 40.0,
             finder_every: 2,
         }
     }

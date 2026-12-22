@@ -449,7 +449,7 @@ fn crossing_voices_keep_ids() {
 /// Known limit (measured, see the task-12 report): at 150 -> 300 Hz the partial tracker emits
 /// about 200 partials, most of them short-lived junk, the series finder loses the square for
 /// about 15 hops around and after the unison, and the falling voice's id does not survive the
-/// crossing with the default `coast_hops = 2`.
+/// crossing with the default 40 ms coast (2 finder hops at 2048).
 #[test]
 #[ignore = "known limit: low register crossing, see task-12 report"]
 fn crossing_voices_low_register_known_limit() {
@@ -462,8 +462,8 @@ fn silence_kills_notes() {
     let mut sig = voice(SR, 0.5, Wave::Saw, 0.2, |_| 220.0, None);
     sig.extend(std::iter::repeat(0.0f32).take(24_000));
     let run = run_notes(&sig);
-    let cfg = NoteConfig::default();
-    let bound = (cfg.coast_hops + cfg.fade_hops + 2) as usize;
+    // 40 ms coast + 40 ms fade = 2 + 2 finder hops at 2048 / 48 kHz = 8 hops, plus slack.
+    let bound = 8 + 2;
     let sound_end = frame_at(0.5);
     assert!(run.notes[sound_end - 2].len() == 1, "note alive while the sound lasts");
     for ns in &run.notes {
@@ -519,7 +519,8 @@ fn lifecycle(present: &[bool]) -> Vec<Option<(PartialState, u32)>> {
     let mut ps = Vec::new();
     stack(&mut ps, 220.0, 1..=8, 0.1);
     // The finder runs every hop here: the state sequence below is in hops (task 13 throttling).
-    let cfg = NoteConfig { finder_every: 1, ..NoteConfig::default() };
+    // Coast and fade are time-based: at 2048 / 48 kHz a hop is 10.67 ms, so 21 ms = 2 hops each.
+    let cfg = NoteConfig { finder_every: 1, coast_ms: 21.0, fade_ms: 21.0, ..NoteConfig::default() };
     let mut nt = NoteTracker::new();
     nt.reset(SR, N);
     present
@@ -535,8 +536,6 @@ fn lifecycle(present: &[bool]) -> Vec<Option<(PartialState, u32)>> {
 #[test]
 fn note_lifecycle_states() {
     use PartialState::*;
-    let cfg = NoteConfig::default();
-    assert_eq!((cfg.coast_hops, cfg.fade_hops), (2, 2));
     // 6 hops of sound, then silence: seen (candidate), Born, Active x4, Coasting x2, Dying x2, gone.
     let mut present = vec![true; 6];
     present.extend([false; 6]);
@@ -604,4 +603,150 @@ fn throttled_finder_keeps_one_id_and_notes_die() {
     assert_eq!(ids, [0], "ids {ids:?}");
     assert!(counts[8..20].iter().all(|&c| c == 1), "{counts:?}");
     assert_eq!(counts[39], 0, "{counts:?}");
+}
+
+// ── Task 14: tuning (timbre 5 dB, gate 100 c, held f0 while unmatched, time-based coast/fade) ──
+
+/// Harmonics 1..=8 of `f0` as partials with ids `id0..id0 + 8`; amplitude `0.1 / h`, tilted down by
+/// `tilt_db * (h - 1) / 7` dB (0 = the plain 1/h stack). A tilt of `t` dB is a mean profile
+/// distance of `t / 2` dB from the plain stack (harmonic 1 stays the strongest in both).
+fn tone(f0: f32, id0: u32, tilt_db: f32) -> Vec<Partial> {
+    (1..=8u32)
+        .map(|h| {
+            let g = 10f32.powf(-tilt_db * (h - 1) as f32 / 7.0 / 20.0);
+            partial(id0 + h - 1, f0 * h as f32, 0.1 / h as f32 * g)
+        })
+        .collect()
+}
+
+fn shift_cents(f: f32, c: f32) -> f32 {
+    f * 2f32.powf(c / 1200.0)
+}
+
+/// Feeds one frame per hop into a fresh tracker at `fft` and returns the notes of every hop.
+fn run_frames(frames: &[Vec<Partial>], cfg: &NoteConfig, fft: usize) -> Vec<Vec<Note>> {
+    let mut nt = NoteTracker::new();
+    nt.reset(SR, fft);
+    frames.iter().map(|ps| nt.process_hop(ps, cfg).to_vec()).collect()
+}
+
+fn ids_of(out: &[Vec<Note>]) -> Vec<u32> {
+    distinct_ids(out)
+}
+
+#[test]
+fn task14_defaults() {
+    let cfg = NoteConfig::default();
+    assert_eq!(cfg.timbre_max_db, 5.0);
+    assert_eq!(cfg.pitch_gate_cents, 100.0);
+    assert_eq!(cfg.coast_ms, 40.0);
+    assert_eq!(cfg.fade_ms, 40.0);
+    assert_eq!(cfg.finder_every, 2);
+}
+
+#[test]
+fn unmatched_note_holds_its_f0() {
+    // A tone rising 12.5 cents per hop (25 per finder hop) loads a clearly non-zero Kalman rate.
+    let cfg = NoteConfig::default();
+    let mut frames: Vec<Vec<Partial>> =
+        (0..24).map(|h| tone(shift_cents(220.0, 12.5 * h as f32), 0, 0.0)).collect();
+    frames.extend((0..16).map(|_| Vec::new()));
+    let out = run_frames(&frames, &cfg, N);
+    assert_eq!(ids_of(&out).len(), 1, "one note");
+    // While the sound lasts the note follows the pitch, also on the hops without the finder
+    // (odd hops report the Kalman prediction, which moves with the rate).
+    let f = |h: usize| out[h][0].f0_hz;
+    assert!(f(21) > f(20) * 1.0005, "an Active note still extrapolates between finder hops: {} {}", f(20), f(21));
+    // Once unmatched (Coasting, then Dying) the reported f0 is frozen until the note is gone.
+    let first_coast = (24..frames.len()).find(|&h| out[h].first().map_or(false, |n| n.state == PartialState::Coasting)).expect("coasting");
+    let held = out[first_coast][0].f0_hz;
+    // It is the f0 of the last finder hop that matched (hop 22), not the extrapolation of hop 23.
+    assert_eq!(held, out[22][0].f0_hz);
+    assert!(cents(held, shift_cents(220.0, 12.5 * 22.0)).abs() < 40.0, "held f0 {held} is near the last pitch");
+    let mut seen = 0;
+    for h in first_coast..frames.len() {
+        let Some(n) = out[h].first() else { break };
+        assert!(matches!(n.state, PartialState::Coasting | PartialState::Dying), "hop {h}: {:?}", n.state);
+        assert_eq!(n.f0_hz, held, "hop {h} ({:?}): reported f0 must not extrapolate", n.state);
+        seen += 1;
+    }
+    assert_eq!(seen, 8, "2 coast + 2 dying finder hops = 8 hops at 2048");
+}
+
+/// Hops (from the first unmatched finder hop) a lone held note stays Coasting, then Dying, then gone.
+fn silence_counts(fft: usize, cfg: &NoteConfig) -> (usize, usize) {
+    let mut frames: Vec<Vec<Partial>> = (0..20).map(|_| tone(220.0, 0, 0.0)).collect();
+    frames.extend((0..24).map(|_| Vec::new()));
+    let out = run_frames(&frames, cfg, fft);
+    assert_eq!(out[19].len(), 1, "alive while the sound lasts");
+    let count = |s: PartialState| out[20..].iter().filter(|ns| ns.first().map_or(false, |n| n.state == s)).count();
+    let gone = (20..out.len()).find(|&h| out[h].is_empty()).expect("note ends");
+    assert!(out[gone..].iter().all(|ns| ns.is_empty()));
+    assert_eq!(gone - 20, count(PartialState::Coasting) + count(PartialState::Dying));
+    (count(PartialState::Coasting), count(PartialState::Dying))
+}
+
+#[test]
+fn coast_and_fade_are_time_based() {
+    let cfg = NoteConfig::default();
+    // 2048 / 48 kHz: hop 10.67 ms, finder hop 21.3 ms: 40 ms = 2 finder hops each (the old
+    // `coast_hops = fade_hops = 2`), i.e. 4 + 4 plain hops.
+    assert_eq!(silence_counts(2048, &cfg), (4, 4));
+    // 8192 / 48 kHz: finder hop 85.3 ms: 40 ms = 1 finder hop each, i.e. 2 + 2 plain hops
+    // (the old counts would have held the dead note for 4 + 4).
+    assert_eq!(silence_counts(8192, &cfg), (2, 2));
+    // Longer times give more hops: 100 ms at 2048 is ceil(100 / 21.33) = 5 finder hops.
+    let long = NoteConfig { coast_ms: 100.0, fade_ms: 100.0, ..cfg };
+    assert_eq!(silence_counts(2048, &long), (10, 10));
+}
+
+/// Two tones back to back (the second with fresh partial ids, as the partial tracker hands out
+/// for a new note): ids seen over the whole run.
+fn consecutive(f_b: f32, tilt_b: f32) -> Vec<u32> {
+    let mut frames: Vec<Vec<Partial>> = (0..30).map(|_| tone(220.0, 0, 0.0)).collect();
+    frames.extend((0..30).map(|_| tone(f_b, 100, tilt_b)));
+    ids_of(&run_frames(&frames, &NoteConfig::default(), N))
+}
+
+#[test]
+fn different_timbre_is_not_linked() {
+    // 90 cents (inside both the old and the new gate), mean profile distance 7 dB (tilt 14 dB):
+    // the old 9 dB limit linked them, the new 5 dB limit does not.
+    assert_eq!(consecutive(shift_cents(220.0, 90.0), 14.0).len(), 2);
+    // The same pitch with the same timbre is still one note (new ids, linked by pitch + timbre).
+    assert_eq!(consecutive(shift_cents(220.0, 90.0), 0.0).len(), 1);
+}
+
+#[test]
+fn pitch_step_beyond_the_gate_is_not_linked() {
+    // 130 cents with an identical profile: inside the old 150 cent gate, outside the new 100.
+    assert_eq!(consecutive(shift_cents(220.0, 130.0), 0.0).len(), 2);
+    // And the brief's case: a 200 cent step with a profile 7 dB off.
+    assert_eq!(consecutive(shift_cents(220.0, 200.0), 14.0).len(), 2);
+}
+
+#[test]
+fn gradual_glide_stays_one_note() {
+    // 25 cents per finder hop (12.5 per hop), same partials, for 100 hops (500 cents).
+    let frames: Vec<Vec<Partial>> = (0..100).map(|h| tone(shift_cents(220.0, 12.5 * h as f32), 0, 0.0)).collect();
+    let out = run_frames(&frames, &NoteConfig::default(), N);
+    assert_eq!(ids_of(&out).len(), 1);
+}
+
+#[test]
+fn clean_bass_line_one_note_per_pitch() {
+    // C3 (130.81), D#3 (155.56), A#2 (116.54), 40 hops each, legato, fresh partials per pitch.
+    let pitches = [130.8128f32, 155.5635, 116.5409];
+    let mut frames: Vec<Vec<Partial>> = Vec::new();
+    for (i, &f) in pitches.iter().enumerate() {
+        frames.extend((0..40).map(|_| tone(f, 100 * i as u32, 0.0)));
+    }
+    let out = run_frames(&frames, &NoteConfig::default(), N);
+    assert_eq!(ids_of(&out), [0, 1, 2], "a new id at each change, none extra");
+    for (i, &f) in pitches.iter().enumerate() {
+        let ns = &out[40 * i + 39];
+        assert_eq!(ns.len(), 1, "segment {i}: {ns:?}");
+        assert_eq!(ns[0].id, i as u32);
+        assert!(cents(ns[0].f0_hz, f).abs() < 15.0, "segment {i}: f0 {}", ns[0].f0_hz);
+    }
 }
