@@ -38,6 +38,7 @@ spectral_forge/
 │       ├── pipeline.rs         STFT overlap-add, M/S encode, per-slot curve application
 │       ├── guard.rs            flush_denormals(), sanitize() (clamp NaN/Inf)
 │       ├── fx_matrix.rs        Routing matrix gain computation
+│       ├── pitch_hub.rs        Chord targets for Chordification (Spectrum / Notes / Sidechain notes / MIDI)
 │       │
 │       ├── engines/            Per-bin spectral engine implementations
 │       │   ├── mod.rs          SpectralEngine trait, BinParams<'_> struct, EngineSelection
@@ -168,6 +169,12 @@ and an array of `Box<dyn SpectralModule>` (9 slots).  Each block:
 3. For each slot: assembles `BinParams<'_>` slices and calls
    `module.process_bins()`.
 4. Writes spectrum and suppression to their triple-buffers for the GUI.
+
+**Pitch hub** (`src/dsp/pitch_hub.rs`): once per block the pipeline takes the union of pitch sources
+asked for by Harmony slots in Chordification (`hub_requests`). Per hop it feeds the requested
+sources (chromagram, main and sidechain note frames, held MIDI keys) into `PitchHub`; modules read
+the resulting chord targets through `ModuleContext::pitch`. Nothing runs for sources no slot asks for.
+Linked stereo: channel 1 takes channel 0's Notes / Sidechain target.
 
 **SIMD dispatch**: per-bin gain application uses runtime multiversion dispatch
 (`multiversion` crate) for AVX-512 / AVX2 / SSE2 / scalar paths.

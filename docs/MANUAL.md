@@ -336,7 +336,29 @@ Nothing is routed to Master unless explicitly connected. If no sends reach slot 
 | Mid/Side          | M/S balance, expansion, phase decorrelation               |
 | T/S Split         | Transient/Sustained spectral split                        |
 | Harmonic          | Harmonic emphasis                                         |
+| Harmony           | Pitch / harmonic restructuring (see Harmony › Chordification) |
 | Master            | Terminal output slot (slot 8, always present)             |
+
+### Harmony › Chordification
+
+Chordification snaps energy toward the chord. Open the slot's Harmony popup (the Mode button) to
+set two rows; they appear only while the mode is Chordification.
+
+| Row | Choice | What it does |
+|---|---|---|
+| Pitch source | Spectrum (default) | Chord read from the whole spectrum, major or minor only. Same as before the pitch source existed. |
+| Pitch source | Notes | Chord from this input's tracked notes. Nine chord types. Held for 1 s after the notes fade, then passes through. |
+| Pitch source | Sidechain notes | As Notes, from the sidechain input's notes. Needs an aux input; without one the audio passes through. |
+| Pitch source | MIDI | The held keys are the chord, in any voicing. No key held: the audio passes through unchanged. |
+| Snap | By bin (default) | Every out-of-chord bin moves to the nearest chord tone on its own. Same as before. |
+| Snap | By note | Each tracked note moves whole, as one harmonic series, so its timbre holds. Needs tonal material. |
+
+- Spectrum with By bin (the defaults) sounds exactly as it did before these rows existed.
+- THRESHOLD is the minimum level for a bin (By bin) or a note (By note) to be moved.
+- By note hears the plugin's dry input, meaning the signal as it enters Spectral Forge. After an
+  earlier slot in the plugin that changes pitch, it moves the partials where they were at the input,
+  not where that slot put them. A host effect placed before the plugin is part of its input and is
+  followed correctly.
 
 ---
 

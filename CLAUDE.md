@@ -81,7 +81,8 @@ Tracker tests: `tests/partial_tracker.rs` (incl. `mod continuity`), `partial_tra
 `tests/note_tracker.rs` (finder, linking, lifecycle) and `note_tracker_alloc.rs`
 (no allocation in `SeriesFinder::find` / `NoteTracker`); `tests/note_memory.rs` (pitch memory,
 key and chord logic), overlay layers in `tests/partial_overlay.rs`. `examples/track_stats.rs` is the
-churn yardstick (births/s, track life, end reasons) run on real bounces.
+churn yardstick (births/s, track life, end reasons) run on real bounces. Pitch hub tests:
+`tests/pitch_hub.rs`, `pitch_hub_alloc.rs`, `pitch_hub_pipeline.rs`.
 
 ## Architecture overview
 
@@ -154,6 +155,14 @@ src/
                         KeyReading (Krumhansl-Kessler only as the centre and major-minor fallback),
                         rank_chords / ChordStabilizer (9 chord qualities, 0.3 s dwell),
                         missing_tones; pure, GUI-side
+    pitch_hub.rs      — pitch hub: chord targets for Harmony › Chordification. PitchSource
+                        (Spectrum / Notes / SidechainNotes / Midi), ChordSnap (ByBin / ByNote),
+                        ChordTarget, HubRequests (union over Chordification slots; nothing runs
+                        when no slot asks). Per source and channel, lazily: Spectrum is today's
+                        template pick; Notes and Sidechain notes run the aurora chord logic
+                        (NoteMemory, rank_chords, ChordStabilizer) with a 1 s hold; MIDI uses the
+                        held keys directly. Linked mirrors channel 0. Pipeline feeds it per hop;
+                        modules read it via `ModuleContext::pitch`
     utils.rs          — shared DSP helpers (linear_to_db, etc.)
     engines/
       mod.rs          — SpectralEngine trait + BinParams<'_> struct + EngineSelection enum
@@ -295,7 +304,8 @@ pub trait SpectralModule: Send {
 `ModuleContext` carries `sample_rate`, `fft_size`, `num_bins`, `attack_ms`, `release_ms`,
 `sensitivity`, `suppression_width`, `auto_makeup`, and `delta_monitor`, plus the optional
 tracker outputs `partials` / `sc_partials` (`needs_partials`) and `notes` / `sc_notes`
-(`ModuleSpec::needs_notes`, which implies partials). All are `Copy` —
+(`ModuleSpec::needs_notes`, which implies partials), and `pitch: Option<&PitchHub>` (chord
+targets per source and channel, read by Harmony Chordification). All are `Copy` —
 it is assembled in `Pipeline::process()` and passed by reference.
 
 `FxChannelTarget` (`All` / `Mid` / `Side`) gates whether the slot processes the current channel

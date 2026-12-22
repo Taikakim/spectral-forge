@@ -8,6 +8,22 @@ prerelease cycle, not strict SemVer).
 
 ---
 
+## [Unreleased] — 2026-12-22
+
+### Harmony — pitch source hub
+
+- **Pitch source** per Harmony slot (Chordification only): Spectrum (default), Notes,
+  Sidechain notes, MIDI. Notes and Sidechain notes use the aurora's chord logic; MIDI uses the held keys.
+- **Snap** per Harmony slot (Chordification only): By bin (default, unchanged) or By note,
+  which moves each tracked note as one harmonic series so its timbre holds.
+- Pitch hub (`src/dsp/pitch_hub.rs`) computes only the sources some slot asks for; no cost when none does.
+- Known limit: By note hears the plugin's dry input, so after an earlier pitch-changing slot it moves
+  the partials where they were at the input.
+- Pitch source and Snap persist per slot.
+- Bitwig check pending: `docs/superpowers/2026-12-22-pitch-hub-bitwig-checklist.md`.
+
+---
+
 ## [0.15.0] — 2026-05-09
 
 The 0.10 → 0.15 cycle is effectively a full rewrite. The 0.1.0 codebase was a

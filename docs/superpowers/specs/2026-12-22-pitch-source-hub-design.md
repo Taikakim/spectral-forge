@@ -1,7 +1,7 @@
 # Pitch source hub, and Chordification that follows it (design)
 
-> **Status: APPROVED (Kim, 2026-12-22).** Not yet planned or built.
-> Check `docs/superpowers/STATUS.md` before relying on this document.
+> **Status: IMPLEMENTED (2026-12-22, `feature/next-gen-modules-plans`; Bitwig check pending).** Approved by Kim 2026-12-22.
+> Deviations from this text are listed under "As built" at the end. Check `docs/superpowers/STATUS.md` before relying on this document.
 
 ## 1. Intent
 
@@ -172,3 +172,30 @@ By note keeps a synthetic harmonic tone's harmonic ratios (all partials moved by
 2. By note on a slot whose input an earlier slot changed: accepted as a documented limit. The
    trackers hear the plugin's dry input, so By note moves the bins where the dry partials were.
    The Harmony popup hover for By note says so.
+
+## As built (2026-12-22)
+
+Added after implementation (`feature/next-gen-modules-plans`, commits `369a685` … `892b27b`). Where
+this list and the sections above differ, the code and this list win.
+
+- **Linked stereo (chord):** channel 0's Notes / Sidechain chord accumulates channel 0's current
+  notes plus channel 1's previous-hop notes (Sidechain: only in Stereo sc mode). Channel 1 reads
+  channel 0's target (`PitchHub::mirror_channel0`). Switching the stereo mode clears channel 1's
+  chord state (`set_linked`). Not the summed pitch-class strengths of §7.
+- **Linked stereo (By note):** each channel moves its own tracked notes. §7's "channel 0 drives
+  both" is not implemented; the chord target is shared as above.
+- **Audio-side note weight:** `memory::evidence_weight` (shared with the overlay). Threshold proxy =
+  loudest note level − 60 dB, floor −96 dB. The hub reuses `NoteMemory`, so octave doublings count once,
+  as in the aurora.
+- **Context type:** `ModuleContext::pitch: Option<&PitchHub>` (not the `PitchFrames` of §5.2). No
+  per-source `PitchFrame` type was built; the hub stores one `ChordTarget` per source and channel.
+- **Target loss:** the snap fades over one hop at 0.5 × MIX, then passes through. Switching between
+  two sources that both have a target changes instantly, like a chord change.
+- **By note, harmonics:** harmonic h = member index + 1. The (−1)^k Hann-parity sign is removed at the
+  source bin and restored at the destination. Under PLPV the moved bins' phase is written into the
+  shared unwrapped-phase buffer, overriding an earlier slot's PLPV phase edit at those bins.
+- **By note, rotation:** a note is moved only while its plan is non-zero (1-cent floor, above
+  THRESHOLD, off a chord tone). While it is not moved its partials keep their input phase and its
+  accumulator θ is held, not reset. When it moves again the rotation resumes from the held θ. Only target
+  loss fades. f0 floor `BY_NOTE_MIN_F0_HZ` = 27.5 Hz (A0).
+- **By note, tracked states:** only Born / Active notes move; Coasting and Dying notes do not.

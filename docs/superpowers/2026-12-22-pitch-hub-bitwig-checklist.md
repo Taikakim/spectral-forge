@@ -39,9 +39,11 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
 
 ## 3. MIDI
 
-7. Choose `MIDI`. Send a held C major chord (C, E, G) from a MIDI clip on another track to the
-   plugin track (the plugin must receive the clip's notes), over a sustained pad or noise. Look
-   for: the audio bends into C major. The chord is whatever keys you hold, in any voicing.
+7. Choose `MIDI`. Send a held C major chord (C, E, G) to the plugin, over a sustained pad or noise.
+   Route: put the MIDI clip on the same track as Spectral Forge (the plugin accepts note input), or
+   route another track's notes to it with Bitwig's Note Receiver device in front of the plugin.
+   Route not yet tried in Bitwig. Look for: the audio bends into C major. The chord is whatever
+   keys you hold, in any voicing.
 8. Play a chord that the Spectrum source could never name (a sus4, a seventh, a cluster). Look for:
    the audio snaps to exactly those keys; there is no recognition step and no delay before it
    follows.
@@ -79,7 +81,7 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
 18. With `By note`, play something not tonal (drums, noise). Look for: little or nothing moves
     (it needs tonal material); it does not make a mess.
 19. With `By note`, put the Harmony slot after another slot inside the plugin that changes the
-    pitch (for example a Harmony shift mode in an earlier slot). Look for: it moves where the
+    pitch (for example an earlier Harmony slot in Chordification). Look for: it moves where the
     partials were at the plugin's input, not where the earlier slot put them. This is a known limit
     (the trackers hear the plugin's own input), not a fault.
     Then put a pitch shifter as a host effect before Spectral Forge instead. Look for: `By note`
