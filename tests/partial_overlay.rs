@@ -3889,6 +3889,26 @@ mod key_readout {
     }
 
     #[test]
+    fn a_partials_view_frame_clears_the_key_hit() {
+        let mut gui = gui_with_the_piece();
+        let paint = |gui: &mut OverlayGui, s: &PartialsOverlaySettings| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                gui.paint(&painter, rect(), None, s, -100.0, 0.0);
+            });
+        };
+        paint(&mut gui, &settings(1, true));
+        let hit = gui.layers.key_hit.expect("drawn in the Notes view");
+        assert!(gui.hovered_key(hit.center()).is_some());
+        // The Partials view draws no key readout: the old rectangle must not answer a hover.
+        paint(&mut gui, &settings(0, true));
+        assert!(gui.layers.key_hit.is_none());
+        assert!(gui.hovered_key(hit.center()).is_none());
+        assert!(gui.hovered_text(rect(), hit.center(), -100.0, 0.0, 1.0, 1).is_none_or(|t| !t.starts_with("C Phrygian")));
+    }
+
+    #[test]
     fn clearing_the_layers_clears_the_key_and_its_hold() {
         let mut gui = gui_with_the_piece();
         assert!(gui.layers.key.is_some());

@@ -297,18 +297,54 @@ fn the_whole_piece_is_c_phrygian() {
 }
 
 #[test]
-fn same_set_but_the_centre_moves_the_mode_follows() {
+fn same_set_but_the_centre_moves_the_reading_follows() {
     let set = the_piece();
+    // Centre on A#: Dorian and Aeolian both contain the loud notes (the quiet G, 0.7 %, would
+    // tell them apart but notes below SET_MIN_SHARE never decide): undecided, minor by the third.
     let centre_as = hist_of(&[(AS, 60.0), (C, 30.0), (DS, 20.0), (F, 5.0)]);
     let k = read_key(&set, &centre_as).expect("a key");
-    assert_eq!((k.tonic_pc, k.name().as_str(), k.decided), (10, "A# Dorian", true));
-    assert_eq!(k.parent_major_pc(), 8, "still the notes of G# major");
-    // Dorian and Aeolian fit the loud notes: the quiet G tells them apart.
+    assert_eq!((k.tonic_pc, k.name().as_str(), k.decided), (10, "A# minor", false));
     assert_eq!(k.candidates, bit(Mode::Dorian) | bit(Mode::Aeolian));
+    // Centre on G#: Ionian and Mixolydian both fit: undecided, major by the third.
     let centre_gs = hist_of(&[(GS, 60.0), (C, 30.0), (DS, 20.0), (F, 5.0)]);
     let k = read_key(&set, &centre_gs).expect("a key");
-    assert_eq!((k.tonic_pc, k.name().as_str()), (8, "G# major"));
-    assert_eq!(k.mode, Mode::Ionian);
+    assert_eq!((k.tonic_pc, k.name().as_str(), k.decided), (8, "G# major", false));
+    assert_eq!(k.candidates, bit(Mode::Ionian) | bit(Mode::Mixolydian));
+    // Centre on C: still the decided C Phrygian (C# is in the set, which no other mode has).
+    assert_eq!(read_key(&set, &set).unwrap().name(), "C Phrygian");
+}
+
+#[test]
+fn quiet_notes_below_the_set_share_never_decide_the_mode() {
+    let base = bass_only();
+    let total: f32 = base.iter().sum();
+    // Noise on every other pitch class, each below SET_MIN_SHARE of the final total.
+    let noisy = |shares: &[(usize, f32)]| {
+        let mut h = base;
+        // Solve for the final total T: T = total + sum(share_i * T).
+        let sum_share: f32 = shares.iter().map(|s| s.1).sum();
+        let t = total / (1.0 - sum_share);
+        for &(pc, share) in shares {
+            h[pc] += share * t;
+        }
+        h
+    };
+    let others: Vec<usize> = (0..12).filter(|p| ![C, DS, AS].contains(p)).collect();
+    let patterns: Vec<Vec<(usize, f32)>> = vec![
+        others.iter().map(|&p| (p, 0.01)).collect(),
+        vec![(A, 0.005), (GS, 0.002)],
+        vec![(A, 0.0149), (GS, 0.0149), (CS, 0.0149), (D, 0.0149)],
+        others.iter().enumerate().map(|(i, &p)| (p, 0.001 + 0.001 * i as f32)).collect(),
+        vec![(G, 0.012), (GS, 0.002), (A, 0.005), (B, 0.0001)],
+    ];
+    for (i, shares) in patterns.iter().enumerate() {
+        let h = noisy(shares);
+        let t: f32 = h.iter().sum();
+        assert!(shares.iter().all(|&(p, _)| h[p] / t < SET_MIN_SHARE), "pattern {i} stays below the share");
+        let k = read_key(&h, &h).expect("a key");
+        assert_eq!((k.name().as_str(), k.decided), ("C minor", false), "pattern {i}");
+        assert_eq!(k.candidates, bit(Mode::Dorian) | bit(Mode::Phrygian) | bit(Mode::Aeolian), "pattern {i}");
+    }
 }
 
 #[test]
@@ -335,34 +371,36 @@ fn a_stray_note_below_the_share_is_ignored_above_it_the_mode_falls_back() {
     // 5 % F#: no mode contains the set; the third still names it.
     let five = with_share(&piece, 6, 0.05);
     let k = read_key(&five, &piece).expect("a key");
-    assert_eq!((k.name().as_str(), k.decided, k.candidates), ("C minor", false, 0));
+    // Only Locrian fits it (never named): the reading carries just that bit, for the hover.
+    assert_eq!((k.name().as_str(), k.decided, k.candidates), ("C minor", false, bit(Mode::Locrian)));
+    let e = k.explain(60.0, 12.0);
+    assert!(e.contains("Locrian is not named") && !e.contains("no single mode"), "{e}");
+    // A stray note that no mode (Locrian included) holds: no candidates, the plain wording.
+    let stray = with_share(&with_share(&piece, 6, 0.05), 11, 0.05);
+    let k = read_key(&stray, &piece).expect("a key");
+    assert_eq!((k.decided, k.candidates), (false, 0));
+    assert!(k.explain(60.0, 12.0).contains("no single mode fits"), "{}", k.explain(60.0, 12.0));
 }
 
 #[test]
 fn key_tracker_holds_the_centre_until_the_challenger_clearly_leads() {
-    let set = the_piece();
-    let c_leads = hist_of(&[(C, 100.0), (DS, 60.0), (AS, 50.0)]);
-    let mut t = KeyTracker::new();
-    assert_eq!(t.update(&set, &c_leads).unwrap().tonic_pc, 0);
-    // D# leads C by 1.1x (below CENTRE_SWITCH): still C.
     assert!(CENTRE_SWITCH > 1.1 && CENTRE_SWITCH < 1.4 && CENTRE_LEAD > 1.1);
-    let ds_1_1 = hist_of(&[(C, 100.0), (DS, 110.0), (AS, 50.0)]);
-    assert_eq!(t.update(&set, &ds_1_1).unwrap().tonic_pc, 0, "held at 1.1x");
-    let ds_1_4 = hist_of(&[(C, 100.0), (DS, 140.0), (AS, 50.0)]);
-    assert_eq!(t.update(&set, &ds_1_4).unwrap().tonic_pc, 3, "switched at 1.4x");
-    // C leads D# by 1.67x: switches back; then D# 1.1x ahead of C does not move it.
-    assert_eq!(t.update(&set, &c_leads).unwrap().tonic_pc, 0, "switched back");
-    let ds_back = hist_of(&[(C, 100.0), (DS, 110.0), (AS, 50.0)]);
-    assert_eq!(t.update(&set, &ds_back).unwrap().tonic_pc, 0);
-    // A held G is kept against a Krumhansl-Kessler centre (C) that is not 1.2x heavier ...
-    let g_leads = hist_of(&[(G, 100.0), (C, 40.0), (D, 30.0)]);
-    let c_major_shape = hist_of(&[(C, 2.0), (D, 1.0), (E, 1.0), (F, 1.0), (G, 2.0), (A, 1.0), (B, 1.0)]);
+    let set = the_piece();
+    let d_leads = hist_of(&[(D, 100.0), (G, 50.0), (A, 30.0)]);
+    // G major shape with G 1.1x D: the stateless reading picks the challenger G (Krumhansl-Kessler).
+    let g_1_1 = hist_of(&[(G, 110.0), (D, 100.0), (B, 60.0), (C, 60.0), (E, 50.0), (A, 50.0), (6, 50.0)]);
+    let g_1_4 = hist_of(&[(G, 140.0), (D, 100.0), (B, 60.0), (C, 60.0), (E, 50.0), (A, 50.0), (6, 50.0)]);
+    assert_eq!(read_key(&set, &g_1_1).unwrap().tonic_pc, 7, "stateless: the challenger");
+    assert_eq!(read_key(&set, &g_1_4).unwrap().tonic_pc, 7);
     let mut t = KeyTracker::new();
-    assert_eq!(t.update(&set, &g_leads).unwrap().tonic_pc, 7);
-    assert_eq!(t.update(&set, &c_major_shape).unwrap().tonic_pc, 7, "held");
-    // ... and reset forgets it: the same histogram now reads C on a fresh tracker.
+    assert_eq!(t.update(&set, &d_leads).unwrap().tonic_pc, 2);
+    assert_eq!(t.update(&set, &g_1_1).unwrap().tonic_pc, 2, "held at 1.1x");
+    assert_eq!(t.update(&set, &g_1_4).unwrap().tonic_pc, 7, "switched at 1.4x");
+    // reset forgets the held centre: the 1.1x histogram now reads as on a fresh tracker.
+    assert_eq!(t.update(&set, &d_leads).unwrap().tonic_pc, 2, "D leads G by 2x: switches back");
+    assert_eq!(t.update(&set, &g_1_1).unwrap().tonic_pc, 2);
     t.reset();
-    assert_eq!(t.update(&set, &c_major_shape).unwrap().tonic_pc, 0, "after reset");
+    assert_eq!(t.update(&set, &g_1_1).unwrap().tonic_pc, 7, "after reset");
 }
 
 #[test]
@@ -407,21 +445,34 @@ fn explain_names_the_mode_and_stays_short() {
     let e = decided.explain(60.0, 12.0);
     assert!(e.starts_with("C Phrygian"), "{e}");
     assert!(e.contains("G# major") && e.contains("60 s") && e.contains("12 s"), "{e}");
+    assert!(e.contains("centred on C (taken from the low notes of the last 12 s)"), "{e}");
+    assert!(!e.contains("played most"), "{e}");
     let undecided = read_key(&bass_only(), &bass_only()).unwrap();
     let e = undecided.explain(60.0, 12.0);
-    assert!(e.starts_with("C minor"), "{e}");
-    for m in ["Dorian", "Phrygian", "Aeolian"] {
-        assert!(e.contains(m), "{m} in {e}");
-    }
-    // Deciding notes derive from the candidate scales: D (Dorian/Aeolian), C# (Phrygian), A (Dorian), G# (Phrygian/Aeolian).
-    for n in ["D", "C#", "A", "G#"] {
-        assert!(e.contains(&format!(" {n}")), "{n} in {e}");
-    }
-    assert!(!e.contains("Locrian"), "{e}");
+    assert_eq!(
+        e,
+        "C minor: Dorian, Phrygian and Aeolian all fit the notes heard so far; it narrows with a C# (Phrygian), a D (Dorian or Aeolian), a G# (Phrygian or Aeolian) or an A (Dorian)."
+    );
+    // Two candidates: "both", and only notes that reduce the candidates.
+    let two = KeyReading { tonic_pc: 10, mode: Mode::Aeolian, decided: false, candidates: bit(Mode::Dorian) | bit(Mode::Aeolian), confidence: 0.5 };
+    let e = two.explain(60.0, 12.0);
+    assert!(e.starts_with("A# minor: Dorian and Aeolian both fit"), "{e}");
+    assert!(e.contains("a G (Dorian)") && e.contains("an F# (Aeolian)") && e.contains("it narrows with"), "{e}");
+    // Six candidates: no list of notes, said openly.
+    let many = KeyReading { tonic_pc: 0, mode: Mode::Ionian, decided: false, candidates: 0b10_1111, confidence: 0.5 };
+    let e = many.explain(60.0, 12.0);
+    assert!(e.contains("5 modes fit") && e.contains("more different notes"), "{e}");
     // Every reading the function can make stays under 220 characters.
     for tonic in 0..12u8 {
         for mask in 0..=0x7Fu8 {
+            // Locrian only ever appears alone.
+            if mask & bit(Mode::Locrian) != 0 && mask != bit(Mode::Locrian) {
+                continue;
+            }
             for decided in [false, true] {
+                if decided && mask.count_ones() != 1 {
+                    continue;
+                }
                 for mode in Mode::ALL {
                     let r = KeyReading { tonic_pc: tonic, mode, decided, candidates: mask, confidence: 0.5 };
                     let e = r.explain(600.0, 60.0);

@@ -18,11 +18,6 @@ pub const CENTRE_LEAD: f32 = 1.25;
 /// [`KeyTracker`] replaces the held centre only when a challenger's weight exceeds the held
 /// centre's by this factor.
 pub const CENTRE_SWITCH: f32 = 1.2;
-/// When several modes fit the note set, quieter pitch classes (below [`SET_MIN_SHARE`]) may still
-/// break the tie: the mode that leaves clearly the least histogram weight (at least this share of
-/// the total) outside its scale wins.
-pub const TIEBREAK_MIN_SHARE: f32 = 0.002;
-
 /// Krumhansl-Kessler major key profile, tonic first.
 const KK_MAJOR: [f32; 12] = [
     6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
@@ -108,9 +103,9 @@ impl Mode {
         self.offsets().iter().fold(0u16, |m, &o| m | 1 << o)
     }
 
-    /// Locrian is never offered as a candidate: its tonic chord is diminished, a piece centred on
-    /// it is far rarer than one whose notes merely fit it, and a set that fits Locrian also fits
-    /// a minor mode with a missing fifth. It stays a mode for naming and explanations.
+    /// Locrian is never offered as a candidate: a tonic with a diminished fifth is not a stable
+    /// centre, so a set that fits Locrian is read through the major / minor fallback instead
+    /// (the hover says so). It stays a mode for naming, parents and explanations.
     fn offered(self) -> bool {
         self != Mode::Locrian
     }
@@ -123,9 +118,11 @@ pub struct KeyReading {
     pub tonic_pc: u8,
     /// The mode when `decided`; `Ionian` or `Aeolian` (shown as major / minor, by the third) when not.
     pub mode: Mode,
-    /// Exactly one mode fits the notes heard (or one fits them best, see [`TIEBREAK_MIN_SHARE`]).
+    /// Exactly one (offered) mode fits the notes heard. Notes below [`SET_MIN_SHARE`] never decide.
     pub decided: bool,
-    /// Bit `m as u8` set for every mode whose scale contains every pitch class of the note set.
+    /// Bit `m as u8` set for every offered mode (all but Locrian) whose scale contains every pitch
+    /// class of the note set. Only when no offered mode fits and Locrian does is the Locrian bit
+    /// set (alone): the reading is undecided and the hover says Locrian is not named.
     pub candidates: u8,
     /// How clearly the centre leads the other pitch classes of the centre histogram, 0..1.
     pub confidence: f32,
@@ -149,75 +146,83 @@ impl KeyReading {
     }
 
     /// One short paragraph for the hover: why this reading, what it shares its notes with, and for
-    /// an undecided one which notes would settle it. `*_window_s` are the key and centre windows.
+    /// an undecided one which notes would narrow it. `*_window_s` are the key and centre windows.
     pub fn explain(&self, set_window_s: f32, centre_window_s: f32) -> String {
         let name = self.name();
         let (set_s, centre_s) = (fmt_seconds(set_window_s), fmt_seconds(centre_window_s));
         let tonic = PC_NAMES[(self.tonic_pc % 12) as usize];
-        let count = self.candidates.count_ones();
+        let locrian = 1u8 << Mode::Locrian as u8;
         if self.decided {
             let same = if self.mode == Mode::Ionian {
                 String::new()
             } else {
                 format!(" same notes as {} major,", PC_NAMES[self.parent_major_pc() as usize])
             };
-            let lead = if count > 1 {
-                let rest = self.candidates & !(1 << self.mode as u8);
-                let others = if rest.count_ones() > 2 { "other modes".to_string() } else { join_modes(rest) };
-                format!("fits the notes of the last {set_s} s best, quiet ones included ({others} fit the main ones too);")
-            } else {
-                format!("the notes of the last {set_s} s fit only this mode;")
-            };
-            return format!("{name}: {lead}{same} centred on {tonic} (the low note played most over the last {centre_s} s).");
+            return format!(
+                "{name}: the notes of the last {set_s} s fit only this mode;{same} centred on {tonic} (taken from the low notes of the last {centre_s} s)."
+            );
+        }
+        let count = self.candidates.count_ones();
+        if self.candidates == locrian {
+            return format!(
+                "{name}: only Locrian fits the notes heard so far; Locrian is not named, so only major or minor is shown, by the third."
+            );
         }
         if count < 2 {
             return format!("{name}: no single mode fits every note heard so far, so only major or minor is shown.");
         }
         let verb = if count == 2 { "both" } else { "all" };
-        let modes = join_modes(self.candidates);
-        // Pitch classes in some candidate scale but not in all of them would decide.
-        let (mut union, mut inter) = (0u16, 0x0FFFu16);
-        for m in Mode::ALL {
-            if self.candidates & (1 << m as u8) != 0 {
-                union |= m.mask();
-                inter &= m.mask();
-            }
+        if count > 3 {
+            return format!(
+                "{name}: {count} modes fit the notes heard so far; more different notes will narrow it down."
+            );
         }
-        let mut notes = String::new();
-        let mut n = 0;
+        let modes = join_list(&mode_names(self.candidates), "and");
+        // A pitch class narrows the reading when exactly some, not all, of the candidates contain it.
+        let mut items: Vec<(String, String)> = Vec::new();
         for off in 1..12u8 {
-            if n == 4 {
-                break;
-            }
-            if (union & !inter) & (1 << off) != 0 {
-                let pc = (self.tonic_pc % 12 + off) % 12;
-                let name = PC_NAMES[pc as usize];
-                let article = if matches!(name.as_bytes()[0], b'A' | b'E' | b'F') { "an" } else { "a" };
-                if n > 0 {
-                    notes.push_str(", ");
+            let mut left = 0u8;
+            for m in Mode::ALL {
+                if self.candidates & (1 << m as u8) != 0 && m.mask() & (1 << off) != 0 {
+                    left |= 1 << m as u8;
                 }
-                notes.push_str(article);
-                notes.push(' ');
-                notes.push_str(name);
-                n += 1;
+            }
+            if left != 0 && left != self.candidates {
+                let pc = (self.tonic_pc % 12 + off) % 12;
+                let n = PC_NAMES[pc as usize];
+                let article = if matches!(n.as_bytes()[0], b'A' | b'E' | b'F') { "an" } else { "a" };
+                items.push((format!("{article} {n}"), join_list(&mode_names(left), "or")));
             }
         }
-        format!("{name}: {modes} {verb} fit the notes heard so far; {notes} would settle it")
+        let detailed: Vec<String> = items.iter().map(|(n, m)| format!("{n} ({m})")).collect();
+        let full = format!("{name}: {modes} {verb} fit the notes heard so far; it narrows with {}.", join_list(&detailed, "or"));
+        if full.chars().count() <= EXPLAIN_MAX_CHARS {
+            return full;
+        }
+        let plain: Vec<String> = items.into_iter().map(|(n, _)| n).collect();
+        format!("{name}: {modes} {verb} fit the notes heard so far; it narrows with {}.", join_list(&plain, "or"))
     }
 }
+
+/// Longest explanation `KeyReading::explain` aims for (it drops the per-note outcomes to fit).
+const EXPLAIN_MAX_CHARS: usize = 220;
 
 /// `"60"` for 60.0, `"0.5"` below 10.
 fn fmt_seconds(v: f32) -> String {
     if v >= 10.0 { format!("{:.0}", v) } else { format!("{:.1}", v) }
 }
 
-/// `"Dorian"`, `"Dorian and Aeolian"`, `"Dorian, Phrygian and Aeolian"` for the modes in `mask`.
-fn join_modes(mask: u8) -> String {
-    let names: Vec<&str> = Mode::ALL.iter().filter(|m| mask & (1 << **m as u8) != 0).map(|m| m.name()).collect();
-    match names.len() {
+/// Names of the modes in `mask`, in mode order.
+fn mode_names(mask: u8) -> Vec<String> {
+    Mode::ALL.iter().filter(|m| mask & (1 << **m as u8) != 0).map(|m| m.name().to_string()).collect()
+}
+
+/// `"A"`, `"A and B"`, `"A, B and C"` (with `conj` = `"and"` or `"or"`).
+fn join_list(items: &[String], conj: &str) -> String {
+    match items.len() {
         0 => String::new(),
-        1 => names[0].to_string(),
-        n => format!("{} and {}", names[..n - 1].join(", "), names[n - 1]),
+        1 => items[0].clone(),
+        n => format!("{} {conj} {}", items[..n - 1].join(", "), items[n - 1]),
     }
 }
 
@@ -304,13 +309,12 @@ pub fn estimate_centre(centre_hist: &[f32; 12]) -> Option<(u8, f32)> {
 /// The mode of `set_hist` (the slow key histogram) around `centre_pc`; `None` below
 /// [`KEY_MIN_EVIDENCE`] or for non-finite input.
 ///
-/// The note set is every pitch class whose share of the histogram is at least [`SET_MIN_SHARE`].
-/// The candidates are the modes (Locrian excepted) whose scale contains the whole set. One
-/// candidate decides the mode. Several candidates are told apart by the quieter notes if one
-/// leaves clearly less weight outside its scale ([`TIEBREAK_MIN_SHARE`]); otherwise, and with no
-/// candidate at all, the reading is undecided: major or minor by the third (the set holds the
-/// minor third and not the major one, or the reverse), else by the better Krumhansl-Kessler class
-/// of `centre_hist`.
+/// The note set is every pitch class whose share of the histogram is at least [`SET_MIN_SHARE`];
+/// quieter notes never decide anything. The candidates are the modes (Locrian excepted) whose
+/// scale contains the whole set. One candidate decides the mode. With several, or none (a stray
+/// note, or a set that only fits Locrian), the reading is undecided: major or minor by the third
+/// (the set holds the minor third and not the major one, or the reverse), else by the better
+/// Krumhansl-Kessler class of `centre_hist`.
 pub fn read_mode(set_hist: &[f32; 12], centre_hist: &[f32; 12], centre_pc: u8, confidence: f32) -> Option<KeyReading> {
     if set_hist.iter().any(|v| !v.is_finite()) {
         return None;
@@ -332,35 +336,12 @@ pub fn read_mode(set_hist: &[f32; 12], centre_hist: &[f32; 12], centre_pc: u8, c
             candidates |= 1 << m as u8;
         }
     }
+    if candidates == 0 && set & !Mode::Locrian.mask() == 0 {
+        candidates = 1 << Mode::Locrian as u8;
+    }
     let reading = |mode, decided| KeyReading { tonic_pc: tonic, mode, decided, candidates, confidence };
-    match candidates.count_ones() {
-        1 => return Some(reading(Mode::ALL[candidates.trailing_zeros() as usize], true)),
-        n if n > 1 => {
-            // Weight outside each candidate's scale, over the whole histogram.
-            let outside = |m: Mode| -> f32 {
-                set_hist
-                    .iter()
-                    .enumerate()
-                    .filter(|(pc, _)| m.mask() & (1 << ((*pc as u8 + 12 - tonic) % 12)) == 0)
-                    .map(|(_, &w)| w)
-                    .sum()
-            };
-            let mut best = (f32::INFINITY, Mode::Ionian);
-            let mut second = f32::INFINITY;
-            for m in Mode::ALL.iter().filter(|m| candidates & (1 << **m as u8) != 0) {
-                let o = outside(*m);
-                if o < best.0 {
-                    second = best.0;
-                    best = (o, *m);
-                } else if o < second {
-                    second = o;
-                }
-            }
-            if second - best.0 > TIEBREAK_MIN_SHARE * total {
-                return Some(reading(best.1, true));
-            }
-        }
-        _ => {}
+    if candidates.count_ones() == 1 && candidates != 1 << Mode::Locrian as u8 {
+        return Some(reading(Mode::ALL[candidates.trailing_zeros() as usize], true));
     }
     let minor3 = set & (1 << 3) != 0;
     let major3 = set & (1 << 4) != 0;

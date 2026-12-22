@@ -47,6 +47,8 @@
 //! become `ceil(ms / 1000 / (hop_s * finder_every))` finder hops (at least 1), so a dead note is
 //! reported for about the same time at every FFT size. At 2048 / 48 kHz and the default 40 ms
 //! that is 2 + 2 finder hops = 8 hops (85 ms); at 8192 it is 1 + 1 finder hops = 4 hops (171 ms).
+//! At 8192 `fade_n` is 1 and a note starts at age 2, so it is Active from its first hop (never
+//! `Born`); `Born` is reached only where `fade_n` >= 2.
 //! A new note is born two finder hops = 3 hops after its series first appears.
 //! `finder_every = 1` is exactly the unthrottled behaviour (with `ms` giving more hops).
 //!

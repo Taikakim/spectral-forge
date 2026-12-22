@@ -52,7 +52,8 @@ pub struct NoteConfig {
     /// (in plain hops) is at most that derived finder-hop count.
     pub fade_ms: f32,
     /// The series finder runs on every `finder_every`-th hop (the first hop after a reset
-    /// included); on the hops in between the notes coast on their Kalman prediction, see
+    /// included); on the hops in between Born / Active notes coast on their Kalman prediction and
+    /// Coasting / Dying notes hold their f0, see
     /// `NoteTracker::process_hop`. 1 = every hop. 0 is treated as 1.
     pub finder_every: u32,
 }
@@ -111,7 +112,8 @@ pub const PROFILE_ABSENT_DB: f32 = -200.0;
 pub struct Note {
     /// Stable for the note's life, per channel.
     pub id: u32,
-    /// Smoothed by the note's Kalman filter.
+    /// Smoothed by the note's Kalman filter; a Coasting or Dying note holds the f0 it had when it
+    /// was last matched.
     pub f0_hz: f32,
     /// Power sum of member partials, dBFS.
     pub level_db: f32,
