@@ -491,6 +491,10 @@ impl HarmonyModule {
 /// one-hop ramp from 1 to 0 sampled at its middle, then the module passes the audio through.
 const SNAP_FADE_WEIGHT: f32 = 0.5;
 
+/// By note ignores notes whose f0 is below A0 (27.5 Hz), the bottom of the piano: a lower f0
+/// is a tracker artefact, and a snap that deep would move bins at the edge of the FFT's resolution.
+const BY_NOTE_MIN_F0_HZ: f32 = 27.5;
+
 impl HarmonyModule {
     /// The chord tones for `channel` from the selected pitch source, `None` when it has none.
     /// Spectrum without a hub (unit-test contexts) reads the chromagram directly, with the same
@@ -717,7 +721,7 @@ impl HarmonyModule {
         for &ni in &order[..count] {
             let nt = &notes[ni];
             let f0 = nt.f0_hz;
-            let level_ok = nt.level_db.is_finite() && f0.is_finite() && f0 >= 27.5;
+            let level_ok = nt.level_db.is_finite() && f0.is_finite() && f0 >= BY_NOTE_MIN_F0_HZ;
 
             // The move this note asks for, if any.
             let mut plan: Option<(f32, f32)> = None; // (r, mix)
@@ -1044,6 +1048,10 @@ impl SpectralModule for HarmonyModule {
         self.pitch_source = s;
     }
     fn set_chord_snap(&mut self, s: crate::dsp::pitch_hub::ChordSnap) {
+        if s != self.chord_snap {
+            // Per-note phase accumulators belong to By note; they must start from zero when it returns.
+            self.note_phase = [[NotePhase::FREE; MAX_NOTES]; 2];
+        }
         self.chord_snap = s;
     }
 

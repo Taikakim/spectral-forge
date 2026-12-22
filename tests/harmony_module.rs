@@ -1257,6 +1257,31 @@ fn by_note_fades_over_one_hop_when_the_target_is_lost() {
 }
 
 #[test]
+fn changing_the_snap_clears_the_note_phases() {
+    let (bins0, partials, notes, _) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let mut m = by_note_module(PitchSource::Midi);
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    for _ in 0..5 {
+        let mut b = bins0.clone();
+        run(&mut m, 0, &mut b, &curves, &ctx);
+    }
+    assert!(m.note_phase(0, 1).is_some());
+    // Setting the same snap again keeps the accumulator.
+    SpectralModule::set_chord_snap(&mut m, ChordSnap::ByNote);
+    assert!(m.note_phase(0, 1).is_some(), "an unchanged snap must not reset");
+    // A real change drops it, so By note starts from zero when it returns.
+    SpectralModule::set_chord_snap(&mut m, ChordSnap::ByBin);
+    assert!(m.note_phase(0, 1).is_none(), "the old snap's phases are gone");
+    SpectralModule::set_chord_snap(&mut m, ChordSnap::ByNote);
+    assert!(m.note_phase(0, 1).is_none());
+}
+
+#[test]
 fn by_note_writes_the_phase_plpv_will_read() {
     // With PLPV on the pipeline rebuilds every bin from |bin| and ctx.unwrapped_phase, so the
     // moved bins must carry their phase there.
