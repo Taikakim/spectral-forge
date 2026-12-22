@@ -265,9 +265,9 @@ pub const PARTIAL_CALM_BETA_OCT: f32 = 8.0;
 /// at 1/32, 120 BPM). No test constrains it.
 pub const PARTIAL_CALM_BETA_DB: f32 = 0.05;
 /// Calm evidence weight of a partial at or below the tracker threshold (1.0 at `+PARTIAL_CALM_W_FULL_DB`).
-pub const PARTIAL_CALM_W_MIN: f32 = 0.25;
+pub const PARTIAL_CALM_W_MIN: f32 = crate::dsp::note_tracker::memory::EVIDENCE_W_MIN;
 /// Calm evidence: dB above the tracker threshold at which a partial earns full weight.
-pub const PARTIAL_CALM_W_FULL_DB: f32 = 20.0;
+pub const PARTIAL_CALM_W_FULL_DB: f32 = crate::dsp::note_tracker::memory::EVIDENCE_W_FULL_DB;
 /// Calm filter: hops of `log2(freq)` medianed before the 1-euro glide, so a one-hop octave
 /// error never reaches the glide. About 80 ms at 44.1 kHz / FFT 2048 (7 hops of 11.6 ms).
 pub const PARTIAL_CALM_MEDIAN_HOPS: usize = 7;

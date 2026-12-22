@@ -1,0 +1,301 @@
+//! Pitch hub core: chord targets from Spectrum, Notes, Sidechain notes and MIDI.
+
+use spectral_forge::dsp::note_tracker::Note;
+use spectral_forge::dsp::partial_tracker::PartialState;
+use spectral_forge::dsp::pitch_hub::{
+    hop_dt, ChordSnap, ChordTarget, HubRequests, PitchHub, PitchSource, CHORD_HOLD_S,
+};
+
+const SR: f32 = 48_000.0;
+const FFT: usize = 2048;
+
+fn dt() -> f32 {
+    hop_dt(SR, FFT)
+}
+
+fn hub() -> PitchHub {
+    let mut h = PitchHub::new();
+    h.reset(SR, FFT);
+    h
+}
+
+fn note(f0: f32, state: PartialState) -> Note {
+    Note { f0_hz: f0, level_db: -20.0, confidence: 0.9, age: 50, state, ..Note::EMPTY }
+}
+
+const C3: f32 = 130.813;
+const E3: f32 = 164.814;
+const G3: f32 = 195.998;
+
+fn tones(pcs: &[usize]) -> [bool; 12] {
+    let mut t = [false; 12];
+    for &p in pcs {
+        t[p] = true;
+    }
+    t
+}
+
+fn req_notes() -> HubRequests {
+    HubRequests { notes: true, ..Default::default() }
+}
+
+/// One hop of the Notes source (begin_block + update_notes).
+fn hop_notes(h: &mut PitchHub, notes: &[Note], extra: &[Note]) {
+    h.begin_block(req_notes());
+    h.update_notes(PitchSource::Notes, 0, notes, extra);
+}
+
+fn chroma(pcs: &[usize]) -> [f32; 12] {
+    let mut c = [0.0; 12];
+    for &p in pcs {
+        c[p] = 1.0;
+    }
+    c
+}
+
+#[test]
+fn defaults_and_hop_dt() {
+    assert_eq!(PitchSource::default(), PitchSource::Spectrum);
+    assert_eq!(ChordSnap::default(), ChordSnap::ByBin);
+    assert!((hop_dt(48_000.0, 2048) - 512.0 / 48_000.0).abs() < 1e-9);
+    let r = HubRequests { main_notes_for_by_note: true, ..Default::default() };
+    assert!(r.needs_main_notes());
+    assert!(!HubRequests::default().needs_main_notes());
+}
+
+#[test]
+fn spectrum_target_matches_todays_template() {
+    let mut h = hub();
+    h.begin_block(HubRequests { spectrum: true, ..Default::default() });
+    h.update_spectrum(0, &chroma(&[0, 4, 7]));
+    let t = h.target(PitchSource::Spectrum, 0).expect("target");
+    assert_eq!(t.tones, tones(&[0, 4, 7]));
+    assert_eq!(t.root_pc, 0);
+    h.update_spectrum(0, &chroma(&[9, 0, 4]));
+    let t = h.target(PitchSource::Spectrum, 0).expect("target");
+    assert_eq!(t.tones, tones(&[9, 0, 4]));
+    assert_eq!(t.root_pc, 9);
+}
+
+#[test]
+fn midi_held_keys_are_the_target_directly() {
+    let mut h = hub();
+    let req = HubRequests { midi: true, ..Default::default() };
+    h.begin_block(req);
+    let mut held = [false; 128];
+    h.update_midi(&held);
+    assert_eq!(h.target(PitchSource::Midi, 0), None);
+
+    held[60] = true;
+    h.update_midi(&held);
+    let t = h.target(PitchSource::Midi, 0).unwrap();
+    assert_eq!(t.tones, tones(&[0]));
+    assert_eq!(t.root_pc, 0);
+
+    held[67] = true;
+    h.update_midi(&held);
+    assert_eq!(h.target(PitchSource::Midi, 0).unwrap().tones, tones(&[0, 7]));
+
+    let mut held = [false; 128];
+    for k in [60, 62, 64, 67, 69] {
+        held[k] = true;
+    }
+    h.update_midi(&held);
+    let t = h.target(PitchSource::Midi, 1).unwrap();
+    assert_eq!(t.tones, tones(&[0, 2, 4, 7, 9]));
+    assert_eq!(t.root_pc, 0);
+
+    // Root is the lowest held key, not the lowest pitch class.
+    let mut held = [false; 128];
+    held[59] = true; // B
+    held[60] = true; // C
+    h.update_midi(&held);
+    assert_eq!(h.target(PitchSource::Midi, 0).unwrap().root_pc, 11);
+
+    // No dwell: keys released clear on the very next update.
+    h.update_midi(&[false; 128]);
+    assert_eq!(h.target(PitchSource::Midi, 0), None);
+}
+
+#[test]
+fn notes_chord_settles_after_the_dwell() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    let mut t = 0.0;
+    let mut first_some = None;
+    while t < 0.6 {
+        hop_notes(&mut h, &chord, &[]);
+        t += dt();
+        if h.target(PitchSource::Notes, 0).is_some() && first_some.is_none() {
+            first_some = Some(t);
+        }
+        if t < 0.3 {
+            assert_eq!(h.target(PitchSource::Notes, 0), None, "no target at {t}");
+        }
+    }
+    let first = first_some.expect("target by 0.6 s");
+    assert!(first > 0.3, "dwell not honoured: {first}");
+    let target = h.target(PitchSource::Notes, 0).unwrap();
+    assert_eq!(target, ChordTarget { tones: tones(&[0, 4, 7]), root_pc: 0 });
+}
+
+#[test]
+fn notes_chord_holds_one_second_after_silence() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    for _ in 0..(0.8 / dt()) as usize {
+        hop_notes(&mut h, &chord, &[]);
+    }
+    assert_eq!(h.target(PitchSource::Notes, 0).unwrap().tones, tones(&[0, 4, 7]));
+
+    // Silence. Chord stays through decay + dwell, then is held for exactly CHORD_HOLD_S.
+    let mut held_hops = 0usize;
+    let mut elapsed_at_none = None;
+    for i in 0..(4.0 / dt()) as usize {
+        hop_notes(&mut h, &[], &[]);
+        let target = h.target(PitchSource::Notes, 0);
+        match h.hold_elapsed_s(PitchSource::Notes, 0) {
+            Some(e) => {
+                held_hops += 1;
+                assert!(e <= CHORD_HOLD_S + 1e-4, "held past the hold: {e}");
+                assert_eq!(target.unwrap().tones, tones(&[0, 4, 7]), "target lost during hold, hop {i}");
+            }
+            None => {
+                if target.is_none() {
+                    elapsed_at_none = Some(i);
+                    break;
+                }
+                assert_eq!(held_hops, 0, "hold ended without clearing the target");
+            }
+        }
+    }
+    assert!(elapsed_at_none.is_some(), "target never cleared");
+    let expected = (CHORD_HOLD_S / dt()).round() as i64;
+    assert!((held_hops as i64 - expected).abs() <= 1, "held {held_hops} hops, expected about {expected}");
+    // At 0.9 s of silence the target is still there (decay + dwell + hold > 1.4 s).
+    let mut h2 = hub();
+    for _ in 0..(0.8 / dt()) as usize {
+        hop_notes(&mut h2, &chord, &[]);
+    }
+    for _ in 0..(0.9 / dt()) as usize {
+        hop_notes(&mut h2, &[], &[]);
+    }
+    assert!(h2.target(PitchSource::Notes, 0).is_some());
+}
+
+#[test]
+fn coasting_and_dying_notes_do_not_feed_the_chord() {
+    let mut h = hub();
+    let coast = [
+        note(C3, PartialState::Coasting),
+        note(E3, PartialState::Dying),
+        note(G3, PartialState::Coasting),
+    ];
+    for _ in 0..(1.5 / dt()) as usize {
+        hop_notes(&mut h, &coast, &[]);
+        assert_eq!(h.target(PitchSource::Notes, 0), None);
+    }
+}
+
+#[test]
+fn born_notes_do_feed_the_chord() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Born), note(E3, PartialState::Born), note(G3, PartialState::Born)];
+    for _ in 0..(0.8 / dt()) as usize {
+        hop_notes(&mut h, &chord, &[]);
+    }
+    assert_eq!(h.target(PitchSource::Notes, 0).unwrap().tones, tones(&[0, 4, 7]));
+}
+
+#[test]
+fn linked_extra_notes_count() {
+    let mut h = hub();
+    let own = [note(C3, PartialState::Active), note(E3, PartialState::Active)];
+    let extra = [note(G3, PartialState::Active)];
+    for _ in 0..(0.8 / dt()) as usize {
+        hop_notes(&mut h, &own, &extra);
+    }
+    assert_eq!(h.target(PitchSource::Notes, 0).unwrap().tones, tones(&[0, 4, 7]));
+}
+
+#[test]
+fn sidechain_notes_are_their_own_source() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    for _ in 0..(0.8 / dt()) as usize {
+        h.begin_block(HubRequests { sc_notes: true, ..Default::default() });
+        h.update_notes(PitchSource::SidechainNotes, 0, &chord, &[]);
+    }
+    assert!(h.target(PitchSource::SidechainNotes, 0).is_some());
+    assert_eq!(h.target(PitchSource::Notes, 0), None);
+}
+
+#[test]
+fn unrequested_source_restarts_clean() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    for _ in 0..(0.8 / dt()) as usize {
+        hop_notes(&mut h, &chord, &[]);
+    }
+    assert!(h.target(PitchSource::Notes, 0).is_some());
+
+    // One block without the Notes request.
+    h.begin_block(HubRequests::default());
+    h.update_notes(PitchSource::Notes, 0, &chord, &[]); // ignored: not requested
+    assert_eq!(h.target(PitchSource::Notes, 0), None);
+
+    // Requested again: starts from nothing, so no target until the dwell has passed again.
+    let mut t = 0.0;
+    while t < 0.3 {
+        hop_notes(&mut h, &chord, &[]);
+        t += dt();
+        assert_eq!(h.target(PitchSource::Notes, 0), None, "stale chord at {t}");
+    }
+    for _ in 0..(0.5 / dt()) as usize {
+        hop_notes(&mut h, &chord, &[]);
+    }
+    assert!(h.target(PitchSource::Notes, 0).is_some());
+}
+
+#[test]
+fn reset_clears_everything() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    let req = HubRequests { spectrum: true, notes: true, sc_notes: true, midi: true, ..Default::default() };
+    let mut held = [false; 128];
+    held[60] = true;
+    for _ in 0..(0.8 / dt()) as usize {
+        h.begin_block(req);
+        h.update_spectrum(0, &chroma(&[0, 4, 7]));
+        h.update_notes(PitchSource::Notes, 0, &chord, &[]);
+        h.update_notes(PitchSource::SidechainNotes, 0, &chord, &[]);
+        h.update_midi(&held);
+    }
+    for s in [PitchSource::Spectrum, PitchSource::Notes, PitchSource::SidechainNotes, PitchSource::Midi] {
+        assert!(h.target(s, 0).is_some(), "{s:?} should have a target before reset");
+    }
+    h.reset(44_100.0, 4096);
+    for s in [PitchSource::Spectrum, PitchSource::Notes, PitchSource::SidechainNotes, PitchSource::Midi] {
+        for ch in 0..2 {
+            assert_eq!(h.target(s, ch), None, "{s:?} ch{ch} after reset");
+        }
+    }
+    // The accumulator is clean too: a short burst after reset must not already show a chord.
+    for _ in 0..5 {
+        h.begin_block(req);
+        h.update_notes(PitchSource::Notes, 0, &chord, &[]);
+    }
+    assert_eq!(h.target(PitchSource::Notes, 0), None);
+}
+
+#[test]
+fn pitch_source_serde_round_trip() {
+    for s in [PitchSource::Spectrum, PitchSource::Notes, PitchSource::SidechainNotes, PitchSource::Midi] {
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<PitchSource>(&j).unwrap(), s);
+    }
+    for s in [ChordSnap::ByBin, ChordSnap::ByNote] {
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<ChordSnap>(&j).unwrap(), s);
+    }
+}

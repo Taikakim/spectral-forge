@@ -16,7 +16,7 @@ use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::harmony::{missing_tones, ChordReading, CHORD_MIN_STRENGTH};
 use crate::dsp::note_tracker::memory::{
-    freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_BARS_S, TAU_CENTRE_S, TAU_CHORD_S,
+    evidence_weight, freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_BARS_S, TAU_CENTRE_S, TAU_CHORD_S,
     TAU_KEY_S,
 };
 use crate::dsp::note_tracker::{
@@ -729,9 +729,10 @@ fn one_euro_step(x: &mut f32, dx: &mut f32, raw: f32, dt: f32, a_d: f32, fc_min:
 }
 
 /// Evidence weight for a partial `db_above` dB over the tracker threshold.
+/// The pure function lives in `dsp::note_tracker` (the pitch hub uses it too); the theme
+/// constants `PARTIAL_CALM_W_MIN` / `PARTIAL_CALM_W_FULL_DB` are its parameters.
 fn calm_weight(db_above: f32) -> f32 {
-    let t = (db_above / th::PARTIAL_CALM_W_FULL_DB).clamp(0.0, 1.0);
-    th::PARTIAL_CALM_W_MIN + (1.0 - th::PARTIAL_CALM_W_MIN) * t
+    evidence_weight(db_above)
 }
 
 /// The Calm filter proper, generic over the item kept per id (`CompactPartial` for partials,

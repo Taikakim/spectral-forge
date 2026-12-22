@@ -14,6 +14,7 @@ pub mod modules;
 pub mod note_tracker;
 pub mod partial_tracker;
 pub mod phase;
+pub mod pitch_hub;
 pub mod pipeline;
 pub mod engines;
 pub mod fx_matrix;

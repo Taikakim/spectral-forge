@@ -59,6 +59,20 @@ pub fn centre_weight(midi: i32) -> f32 {
 /// Accumulator value at which a bin's strength reaches `1 - 1/e`.
 pub const ACC_REF: f32 = 1.0;
 
+/// Evidence weight of a note or partial at or below the tracker threshold (1.0 at
+/// `+EVIDENCE_W_FULL_DB`). The overlay's Calm filter and the pitch hub share it.
+pub const EVIDENCE_W_MIN: f32 = 0.25;
+/// dB above the tracker threshold at which a note or partial earns full evidence weight.
+pub const EVIDENCE_W_FULL_DB: f32 = 20.0;
+
+/// Evidence weight for something `db_above` dB over the tracker threshold: `EVIDENCE_W_MIN` at or
+/// below it, rising linearly to 1.0 at `EVIDENCE_W_FULL_DB` above it. This is what feeds the
+/// pitch memory (the aurora) per note and hop; the pitch hub credits its chord accumulator with it.
+pub fn evidence_weight(db_above: f32) -> f32 {
+    let t = (db_above / EVIDENCE_W_FULL_DB).clamp(0.0, 1.0);
+    EVIDENCE_W_MIN + (1.0 - EVIDENCE_W_MIN) * t
+}
+
 /// Nearest semitone of `freq_hz` (A4 = 440 Hz = MIDI 69). `None` for non-finite or
 /// non-positive input, or when the semitone falls outside `MEMORY_MIDI_MIN..=MEMORY_MIDI_MAX`.
 pub fn midi_of_freq(freq_hz: f32) -> Option<i32> {
