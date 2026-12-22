@@ -2095,7 +2095,7 @@ mod note_layers {
         let chord = gui.layers.chord.best().expect("a chord is shown after the dwell");
         assert_eq!((chord.root_pc, chord.quality), (9, spectral_forge::dsp::note_tracker::harmony::Quality::Min), "{chord:?}");
         let key = gui.layers.key.expect("a key is shown");
-        assert_eq!((key.tonic_pc, key.minor), (9, true), "{key:?}");
+        assert_eq!((key.tonic_pc, key.name().as_str(), key.decided), (9, "A minor", false), "{key:?}");
     }
 
     #[test]
@@ -3726,10 +3726,10 @@ mod chord_label {
 
 mod key_readout {
     use nih_plug_egui::egui::{self, pos2, Rect, Shape};
-    use spectral_forge::dsp::note_tracker::KeyGuess;
+    use spectral_forge::dsp::note_tracker::{KeyReading, Mode};
     use spectral_forge::editor::partial_overlay::{
-        collect_key_text, format_key_text, note_line_layout, paint_partial_overlay, CalmMarkers, NoteTrail,
-        NotesLayers, PartialsOverlaySettings, TrailHistory,
+        collect_key_text, format_key_text, hit_test_key_text, note_line_layout, paint_partial_overlay, CalmMarkers,
+        NoteTrail, NotesLayers, OverlayGui, PartialsOverlaySettings, TrailHistory,
     };
     use spectral_forge::editor::theme as th;
 
@@ -3737,14 +3737,14 @@ mod key_readout {
         Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 420.0))
     }
 
-    fn layers_with_key(key: Option<KeyGuess>) -> NotesLayers {
+    fn layers_with_key(key: Option<KeyReading>) -> NotesLayers {
         let mut l = NotesLayers::new();
         l.key = key;
         l
     }
 
-    fn a_minor() -> KeyGuess {
-        KeyGuess { tonic_pc: 9, minor: true, confidence: 0.5 }
+    fn a_minor() -> KeyReading {
+        KeyReading { tonic_pc: 9, mode: Mode::Aeolian, decided: false, candidates: 0b10_1010, confidence: 0.5 }
     }
 
     fn settings(view: u8, show_harmony: bool) -> PartialsOverlaySettings {
@@ -3754,8 +3754,10 @@ mod key_readout {
     #[test]
     fn format_key_text_some_and_none() {
         assert_eq!(format_key_text(Some(&a_minor())), "A minor");
-        let c_sharp = KeyGuess { tonic_pc: 1, minor: false, confidence: 0.3 };
+        let c_sharp = KeyReading { tonic_pc: 1, mode: Mode::Ionian, decided: true, candidates: 1, confidence: 0.3 };
         assert_eq!(format_key_text(Some(&c_sharp)), "C# major");
+        let phrygian = KeyReading { tonic_pc: 0, mode: Mode::Phrygian, decided: true, candidates: 0b100, confidence: 0.3 };
+        assert_eq!(format_key_text(Some(&phrygian)), "C Phrygian");
         assert_eq!(format_key_text(None), "\u{2014}");
     }
 
@@ -3823,9 +3825,80 @@ mod key_readout {
         assert!(!has_key_text(settings(0, true)));
     }
 
+    /// The whole piece (C Phrygian) fed into the pitch memory: bass notes, weights as the shares.
+    fn gui_with_the_piece() -> OverlayGui {
+        let mut gui = OverlayGui::new();
+        gui.layers.memory.begin_hop(1, 48000.0, 2048);
+        // C2, D#2, A#2, F2, C#2, G2, G#2 (bass range).
+        for (f0, weight) in [
+            (65.406, 61.0f32), (77.782, 45.0), (116.54, 43.0), (87.307, 4.5), (69.296, 2.9), (98.0, 1.1), (103.83, 1.1),
+        ] {
+            gui.layers.memory.add(f0, -20.0, 1.0, weight, 1.0);
+        }
+        gui.age_layers(0.0);
+        gui
+    }
+
+    #[test]
+    fn the_piece_fed_through_the_layers_reads_c_phrygian() {
+        let gui = gui_with_the_piece();
+        let k = gui.layers.key.expect("a key");
+        assert_eq!((k.name().as_str(), k.decided), ("C Phrygian", true));
+        let s = settings(1, true);
+        let layout = note_line_layout(rect(), 1.0, s.show_note_line, s.show_harmony);
+        assert_eq!(collect_key_text(&layout, &gui.layers, &s).unwrap().1, "C Phrygian");
+    }
+
+    #[test]
+    fn hovering_the_key_text_gives_the_explanation() {
+        let mut gui = gui_with_the_piece();
+        let s = settings(1, true);
+        let paint = |gui: &mut OverlayGui| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                gui.paint(&painter, rect(), None, &s, -100.0, 0.0);
+            });
+        };
+        paint(&mut gui);
+        let hit = gui.layers.key_hit.expect("the paint keeps the readout rectangle");
+        assert!(hit.width() > 0.0 && hit.height() > 0.0);
+        let taus = gui.layers.memory.taus();
+        let want = gui.layers.key.unwrap().explain(taus.key, taus.centre);
+        let text = gui.hovered_text(rect(), hit.center(), -100.0, 0.0, 1.0, 1).expect("key hover");
+        assert_eq!(text, want);
+        assert!(text.starts_with("C Phrygian") && text.contains("G# major"), "{text}");
+        assert!(hit_test_key_text(hit.center(), &hit) && !hit_test_key_text(hit.right_bottom() + egui::vec2(40.0, 0.0), &hit));
+        // Off the readout: no key text.
+        assert!(gui.hovered_key(hit.right_bottom() + egui::vec2(200.0, 0.0)).is_none());
+        // The dash (no key) explains nothing.
+        gui.layers.key = None;
+        paint(&mut gui);
+        assert!(gui.hovered_key(hit.center()).is_none());
+        // Harmony off or the Partials view: the readout is gone, no stale hover.
+        let mut gui = gui_with_the_piece();
+        paint(&mut gui);
+        let hit = gui.layers.key_hit.unwrap();
+        let off = settings(1, false);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            gui.paint(&painter, rect(), None, &off, -100.0, 0.0);
+        });
+        assert!(gui.layers.key_hit.is_none() && gui.hovered_key(hit.center()).is_none());
+    }
+
+    #[test]
+    fn clearing_the_layers_clears_the_key_and_its_hold() {
+        let mut gui = gui_with_the_piece();
+        assert!(gui.layers.key.is_some());
+        gui.layers.clear();
+        assert!(gui.layers.key.is_none() && gui.layers.key_hit.is_none());
+    }
+
     #[test]
     fn the_unsure_key_dash_uses_the_dim_label_colour() {
-        let dash_colour = |key: Option<KeyGuess>| {
+        let dash_colour = |key: Option<KeyReading>| {
             let mut layers = layers_with_key(key);
             let (trail, calm) = (TrailHistory::new(), CalmMarkers::new());
             let (nt, nc) = (NoteTrail::new(), CalmMarkers::new());
@@ -4110,7 +4183,7 @@ mod aurora_tuning {
     }
 
     #[test]
-    fn update_pushes_all_four_settings_clamped() {
+    fn update_pushes_all_five_settings_clamped() {
         let sh = SharedState::new(2048, SR);
         let h = OverlayGuiHandles::from_shared(&sh);
         let mut gui = OverlayGui::new();
@@ -4119,12 +4192,13 @@ mod aurora_tuning {
             bar_decay_s: f32::NAN,
             key_window_s: 1.0,
             now_window_s: 0.2,
+            centre_window_s: 1.0,
             ..Default::default()
         };
         gui.update(&h, &mut s, StereoLink::Linked);
-        assert_eq!((s.bar_fill, s.bar_decay_s, s.key_window_s, s.now_window_s), (1.0, TAU_BARS_S, 10.0, 0.4));
+        assert_eq!((s.bar_fill, s.bar_decay_s, s.key_window_s, s.now_window_s, s.centre_window_s), (1.0, TAU_BARS_S, 10.0, 0.4, 3.0));
         let t = gui.layers.memory.taus();
-        assert_eq!((t.bars, t.key, t.chord), (TAU_BARS_S, 10.0, 0.4));
+        assert_eq!((t.bars, t.key, t.chord, t.centre), (TAU_BARS_S, 10.0, 0.4, 3.0));
         s.now_window_s = TAU_CHORD_S;
         s.key_window_s = TAU_KEY_S;
         gui.update(&h, &mut s, StereoLink::Linked);
@@ -4282,9 +4356,9 @@ mod tune_help {
     use spectral_forge::editor::partial_overlay::{help, OverlayGui, PartialsOverlaySettings};
     use spectral_forge::params::StereoLink;
 
-    const LABELS: [&str; 13] = [
+    const LABELS: [&str; 14] = [
         "Threshold", "Gate", "Coast", "SC mode", "Matcher", "Pruning", "Note tol", "Calm", "Layers", "Bar fill",
-        "Bar decay", "Key window", "Now window",
+        "Bar decay", "Key window", "Centre window", "Now window",
     ];
 
     #[test]
@@ -4407,6 +4481,7 @@ mod tune_help {
             ("Bar fill", "80%"),
             ("Bar decay", "3.0 s"),
             ("Key window", "60.0 s"),
+            ("Centre window", "12.0 s"),
             ("Now window", "0.5 s"),
         ] {
             points.push((id, pos2(column_x + 20.0, find(id).y)));

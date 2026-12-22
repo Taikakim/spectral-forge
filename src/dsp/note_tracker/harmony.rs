@@ -1,12 +1,27 @@
 //! Harmony read-outs from the note memory (note-aurora design §5.6 onwards).
 //!
-//! GUI-side, pure and egui-free: the key estimate and the chord label (ranked readings,
-//! stabiliser, missing-tone placement). Nothing here touches the audio thread.
+//! GUI-side, pure and egui-free: the key readout (note set, centre, mode) and the chord label
+//! (ranked readings, stabiliser, missing-tone placement). Nothing here touches the audio thread.
 
 /// Histogram sum (seconds-weighted evidence) below which the key is "—".
 pub const KEY_MIN_EVIDENCE: f32 = 1.0;
-/// Best-minus-second-best correlation below which the key is "—".
+/// Best-minus-second-best Krumhansl-Kessler correlation below which the centre fallback is unsure
+/// (the key is "—" unless a centre is already held).
 pub const KEY_MIN_CONFIDENCE: f32 = 0.05;
+/// A pitch class is in the note set when its share of the (slow) key histogram is at least this:
+/// a rare deciding note such as a C# at about 2 % counts, stray 1 % noise does not. On a busy mix
+/// spurious tracker series can add stray pitch classes above it, which keeps the mode undecided.
+pub const SET_MIN_SHARE: f32 = 0.015;
+/// The centre is the pitch class with the largest bass-weighted weight when it leads the
+/// runner-up by at least this factor; otherwise the tonic of the best Krumhansl-Kessler key.
+pub const CENTRE_LEAD: f32 = 1.25;
+/// [`KeyTracker`] replaces the held centre only when a challenger's weight exceeds the held
+/// centre's by this factor.
+pub const CENTRE_SWITCH: f32 = 1.2;
+/// When several modes fit the note set, quieter pitch classes (below [`SET_MIN_SHARE`]) may still
+/// break the tie: the mode that leaves clearly the least histogram weight (at least this share of
+/// the total) outside its scale wins.
+pub const TIEBREAK_MIN_SHARE: f32 = 0.002;
 
 /// Krumhansl-Kessler major key profile, tonic first.
 const KK_MAJOR: [f32; 12] = [
@@ -23,27 +38,186 @@ const PC_NAMES: [&str; 12] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// Key estimate
+// Key readout: note set, centre, mode
 // ---------------------------------------------------------------------------------------------
 
-/// Best-matching key of a pitch-class histogram.
+/// The seven diatonic modes, in the order of `KeyReading::candidates` bits (bit `mode as u8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Ionian,
+    Dorian,
+    Phrygian,
+    Lydian,
+    Mixolydian,
+    Aeolian,
+    Locrian,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 7] = [
+        Mode::Ionian,
+        Mode::Dorian,
+        Mode::Phrygian,
+        Mode::Lydian,
+        Mode::Mixolydian,
+        Mode::Aeolian,
+        Mode::Locrian,
+    ];
+
+    /// Scale as semitone offsets above the centre.
+    pub fn offsets(self) -> [u8; 7] {
+        match self {
+            Mode::Ionian => [0, 2, 4, 5, 7, 9, 11],
+            Mode::Dorian => [0, 2, 3, 5, 7, 9, 10],
+            Mode::Phrygian => [0, 1, 3, 5, 7, 8, 10],
+            Mode::Lydian => [0, 2, 4, 6, 7, 9, 11],
+            Mode::Mixolydian => [0, 2, 4, 5, 7, 9, 10],
+            Mode::Aeolian => [0, 2, 3, 5, 7, 8, 10],
+            Mode::Locrian => [0, 1, 3, 5, 6, 8, 10],
+        }
+    }
+
+    /// Semitones from the mode's parent major tonic up to the centre (Ionian 0, Dorian 2, ...).
+    fn above_parent(self) -> u8 {
+        match self {
+            Mode::Ionian => 0,
+            Mode::Dorian => 2,
+            Mode::Phrygian => 4,
+            Mode::Lydian => 5,
+            Mode::Mixolydian => 7,
+            Mode::Aeolian => 9,
+            Mode::Locrian => 11,
+        }
+    }
+
+    /// `"Dorian"`, ... (the readout says `major` / `minor` for Ionian / Aeolian instead).
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Ionian => "Ionian",
+            Mode::Dorian => "Dorian",
+            Mode::Phrygian => "Phrygian",
+            Mode::Lydian => "Lydian",
+            Mode::Mixolydian => "Mixolydian",
+            Mode::Aeolian => "Aeolian",
+            Mode::Locrian => "Locrian",
+        }
+    }
+
+    /// Scale as a bitmask over pitch classes relative to the centre.
+    fn mask(self) -> u16 {
+        self.offsets().iter().fold(0u16, |m, &o| m | 1 << o)
+    }
+
+    /// Locrian is never offered as a candidate: its tonic chord is diminished, a piece centred on
+    /// it is far rarer than one whose notes merely fit it, and a set that fits Locrian also fits
+    /// a minor mode with a missing fifth. It stays a mode for naming and explanations.
+    fn offered(self) -> bool {
+        self != Mode::Locrian
+    }
+}
+
+/// The key readout: a centre, a mode, and how sure the mode is.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct KeyGuess {
-    /// Tonic pitch class, C = 0.
+pub struct KeyReading {
+    /// Centre (tonic) pitch class, C = 0.
     pub tonic_pc: u8,
-    pub minor: bool,
-    /// Best correlation minus the second best over the other 23 keys.
+    /// The mode when `decided`; `Ionian` or `Aeolian` (shown as major / minor, by the third) when not.
+    pub mode: Mode,
+    /// Exactly one mode fits the notes heard (or one fits them best, see [`TIEBREAK_MIN_SHARE`]).
+    pub decided: bool,
+    /// Bit `m as u8` set for every mode whose scale contains every pitch class of the note set.
+    pub candidates: u8,
+    /// How clearly the centre leads the other pitch classes of the centre histogram, 0..1.
     pub confidence: f32,
 }
 
-impl KeyGuess {
-    /// `"A minor"`, `"C major"`, `"C# major"` (sharps, no flats).
+impl KeyReading {
+    /// `"C Phrygian"`, `"C minor"` (Aeolian), `"C# major"` (Ionian); sharps, no flats.
     pub fn name(&self) -> String {
-        format!(
-            "{} {}",
-            PC_NAMES[(self.tonic_pc % 12) as usize],
-            if self.minor { "minor" } else { "major" }
-        )
+        let tonic = PC_NAMES[(self.tonic_pc % 12) as usize];
+        match self.mode {
+            Mode::Ionian => format!("{tonic} major"),
+            Mode::Aeolian => format!("{tonic} minor"),
+            m => format!("{tonic} {}", m.name()),
+        }
+    }
+
+    /// Pitch class of the major key with the same notes (Ionian 0, Dorian 2, Phrygian 4, Lydian 5,
+    /// Mixolydian 7, Aeolian 9, Locrian 11 semitones below the centre).
+    pub fn parent_major_pc(&self) -> u8 {
+        ((self.tonic_pc % 12) + 12 - self.mode.above_parent()) % 12
+    }
+
+    /// One short paragraph for the hover: why this reading, what it shares its notes with, and for
+    /// an undecided one which notes would settle it. `*_window_s` are the key and centre windows.
+    pub fn explain(&self, set_window_s: f32, centre_window_s: f32) -> String {
+        let name = self.name();
+        let (set_s, centre_s) = (fmt_seconds(set_window_s), fmt_seconds(centre_window_s));
+        let tonic = PC_NAMES[(self.tonic_pc % 12) as usize];
+        let count = self.candidates.count_ones();
+        if self.decided {
+            let same = if self.mode == Mode::Ionian {
+                String::new()
+            } else {
+                format!(" same notes as {} major,", PC_NAMES[self.parent_major_pc() as usize])
+            };
+            let lead = if count > 1 {
+                let rest = self.candidates & !(1 << self.mode as u8);
+                let others = if rest.count_ones() > 2 { "other modes".to_string() } else { join_modes(rest) };
+                format!("fits the notes of the last {set_s} s best, quiet ones included ({others} fit the main ones too);")
+            } else {
+                format!("the notes of the last {set_s} s fit only this mode;")
+            };
+            return format!("{name}: {lead}{same} centred on {tonic} (the low note played most over the last {centre_s} s).");
+        }
+        if count < 2 {
+            return format!("{name}: no single mode fits every note heard so far, so only major or minor is shown.");
+        }
+        let verb = if count == 2 { "both" } else { "all" };
+        let modes = join_modes(self.candidates);
+        // Pitch classes in some candidate scale but not in all of them would decide.
+        let (mut union, mut inter) = (0u16, 0x0FFFu16);
+        for m in Mode::ALL {
+            if self.candidates & (1 << m as u8) != 0 {
+                union |= m.mask();
+                inter &= m.mask();
+            }
+        }
+        let mut notes = String::new();
+        let mut n = 0;
+        for off in 1..12u8 {
+            if n == 4 {
+                break;
+            }
+            if (union & !inter) & (1 << off) != 0 {
+                let pc = (self.tonic_pc % 12 + off) % 12;
+                let name = PC_NAMES[pc as usize];
+                let article = if matches!(name.as_bytes()[0], b'A' | b'E' | b'F') { "an" } else { "a" };
+                if n > 0 {
+                    notes.push_str(", ");
+                }
+                notes.push_str(article);
+                notes.push(' ');
+                notes.push_str(name);
+                n += 1;
+            }
+        }
+        format!("{name}: {modes} {verb} fit the notes heard so far; {notes} would settle it")
+    }
+}
+
+/// `"60"` for 60.0, `"0.5"` below 10.
+fn fmt_seconds(v: f32) -> String {
+    if v >= 10.0 { format!("{:.0}", v) } else { format!("{:.1}", v) }
+}
+
+/// `"Dorian"`, `"Dorian and Aeolian"`, `"Dorian, Phrygian and Aeolian"` for the modes in `mask`.
+fn join_modes(mask: u8) -> String {
+    let names: Vec<&str> = Mode::ALL.iter().filter(|m| mask & (1 << **m as u8) != 0).map(|m| m.name()).collect();
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].to_string(),
+        n => format!("{} and {}", names[..n - 1].join(", "), names[n - 1]),
     }
 }
 
@@ -61,48 +235,205 @@ fn key_correlation(hist: &[f32; 12], hist_mean: f32, hist_ss: f32, profile: &[f3
     cross / (hist_ss * pss).sqrt()
 }
 
-/// Estimate the key of a pitch-class histogram (index = pitch class, C = 0) by Pearson
-/// correlation with the Krumhansl-Kessler profiles in all 24 rotations.
-///
-/// `None` when the histogram sums to less than [`KEY_MIN_EVIDENCE`], when it is flat or
-/// non-finite, or when the winner leads the runner-up by less than [`KEY_MIN_CONFIDENCE`].
-pub fn estimate_key(hist: &[f32; 12]) -> Option<KeyGuess> {
+/// Mean and sum of squared deviations of `hist`, `None` when it is flat (no variance to correlate;
+/// a relative test, robust to rounding) or has a non-finite value.
+fn hist_stats(hist: &[f32; 12]) -> Option<(f32, f32)> {
     if hist.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let sum: f32 = hist.iter().sum();
-    if sum < KEY_MIN_EVIDENCE {
-        return None;
-    }
     let mean = sum / 12.0;
     let ss: f32 = hist.iter().map(|v| (v - mean) * (v - mean)).sum();
-    // Flat histogram: no variance to correlate (relative test, robust to rounding).
-    if !(ss > 1e-9 * sum * sum) {
+    (ss > 1e-9 * sum * sum).then_some((mean, ss))
+}
+
+/// How clearly `pc` leads the other classes of `hist`: `(w - best other) / w`, clamped to 0..1.
+fn centre_margin(hist: &[f32; 12], pc: u8) -> f32 {
+    let w = hist[(pc % 12) as usize];
+    if !(w > 0.0) {
+        return 0.0;
+    }
+    let other = hist.iter().enumerate().filter(|(i, _)| *i != (pc % 12) as usize).map(|(_, &v)| v).fold(0.0f32, f32::max);
+    ((w - other) / w).clamp(0.0, 1.0)
+}
+
+/// The centre of a bass-weighted pitch-class histogram and its confidence (0..1): the heaviest
+/// pitch class when it leads the runner-up by at least [`CENTRE_LEAD`], otherwise the tonic of the
+/// best Krumhansl-Kessler key of the histogram (`None` when that is flat or leads its runner-up
+/// by less than [`KEY_MIN_CONFIDENCE`]). `None` too for non-finite or empty input.
+pub fn estimate_centre(centre_hist: &[f32; 12]) -> Option<(u8, f32)> {
+    if centre_hist.iter().any(|v| !v.is_finite()) || !(centre_hist.iter().sum::<f32>() > 0.0) {
         return None;
     }
-
-    let mut best = (f32::NEG_INFINITY, 0u8, false);
+    let (mut top, mut top_pc, mut second) = (0.0f32, 0usize, 0.0f32);
+    for (pc, &w) in centre_hist.iter().enumerate() {
+        if w > top {
+            second = top;
+            top = w;
+            top_pc = pc;
+        } else if w > second {
+            second = w;
+        }
+    }
+    if top >= second * CENTRE_LEAD {
+        return Some((top_pc as u8, centre_margin(centre_hist, top_pc as u8)));
+    }
+    let (mean, ss) = hist_stats(centre_hist)?;
+    let mut best = (f32::NEG_INFINITY, 0u8);
     let mut second = f32::NEG_INFINITY;
-    for minor in [false, true] {
-        let profile = if minor { &KK_MINOR } else { &KK_MAJOR };
+    for profile in [&KK_MAJOR, &KK_MINOR] {
         for tonic in 0..12 {
-            let r = key_correlation(hist, mean, ss, profile, tonic);
+            let r = key_correlation(centre_hist, mean, ss, profile, tonic);
             if !r.is_finite() {
                 return None;
             }
             if r > best.0 {
                 second = best.0;
-                best = (r, tonic as u8, minor);
+                best = (r, tonic as u8);
             } else if r > second {
                 second = r;
             }
         }
     }
-    let confidence = best.0 - second;
-    if confidence < KEY_MIN_CONFIDENCE {
+    if best.0 - second < KEY_MIN_CONFIDENCE {
         return None;
     }
-    Some(KeyGuess { tonic_pc: best.1, minor: best.2, confidence })
+    Some((best.1, centre_margin(centre_hist, best.1)))
+}
+
+/// The mode of `set_hist` (the slow key histogram) around `centre_pc`; `None` below
+/// [`KEY_MIN_EVIDENCE`] or for non-finite input.
+///
+/// The note set is every pitch class whose share of the histogram is at least [`SET_MIN_SHARE`].
+/// The candidates are the modes (Locrian excepted) whose scale contains the whole set. One
+/// candidate decides the mode. Several candidates are told apart by the quieter notes if one
+/// leaves clearly less weight outside its scale ([`TIEBREAK_MIN_SHARE`]); otherwise, and with no
+/// candidate at all, the reading is undecided: major or minor by the third (the set holds the
+/// minor third and not the major one, or the reverse), else by the better Krumhansl-Kessler class
+/// of `centre_hist`.
+pub fn read_mode(set_hist: &[f32; 12], centre_hist: &[f32; 12], centre_pc: u8, confidence: f32) -> Option<KeyReading> {
+    if set_hist.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let total: f32 = set_hist.iter().sum();
+    if total < KEY_MIN_EVIDENCE {
+        return None;
+    }
+    let tonic = centre_pc % 12;
+    let mut set = 0u16; // pitch classes of the note set, relative to the centre
+    for (pc, &w) in set_hist.iter().enumerate() {
+        if w >= SET_MIN_SHARE * total && w > 0.0 {
+            set |= 1 << ((pc as u8 + 12 - tonic) % 12);
+        }
+    }
+    let mut candidates = 0u8;
+    for m in Mode::ALL {
+        if m.offered() && set & !m.mask() == 0 {
+            candidates |= 1 << m as u8;
+        }
+    }
+    let reading = |mode, decided| KeyReading { tonic_pc: tonic, mode, decided, candidates, confidence };
+    match candidates.count_ones() {
+        1 => return Some(reading(Mode::ALL[candidates.trailing_zeros() as usize], true)),
+        n if n > 1 => {
+            // Weight outside each candidate's scale, over the whole histogram.
+            let outside = |m: Mode| -> f32 {
+                set_hist
+                    .iter()
+                    .enumerate()
+                    .filter(|(pc, _)| m.mask() & (1 << ((*pc as u8 + 12 - tonic) % 12)) == 0)
+                    .map(|(_, &w)| w)
+                    .sum()
+            };
+            let mut best = (f32::INFINITY, Mode::Ionian);
+            let mut second = f32::INFINITY;
+            for m in Mode::ALL.iter().filter(|m| candidates & (1 << **m as u8) != 0) {
+                let o = outside(*m);
+                if o < best.0 {
+                    second = best.0;
+                    best = (o, *m);
+                } else if o < second {
+                    second = o;
+                }
+            }
+            if second - best.0 > TIEBREAK_MIN_SHARE * total {
+                return Some(reading(best.1, true));
+            }
+        }
+        _ => {}
+    }
+    let minor3 = set & (1 << 3) != 0;
+    let major3 = set & (1 << 4) != 0;
+    let minor = match (minor3, major3) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => match hist_stats(centre_hist) {
+            Some((mean, ss)) => {
+                let major = key_correlation(centre_hist, mean, ss, &KK_MAJOR, tonic as usize);
+                let minor = key_correlation(centre_hist, mean, ss, &KK_MINOR, tonic as usize);
+                minor > major
+            }
+            None => false,
+        },
+    };
+    Some(reading(if minor { Mode::Aeolian } else { Mode::Ionian }, false))
+}
+
+/// `true` when `h` can serve as a centre histogram: finite, with some weight.
+fn usable(h: &[f32; 12]) -> bool {
+    h.iter().all(|v| v.is_finite()) && h.iter().sum::<f32>() > 0.0
+}
+
+/// The key reading of a note set and a centre histogram without hysteresis (see [`KeyTracker`]
+/// for the stateful one): the centre by [`estimate_centre`], the mode by [`read_mode`]. An empty
+/// or non-finite `centre_hist` falls back to `set_hist`. `None` below [`KEY_MIN_EVIDENCE`], for
+/// non-finite input, a flat histogram, or an unsure centre.
+pub fn read_key(set_hist: &[f32; 12], centre_hist: &[f32; 12]) -> Option<KeyReading> {
+    let centre = if usable(centre_hist) { centre_hist } else { set_hist };
+    let (pc, confidence) = estimate_centre(centre)?;
+    read_mode(set_hist, centre, pc, confidence)
+}
+
+/// Stateful key reading: [`read_key`] with hysteresis on the centre, so it does not flicker. The
+/// held centre is replaced only when the challenger's weight in the centre histogram exceeds the
+/// held centre's by [`CENTRE_SWITCH`].
+#[derive(Clone, Debug, Default)]
+pub struct KeyTracker {
+    held: Option<u8>,
+}
+
+impl KeyTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.held = None;
+    }
+
+    /// Reads the key of the histograms (as for [`read_key`]) around the held centre.
+    pub fn update(&mut self, set_hist: &[f32; 12], centre_hist: &[f32; 12]) -> Option<KeyReading> {
+        let centre = if usable(centre_hist) { centre_hist } else { set_hist };
+        let pc = match (self.held, estimate_centre(centre)) {
+            (None, None) => None,
+            (None, Some((c, _))) => Some(c),
+            (Some(h), None) => Some(h),
+            (Some(h), Some((c, _))) => {
+                if c != h && centre[c as usize] > centre[h as usize] * CENTRE_SWITCH {
+                    Some(c)
+                } else {
+                    Some(h)
+                }
+            }
+        };
+        self.held = pc;
+        let pc = pc?;
+        let reading = read_mode(set_hist, centre, pc, centre_margin(centre, pc));
+        if reading.is_none() {
+            self.held = None;
+        }
+        reading
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

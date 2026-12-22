@@ -16,10 +16,11 @@ use super::theme as th;
 use crate::bridge::OverlayGuiHandles;
 use crate::dsp::note_tracker::harmony::{missing_tones, ChordReading, CHORD_MIN_STRENGTH};
 use crate::dsp::note_tracker::memory::{
-    freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_BARS_S, TAU_CHORD_S, TAU_KEY_S,
+    freq_of_midi, midi_of_freq, MEMORY_BINS, MEMORY_MIDI_MAX, MEMORY_MIDI_MIN, TAU_BARS_S, TAU_CENTRE_S, TAU_CHORD_S,
+    TAU_KEY_S,
 };
 use crate::dsp::note_tracker::{
-    estimate_key, rank_chords, ChordReadings, ChordStabilizer, KeyGuess, MemoryTaus, NoteMemory, MAX_NOTES,
+    rank_chords, ChordReadings, ChordStabilizer, KeyReading, KeyTracker, MemoryTaus, NoteMemory, MAX_NOTES,
 };
 use crate::dsp::partial_tracker::{
     note_tol_from_live, CompactNote, CompactPartial, OverlayFrame, OverlayItem, OverlayNoteFrame, OverlaySource,
@@ -90,6 +91,10 @@ pub struct PartialsOverlaySettings {
     /// (`NOW_WINDOW_RANGE`, default 0.5).
     #[serde(deserialize_with = "now_window_from_saved")]
     pub now_window_s: f32,
+    /// Time constant of the bass-weighted centre histogram, seconds (`CENTRE_WINDOW_RANGE`,
+    /// default 12): how fast the key readout's centre follows the bass.
+    #[serde(deserialize_with = "centre_window_from_saved")]
+    pub centre_window_s: f32,
 }
 
 /// Allowed range and default of `PartialsOverlaySettings::bar_fill`. At most 1.0, so bars of
@@ -100,6 +105,8 @@ pub const BAR_FILL_DEFAULT: f32 = 0.8;
 pub const BAR_DECAY_RANGE: std::ops::RangeInclusive<f32> = 1.0..=12.0;
 /// Allowed range of `key_window_s` (the default is `TAU_KEY_S`).
 pub const KEY_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 10.0..=600.0;
+/// Allowed range of `centre_window_s` (the default is `TAU_CENTRE_S`).
+pub const CENTRE_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 3.0..=60.0;
 /// Allowed range of `now_window_s` (the default is `TAU_CHORD_S`). Below 0.4 s notes of evidence
 /// weight 0.5 never reach the chord threshold (`tests/note_memory.rs`, the minimum-window test).
 pub const NOW_WINDOW_RANGE: std::ops::RangeInclusive<f32> = 0.4..=2.0;
@@ -118,6 +125,9 @@ fn bar_decay_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D
 }
 fn key_window_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     Ok(clamp_setting(f32::deserialize(d)?, &KEY_WINDOW_RANGE, TAU_KEY_S))
+}
+fn centre_window_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(clamp_setting(f32::deserialize(d)?, &CENTRE_WINDOW_RANGE, TAU_CENTRE_S))
 }
 fn now_window_from_saved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     Ok(clamp_setting(f32::deserialize(d)?, &NOW_WINDOW_RANGE, TAU_CHORD_S))
@@ -151,6 +161,7 @@ impl Default for PartialsOverlaySettings {
             bar_decay_s: TAU_BARS_S,
             key_window_s: TAU_KEY_S,
             now_window_s: TAU_CHORD_S,
+            centre_window_s: TAU_CENTRE_S,
         }
     }
 }
@@ -1192,6 +1203,7 @@ pub fn paint_partial_overlay(
         // only what was drawn this frame.
         layers.bar_scratch.clear();
         layers.chord_label = None;
+        layers.key_hit = None;
         paint_partials_view(painter, rect, trail, markers, settings, db_min, db_max);
     }
 }
@@ -1937,10 +1949,10 @@ fn paint_chord_label(painter: &Painter, layout: &NoteLineLayout, label: &ChordLa
     }
 }
 
-/// Key readout text (Harmony layer): `"A minor"`, `"C# major"` (sharps), or an em dash `"—"` while
-/// the key is unsure (`None`): the readout never states a key it is not sure of.
-pub fn format_key_text(key: Option<&KeyGuess>) -> String {
-    key.map_or_else(|| "\u{2014}".to_string(), KeyGuess::name)
+/// Key readout text (Harmony layer): `"C Phrygian"`, `"A minor"`, `"C# major"` (sharps), or an em
+/// dash `"—"` while the key is unsure (`None`): the readout never states a key it is not sure of.
+pub fn format_key_text(key: Option<&KeyReading>) -> String {
+    key.map_or_else(|| "\u{2014}".to_string(), KeyReading::name)
 }
 
 /// The key readout of the Notes view: the text and the bottom-left anchor of its box, directly above
@@ -1961,10 +1973,11 @@ pub fn collect_key_text(layout: &NoteLineLayout, layers: &NotesLayers, settings:
 }
 
 /// Paints the key readout of `collect_key_text` with a faint backing; the text takes the
-/// pitch-class hue of the tonic (the dim label colour while the key is unsure).
+/// pitch-class hue of the tonic (the dim label colour while the key is unsure). Returns the
+/// backing rectangle, the hover target of the readout (`hit_test_key_text`).
 ///
 /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
-fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyGuess>, scale: f32) {
+fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyReading>, scale: f32) -> Rect {
     let col = match key {
         Some(k) => oklch_to_color32(
             th::PARTIAL_CHORD_TEXT_L,
@@ -1978,8 +1991,19 @@ fn paint_key_text(painter: &Painter, pos: Pos2, text: &str, key: Option<&KeyGues
     let galley = painter.layout_no_wrap(text.to_owned(), font, col);
     let pad = th::scaled(th::PARTIAL_KEY_PAD_PX, scale);
     let rect = egui::Align2::LEFT_BOTTOM.anchor_size(pos, galley.size());
-    painter.rect_filled(rect.expand(0.5 * pad), th::scaled(2.0, scale), th::PARTIAL_KEY_BACKING);
+    let backing = rect.expand(0.5 * pad);
+    painter.rect_filled(backing, th::scaled(2.0, scale), th::PARTIAL_KEY_BACKING);
     painter.galley(rect.min, galley, col);
+    backing
+}
+
+/// Whether `cursor` is on the painted key readout (`hit`, the rectangle `paint_key_text` returned
+/// and `NotesLayers::key_hit` keeps). The hover priority is note outline, chord label, key
+/// readout, then aurora bar.
+///
+/// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+pub fn hit_test_key_text(cursor: Pos2, hit: &Rect) -> bool {
+    hit.contains(cursor)
 }
 
 /// The Notes view (UI spec §10.8): the aurora bars, the note trail, member dots, note outlines, then the
@@ -2080,9 +2104,8 @@ fn paint_notes_view(
         paint_chord_label(painter, &layout, &l, hovered.is_some(), scale);
     }
     // The key readout, last: bottom left, directly above the note-name line.
-    if let Some((pos, text)) = collect_key_text(&layout, layers, settings) {
-        paint_key_text(painter, pos, &text, layers.key.as_ref(), scale);
-    }
+    layers.key_hit = collect_key_text(&layout, layers, settings)
+        .map(|(pos, text)| paint_key_text(painter, pos, &text, layers.key.as_ref(), scale));
 }
 
 /// One trail segment between two (possibly decimated) points of one track. `partial` is
@@ -2296,8 +2319,13 @@ fn paint_dashed_segment(painter: &Painter, p0: Pos2, p1: Pos2, origin_y: f32, on
 pub struct NotesLayers {
     pub memory: NoteMemory,
     pub stabilizer: ChordStabilizer,
-    /// The shown key estimate (`None` until the memory holds enough evidence).
-    pub key: Option<KeyGuess>,
+    /// Hysteresis of the key centre.
+    pub key_tracker: KeyTracker,
+    /// The shown key reading (`None` until the memory holds enough evidence).
+    pub key: Option<KeyReading>,
+    /// The rectangle of the key readout in the last Notes view paint (`None` when none was drawn);
+    /// the key hover reads it, like the chord label hover reads `chord_label`.
+    pub key_hit: Option<Rect>,
     /// The shown (stabilised) chord readings.
     pub chord: ChordReadings,
     /// Reusable bar buffer of the Notes view paint (capacity `MEMORY_BINS`, so no per-frame
@@ -2329,7 +2357,9 @@ impl NotesLayers {
         Self {
             memory: NoteMemory::new(),
             stabilizer: ChordStabilizer::new(),
+            key_tracker: KeyTracker::new(),
             key: None,
+            key_hit: None,
             chord: ChordReadings::default(),
             bar_scratch: Vec::with_capacity(MEMORY_BINS),
             block_scratch: Vec::with_capacity(MEMORY_BINS),
@@ -2344,7 +2374,9 @@ impl NotesLayers {
     pub fn clear(&mut self) {
         self.memory.clear();
         self.stabilizer.reset();
+        self.key_tracker.reset();
         self.key = None;
+        self.key_hit = None;
         self.chord = ChordReadings::default();
         self.chord_label = None;
         self.name_shown = [false; MEMORY_BINS];
@@ -2518,7 +2550,13 @@ impl OverlayGui {
         s.bar_decay_s = clamp_setting(s.bar_decay_s, &BAR_DECAY_RANGE, TAU_BARS_S);
         s.key_window_s = clamp_setting(s.key_window_s, &KEY_WINDOW_RANGE, TAU_KEY_S);
         s.now_window_s = clamp_setting(s.now_window_s, &NOW_WINDOW_RANGE, TAU_CHORD_S);
-        self.layers.memory.set_taus(MemoryTaus { bars: s.bar_decay_s, key: s.key_window_s, chord: s.now_window_s });
+        s.centre_window_s = clamp_setting(s.centre_window_s, &CENTRE_WINDOW_RANGE, TAU_CENTRE_S);
+        self.layers.memory.set_taus(MemoryTaus {
+            bars: s.bar_decay_s,
+            key: s.key_window_s,
+            chord: s.now_window_s,
+            centre: s.centre_window_s,
+        });
         let wall_dt = self.last_update.map_or(0.0, |t| {
             now.duration_since(t).as_secs_f32().min(wall_age_cap(self.just_opened, self.layers.memory.age_cap_s()))
         });
@@ -2670,7 +2708,7 @@ impl OverlayGui {
     /// fast chord accumulator: the 6 s bar memory would keep an old chord's notes for seconds).
     fn refresh_estimates(&mut self, dt: f32) {
         let l = &mut self.layers;
-        l.key = estimate_key(l.memory.pitch_class_histogram());
+        l.key = l.key_tracker.update(l.memory.pitch_class_histogram(), l.memory.centre_histogram());
         let (strengths, bass) = l.memory.sounding_now(CHORD_MIN_STRENGTH);
         l.chord = *l.stabilizer.update(dt, &rank_chords(&strengths, bass));
     }
@@ -2743,6 +2781,22 @@ impl OverlayGui {
         hit_test_chord_label(cursor, label).then(|| format_chord_hover(&self.layers.chord))
     }
 
+    /// Hover text of the key readout under `cursor` (`KeyReading::explain` with the live key and
+    /// centre windows), or `None` over the controls row / Tune panel, with no key shown (the dash)
+    /// or off the readout. Reads the rectangle the frame's paint left in `layers.key_hit` (which
+    /// the paint and the Partials view clear when no readout is drawn); collects nothing.
+    ///
+    /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
+    pub fn hovered_key(&self, cursor: Pos2) -> Option<String> {
+        if self.over_controls(cursor) {
+            return None;
+        }
+        let hit = self.layers.key_hit.as_ref()?;
+        let key = self.layers.key.as_ref()?;
+        let taus = self.layers.memory.taus();
+        hit_test_key_text(cursor, hit).then(|| key.explain(taus.key, taus.centre))
+    }
+
     /// Paints the overlay for `settings.view` (`paint_partial_overlay` on this GUI's state).
     /// A `cursor` over the controls row or the open Tune panel counts as no cursor, so the
     /// chord label hover effects do not show under the controls.
@@ -2766,8 +2820,8 @@ impl OverlayGui {
 
     /// Hover text for `view` (0 = Partials, 1 = Notes): `format_partial_hover` of the marker
     /// under the cursor, or in the Notes view `format_note_hover` of the note under it, else
-    /// `format_chord_hover` of the chord label under it, else `format_bar_hover` of the aurora bar
-    /// under it (priority: outline, chord label, bar). UI spec §10.4, §10.8.
+    /// `format_chord_hover` of the chord label under it, else `KeyReading::explain` of the key readout under it, else `format_bar_hover` of the aurora bar
+    /// under it (priority: outline, chord label, key readout, bar). UI spec §10.4, §10.8.
     ///
     /// UI parameter contract: see docs/superpowers/specs/2026-04-23-ui-parameter-spec-design.md
     pub fn hovered_text(&mut self, rect: Rect, cursor: Pos2, db_min: f32, db_max: f32, scale: f32, view: u8) -> Option<String> {
@@ -2775,6 +2829,7 @@ impl OverlayGui {
             self.hovered_note(rect, cursor, db_min, db_max, scale)
                 .map(|n| format_note_hover(&n))
                 .or_else(|| self.hovered_chord_label(cursor))
+                .or_else(|| self.hovered_key(cursor))
                 .or_else(|| self.hovered_bar(rect, cursor))
         } else {
             self.hovered_marker(rect, cursor, db_min, db_max, scale).map(|p| format_partial_hover(&p))
@@ -3005,6 +3060,15 @@ impl OverlayGui {
                             .on_hover_text(help::KEY_WINDOW);
                             ui.end_row();
 
+                            tune_label(ui, "Centre window", help::CENTRE_WINDOW);
+                            ui.add(
+                                egui::Slider::new(&mut s.centre_window_s, CENTRE_WINDOW_RANGE)
+                                    .logarithmic(true)
+                                    .custom_formatter(|v, _| format!("{:.1} s", v)),
+                            )
+                            .on_hover_text(help::CENTRE_WINDOW);
+                            ui.end_row();
+
                             tune_label(ui, "Now window", help::NOW_WINDOW);
                             ui.add(
                                 egui::Slider::new(&mut s.now_window_s, NOW_WINDOW_RANGE)
@@ -3036,11 +3100,12 @@ pub mod help {
     pub const LAYER_HARMONY: &str = "Chord label under the note names (hover it for more) and key readout at the bottom left. Notes view only. Default off.";
     pub const BAR_FILL: &str = "How much of each semitone a bar fills, soft edge included. Up makes bars wider (at 100% neighbours just touch), down leaves wider gaps. Default 80%.";
     pub const BAR_DECAY: &str = "Time constant of the memory behind bars and note names: after a note stops it fades over several times this. Up remembers longer, down clears faster. Default 3 s.";
-    pub const KEY_WINDOW: &str = "Time constant of the history the key readout (Harmony) listens to. Up gives a steadier key that follows changes slowly, down reacts sooner but may waver. Default 60 s.";
+    pub const KEY_WINDOW: &str = "How far back the key readout's note set reaches: a note heard in this window counts for the mode. Up remembers rare notes longer, down forgets them sooner. Default 60 s.";
+    pub const CENTRE_WINDOW: &str = "How far back the key readout looks for its centre, weighted to low notes. Shorter follows a changing bass root faster, longer is steadier. The note set keeps the Key window. Default 12 s.";
     pub const NOW_WINDOW: &str = "Memory of the chord label and the sounding-now outline. Up is steadier but drops old notes later; down drops them sooner but is slower to pick up quiet ones. Default 0.5 s.";
 
     /// Every Tune panel control (its label or button text) with its help.
-    pub const ALL: [(&str, &str); 16] = [
+    pub const ALL: [(&str, &str); 17] = [
         ("Threshold", THRESHOLD),
         ("Gate", GATE),
         ("Coast", COAST),
@@ -3056,6 +3121,7 @@ pub mod help {
         ("Bar fill", BAR_FILL),
         ("Bar decay", BAR_DECAY),
         ("Key window", KEY_WINDOW),
+        ("Centre window", CENTRE_WINDOW),
         ("Now window", NOW_WINDOW),
     ];
 }

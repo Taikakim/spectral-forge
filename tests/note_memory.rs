@@ -219,13 +219,14 @@ fn sounding_reports_lowest_bass_and_class_strengths() {
 
 #[test]
 fn memory_has_fixed_size() {
-    assert!(std::mem::size_of::<NoteMemory>() <= 2048);
+    assert!(std::mem::size_of::<NoteMemory>() <= 2304); // a few fixed arrays: bins, chord and centre accumulators, histograms
 }
 
-// ---- Key estimate (design §5.6) ----
+// ---- Key readout: note set, centre, mode (design §5.6, task 15) ----
 
 use spectral_forge::dsp::note_tracker::harmony::{
-    estimate_key, KeyGuess, KEY_MIN_CONFIDENCE, KEY_MIN_EVIDENCE,
+    estimate_centre, read_key, KeyReading, KeyTracker, Mode, CENTRE_LEAD, CENTRE_SWITCH, KEY_MIN_EVIDENCE,
+    SET_MIN_SHARE,
 };
 
 fn hist_of(weights: &[(usize, f32)]) -> [f32; 12] {
@@ -236,56 +237,219 @@ fn hist_of(weights: &[(usize, f32)]) -> [f32; 12] {
     h
 }
 
-fn c_major_shape() -> [f32; 12] {
-    // C D E F G A B, extra weight on C and G.
-    hist_of(&[(0, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (7, 2.0), (9, 1.0), (11, 1.0)])
+// Pitch classes, C = 0.
+const C: usize = 0;
+const CS: usize = 1;
+const D: usize = 2;
+const DS: usize = 3;
+const E: usize = 4;
+const F: usize = 5;
+const G: usize = 7;
+const GS: usize = 8;
+const A: usize = 9;
+const AS: usize = 10;
+const B: usize = 11;
+
+/// Bit of `m` in `KeyReading::candidates`.
+fn bit(m: Mode) -> u8 {
+    1 << (m as u8)
+}
+
+/// A bassline C, A#, D# with C played twice as often.
+fn bass_only() -> [f32; 12] {
+    hist_of(&[(C, 2.0), (DS, 1.0), (AS, 1.0)])
+}
+
+/// The whole piece (C Phrygian), weights as shares of 158.6.
+fn the_piece() -> [f32; 12] {
+    hist_of(&[(C, 61.0), (DS, 45.0), (AS, 43.0), (F, 4.5), (CS, 2.9), (G, 1.1), (GS, 1.1)])
+}
+
+/// `h` plus a pitch class that makes up `share` of the new total.
+fn with_share(h: &[f32; 12], pc: usize, share: f32) -> [f32; 12] {
+    let total: f32 = h.iter().sum();
+    let mut out = *h;
+    out[pc] += share / (1.0 - share) * total;
+    out
 }
 
 #[test]
-fn key_c_major_scale() {
-    let k = estimate_key(&c_major_shape()).expect("a key");
+fn bass_only_reads_c_minor_undecided_with_three_candidates() {
+    let k = read_key(&bass_only(), &bass_only()).expect("a key");
+    assert_eq!(k.tonic_pc, 0);
+    assert_eq!(k.name(), "C minor");
+    assert!(!k.decided);
+    assert_eq!(k.candidates, bit(Mode::Dorian) | bit(Mode::Phrygian) | bit(Mode::Aeolian));
+    assert!(k.confidence > 0.0 && k.confidence <= 1.0, "{}", k.confidence);
+}
+
+#[test]
+fn the_whole_piece_is_c_phrygian() {
+    let k = read_key(&the_piece(), &the_piece()).expect("a key");
+    assert_eq!(k.name(), "C Phrygian");
+    assert!(k.decided);
+    assert_eq!(k.mode, Mode::Phrygian);
+    assert_eq!(k.candidates, bit(Mode::Phrygian));
+    assert_eq!(k.parent_major_pc(), 8, "the same notes as G# major");
+    // C# is 1.8 % of the history: in the set; G and G# are 0.7 %: below it.
+    assert!(the_piece()[CS] / the_piece().iter().sum::<f32>() >= SET_MIN_SHARE);
+    assert!(the_piece()[G] / the_piece().iter().sum::<f32>() < SET_MIN_SHARE);
+}
+
+#[test]
+fn same_set_but_the_centre_moves_the_mode_follows() {
+    let set = the_piece();
+    let centre_as = hist_of(&[(AS, 60.0), (C, 30.0), (DS, 20.0), (F, 5.0)]);
+    let k = read_key(&set, &centre_as).expect("a key");
+    assert_eq!((k.tonic_pc, k.name().as_str(), k.decided), (10, "A# Dorian", true));
+    assert_eq!(k.parent_major_pc(), 8, "still the notes of G# major");
+    // Dorian and Aeolian fit the loud notes: the quiet G tells them apart.
+    assert_eq!(k.candidates, bit(Mode::Dorian) | bit(Mode::Aeolian));
+    let centre_gs = hist_of(&[(GS, 60.0), (C, 30.0), (DS, 20.0), (F, 5.0)]);
+    let k = read_key(&set, &centre_gs).expect("a key");
+    assert_eq!((k.tonic_pc, k.name().as_str()), (8, "G# major"));
+    assert_eq!(k.mode, Mode::Ionian);
+}
+
+#[test]
+fn major_scale_is_decided_and_a_triad_is_not() {
+    let scale = hist_of(&[(C, 1.0), (D, 1.0), (E, 1.0), (F, 1.0), (G, 1.0), (A, 1.0), (B, 1.0)]);
+    let centre = hist_of(&[(C, 3.0), (D, 1.0), (E, 1.0), (F, 1.0), (G, 1.0), (A, 1.0), (B, 1.0)]);
+    let k = read_key(&scale, &centre).expect("a key");
     assert_eq!(k.name(), "C major");
-    assert!(k.confidence > KEY_MIN_CONFIDENCE, "confidence {}", k.confidence);
+    assert!(k.decided);
+    let triad = hist_of(&[(C, 3.0), (E, 2.0), (G, 2.0)]);
+    let k = read_key(&triad, &triad).expect("a key");
+    assert_eq!(k.name(), "C major");
+    assert!(!k.decided);
+    assert_eq!(k.candidates, bit(Mode::Ionian) | bit(Mode::Lydian) | bit(Mode::Mixolydian));
 }
 
 #[test]
-fn key_a_minor_scale() {
-    // A B C D E F G with emphasis on A and E.
-    let h = hist_of(&[(9, 2.0), (11, 1.0), (0, 1.0), (2, 1.0), (4, 2.0), (5, 1.0), (7, 1.0)]);
-    let k = estimate_key(&h).expect("a key");
-    assert_eq!(k.name(), "A minor");
+fn a_stray_note_below_the_share_is_ignored_above_it_the_mode_falls_back() {
+    let piece = the_piece();
+    let one = with_share(&piece, 6, 0.01);
+    assert!(0.01 < SET_MIN_SHARE);
+    let k = read_key(&one, &piece).expect("a key");
+    assert_eq!((k.name().as_str(), k.decided), ("C Phrygian", true));
+    // 5 % F#: no mode contains the set; the third still names it.
+    let five = with_share(&piece, 6, 0.05);
+    let k = read_key(&five, &piece).expect("a key");
+    assert_eq!((k.name().as_str(), k.decided, k.candidates), ("C minor", false, 0));
 }
 
 #[test]
-fn key_empty_history_is_none() {
-    assert_eq!(estimate_key(&[0.0; 12]), None);
-    assert_eq!(estimate_key(&[f32::NAN; 12]), None);
+fn key_tracker_holds_the_centre_until_the_challenger_clearly_leads() {
+    let set = the_piece();
+    let c_leads = hist_of(&[(C, 100.0), (DS, 60.0), (AS, 50.0)]);
+    let mut t = KeyTracker::new();
+    assert_eq!(t.update(&set, &c_leads).unwrap().tonic_pc, 0);
+    // D# leads C by 1.1x (below CENTRE_SWITCH): still C.
+    assert!(CENTRE_SWITCH > 1.1 && CENTRE_SWITCH < 1.4 && CENTRE_LEAD > 1.1);
+    let ds_1_1 = hist_of(&[(C, 100.0), (DS, 110.0), (AS, 50.0)]);
+    assert_eq!(t.update(&set, &ds_1_1).unwrap().tonic_pc, 0, "held at 1.1x");
+    let ds_1_4 = hist_of(&[(C, 100.0), (DS, 140.0), (AS, 50.0)]);
+    assert_eq!(t.update(&set, &ds_1_4).unwrap().tonic_pc, 3, "switched at 1.4x");
+    // C leads D# by 1.67x: switches back; then D# 1.1x ahead of C does not move it.
+    assert_eq!(t.update(&set, &c_leads).unwrap().tonic_pc, 0, "switched back");
+    let ds_back = hist_of(&[(C, 100.0), (DS, 110.0), (AS, 50.0)]);
+    assert_eq!(t.update(&set, &ds_back).unwrap().tonic_pc, 0);
+    // A held G is kept against a Krumhansl-Kessler centre (C) that is not 1.2x heavier ...
+    let g_leads = hist_of(&[(G, 100.0), (C, 40.0), (D, 30.0)]);
+    let c_major_shape = hist_of(&[(C, 2.0), (D, 1.0), (E, 1.0), (F, 1.0), (G, 2.0), (A, 1.0), (B, 1.0)]);
+    let mut t = KeyTracker::new();
+    assert_eq!(t.update(&set, &g_leads).unwrap().tonic_pc, 7);
+    assert_eq!(t.update(&set, &c_major_shape).unwrap().tonic_pc, 7, "held");
+    // ... and reset forgets it: the same histogram now reads C on a fresh tracker.
+    t.reset();
+    assert_eq!(t.update(&set, &c_major_shape).unwrap().tonic_pc, 0, "after reset");
 }
 
 #[test]
-fn key_flat_histogram_is_none() {
-    assert_eq!(estimate_key(&[1.0; 12]), None);
+fn centre_rule_leader_or_krumhansl_kessler() {
+    // A clear leader (>= CENTRE_LEAD over the runner-up) is the centre.
+    let h = hist_of(&[(DS, 10.0), (C, 10.0 / (CENTRE_LEAD + 0.05)), (G, 3.0)]);
+    assert_eq!(estimate_centre(&h).unwrap().0, 3);
+    // No clear leader: the tonic of the best Krumhansl-Kessler key (here a C major shape).
+    let shape = hist_of(&[(C, 2.0), (D, 1.0), (E, 1.0), (F, 1.0), (G, 2.0), (A, 1.0), (B, 1.0)]);
+    let (pc, conf) = estimate_centre(&shape).unwrap();
+    assert_eq!(pc, 0);
+    assert!((0.0..=1.0).contains(&conf), "{conf}");
+    // A minor shape: tonic A.
+    let am = hist_of(&[(A, 2.0), (B, 1.0), (C, 1.0), (D, 1.0), (E, 2.0), (F, 1.0), (G, 1.0)]);
+    assert_eq!(estimate_centre(&am).unwrap().0, 9);
 }
 
 #[test]
-fn key_below_evidence_is_none() {
-    let mut h = c_major_shape();
+fn floors_none_for_too_little_or_bad_evidence() {
+    assert_eq!(read_key(&[0.0; 12], &[0.0; 12]), None);
+    let mut h = bass_only();
     let sum: f32 = h.iter().sum();
-    let scale = 0.5 / sum;
     for v in h.iter_mut() {
-        *v *= scale;
+        *v *= 0.5 / sum;
     }
     assert!(h.iter().sum::<f32>() < KEY_MIN_EVIDENCE);
-    assert_eq!(estimate_key(&h), None);
+    assert_eq!(read_key(&h, &h), None);
+    let mut nan = bass_only();
+    nan[3] = f32::NAN;
+    assert_eq!(read_key(&nan, &bass_only()), None);
+    assert_eq!(read_key(&bass_only(), &nan).unwrap().tonic_pc, 0, "a bad centre histogram falls back to the set");
+    assert_eq!(read_key(&[f32::INFINITY; 12], &[1.0; 12]), None);
+    // Flat: no key to state, and no panic.
+    assert_eq!(read_key(&[1.0; 12], &[1.0; 12]), None);
+    // An empty centre histogram falls back to the set histogram.
+    assert_eq!(read_key(&bass_only(), &[0.0; 12]).unwrap().tonic_pc, 0);
 }
 
 #[test]
-fn key_name_formats() {
-    let g = |tonic_pc, minor| KeyGuess { tonic_pc, minor, confidence: 0.5 };
-    assert_eq!(g(1, false).name(), "C# major");
-    assert_eq!(g(0, false).name(), "C major");
-    assert_eq!(g(9, true).name(), "A minor");
-    assert_eq!(g(10, true).name(), "A# minor");
+fn explain_names_the_mode_and_stays_short() {
+    let decided = read_key(&the_piece(), &the_piece()).unwrap();
+    let e = decided.explain(60.0, 12.0);
+    assert!(e.starts_with("C Phrygian"), "{e}");
+    assert!(e.contains("G# major") && e.contains("60 s") && e.contains("12 s"), "{e}");
+    let undecided = read_key(&bass_only(), &bass_only()).unwrap();
+    let e = undecided.explain(60.0, 12.0);
+    assert!(e.starts_with("C minor"), "{e}");
+    for m in ["Dorian", "Phrygian", "Aeolian"] {
+        assert!(e.contains(m), "{m} in {e}");
+    }
+    // Deciding notes derive from the candidate scales: D (Dorian/Aeolian), C# (Phrygian), A (Dorian), G# (Phrygian/Aeolian).
+    for n in ["D", "C#", "A", "G#"] {
+        assert!(e.contains(&format!(" {n}")), "{n} in {e}");
+    }
+    assert!(!e.contains("Locrian"), "{e}");
+    // Every reading the function can make stays under 220 characters.
+    for tonic in 0..12u8 {
+        for mask in 0..=0x7Fu8 {
+            for decided in [false, true] {
+                for mode in Mode::ALL {
+                    let r = KeyReading { tonic_pc: tonic, mode, decided, candidates: mask, confidence: 0.5 };
+                    let e = r.explain(600.0, 60.0);
+                    assert!(e.chars().count() <= 220, "{} chars: {e}", e.chars().count());
+                    assert!(e.starts_with(&r.name()), "{e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mode_names_and_parents() {
+    let r = |tonic_pc, mode| KeyReading { tonic_pc, mode, decided: true, candidates: 1 << (mode as u8), confidence: 0.5 };
+    assert_eq!(r(1, Mode::Ionian).name(), "C# major");
+    assert_eq!(r(0, Mode::Aeolian).name(), "C minor");
+    assert_eq!(r(10, Mode::Aeolian).name(), "A# minor");
+    assert_eq!(r(2, Mode::Dorian).name(), "D Dorian");
+    assert_eq!(r(7, Mode::Mixolydian).name(), "G Mixolydian");
+    assert_eq!(r(5, Mode::Lydian).name(), "F Lydian");
+    assert_eq!(r(11, Mode::Locrian).name(), "B Locrian");
+    // Semitones below the centre: Ionian 0, Dorian 2, Phrygian 4, Lydian 5, Mixolydian 7, Aeolian 9, Locrian 11.
+    for (mode, below) in [
+        (Mode::Ionian, 0), (Mode::Dorian, 2), (Mode::Phrygian, 4), (Mode::Lydian, 5), (Mode::Mixolydian, 7),
+        (Mode::Aeolian, 9), (Mode::Locrian, 11),
+    ] {
+        assert_eq!(r(0, mode).parent_major_pc(), (12 - below) % 12, "{mode:?}");
+    }
 }
 
 // ---- Chord readings, stabiliser, missing tones (design §5.6) ----
@@ -752,14 +916,14 @@ fn a_long_held_chord_replaces_the_old_one_too() {
 
 // ---- Task 12: tunable decay constants ----
 
-use spectral_forge::dsp::note_tracker::memory::MemoryTaus;
+use spectral_forge::dsp::note_tracker::memory::{centre_weight, MemoryTaus, TAU_CENTRE_S};
 use spectral_forge::editor::partial_overlay::NOW_WINDOW_RANGE;
 
 #[test]
 fn defaults_are_the_tuned_taus() {
     let t = MemoryTaus::default();
-    assert_eq!((t.bars, t.key, t.chord), (3.0, 60.0, 0.5));
-    assert_eq!((TAU_BARS_S, TAU_KEY_S, TAU_CHORD_S), (3.0, 60.0, 0.5));
+    assert_eq!((t.bars, t.key, t.chord, t.centre), (3.0, 60.0, 0.5, 12.0));
+    assert_eq!((TAU_BARS_S, TAU_KEY_S, TAU_CHORD_S, TAU_CENTRE_S), (3.0, 60.0, 0.5, 12.0));
     assert_eq!(NoteMemory::new().taus(), t);
 }
 
@@ -768,9 +932,9 @@ fn set_taus_changes_decay_without_a_jump() {
     let mut m = NoteMemory::new();
     m.add(220.0, -20.0, 0.9, 1.0, 1.0);
     let before = (snapshot(&m), m.chord_strength(57).to_bits());
-    m.set_taus(MemoryTaus { bars: 1.0, key: 10.0, chord: 2.0 });
+    m.set_taus(MemoryTaus { bars: 1.0, key: 10.0, chord: 2.0, centre: 5.0 });
     assert_eq!(before, (snapshot(&m), m.chord_strength(57).to_bits()), "setting taus must not touch the memory");
-    assert_eq!(m.taus(), MemoryTaus { bars: 1.0, key: 10.0, chord: 2.0 });
+    assert_eq!(m.taus(), MemoryTaus { bars: 1.0, key: 10.0, chord: 2.0, centre: 5.0 });
     let (a, h, c) = (m.bin(57).unwrap().acc, m.pitch_class_histogram()[9], -(1.0 - m.chord_strength(57)).ln());
     m.advance(2.0);
     assert!((m.bin(57).unwrap().acc - a * (-2.0f32 / 1.0).exp()).abs() < 1e-5);
@@ -778,11 +942,11 @@ fn set_taus_changes_decay_without_a_jump() {
     let c2 = -(1.0 - m.chord_strength(57)).ln();
     assert!((c2 - c * (-2.0f32 / 2.0).exp()).abs() < 1e-4, "{c2} vs {c}");
     // Clamped into [0.05, 3600] seconds.
-    m.set_taus(MemoryTaus { bars: 0.0, key: 1.0e9, chord: -3.0 });
-    assert_eq!(m.taus(), MemoryTaus { bars: 0.05, key: 3600.0, chord: 0.05 });
+    m.set_taus(MemoryTaus { bars: 0.0, key: 1.0e9, chord: -3.0, centre: 1.0e9 });
+    assert_eq!(m.taus(), MemoryTaus { bars: 0.05, key: 3600.0, chord: 0.05, centre: 3600.0 });
     // clear() and a config change forget the memory but keep the configured taus.
     m.clear();
-    assert_eq!(m.taus(), MemoryTaus { bars: 0.05, key: 3600.0, chord: 0.05 });
+    assert_eq!(m.taus(), MemoryTaus { bars: 0.05, key: 3600.0, chord: 0.05, centre: 3600.0 });
     m.begin_hop(1, 48000., 2048);
     m.begin_hop(2, 48000., 4096);
     assert_eq!(m.taus().key, 3600.0);
@@ -792,7 +956,7 @@ fn set_taus_changes_decay_without_a_jump() {
 fn hop_gap_cap_follows_the_key_window_but_never_below_the_default() {
     let fed = |key: f32| {
         let mut m = NoteMemory::new();
-        m.set_taus(MemoryTaus { bars: 12.0, key, chord: 0.5 });
+        m.set_taus(MemoryTaus { bars: 12.0, key, chord: 0.5, centre: 12.0 });
         let dt = m.begin_hop(10, 48000., 2048);
         for _ in 0..200 {
             m.add(220.0, -20.0, 0.9, 1.0, dt);
@@ -816,14 +980,83 @@ fn hop_gap_cap_follows_the_key_window_but_never_below_the_default() {
 #[test]
 fn non_finite_taus_are_ignored() {
     let mut m = NoteMemory::new();
-    m.set_taus(MemoryTaus { bars: 2.0, key: 30.0, chord: 1.0 });
-    m.set_taus(MemoryTaus { bars: f32::NAN, key: f32::INFINITY, chord: f32::NEG_INFINITY });
-    assert_eq!(m.taus(), MemoryTaus { bars: 2.0, key: 30.0, chord: 1.0 });
+    m.set_taus(MemoryTaus { bars: 2.0, key: 30.0, chord: 1.0, centre: 8.0 });
+    m.set_taus(MemoryTaus { bars: f32::NAN, key: f32::INFINITY, chord: f32::NEG_INFINITY, centre: f32::NAN });
+    assert_eq!(m.taus(), MemoryTaus { bars: 2.0, key: 30.0, chord: 1.0, centre: 8.0 });
     // A mix: only the finite one applies.
-    m.set_taus(MemoryTaus { bars: f32::NAN, key: 45.0, chord: f32::NAN });
-    assert_eq!(m.taus(), MemoryTaus { bars: 2.0, key: 45.0, chord: 1.0 });
+    m.set_taus(MemoryTaus { bars: f32::NAN, key: 45.0, chord: f32::NAN, centre: f32::NAN });
+    assert_eq!(m.taus(), MemoryTaus { bars: 2.0, key: 45.0, chord: 1.0, centre: 8.0 });
     // The memory still ages finitely.
     m.add(220.0, -20.0, 0.9, 1.0, 1.0);
     m.advance(1.0);
     assert!(m.bin(57).unwrap().acc.is_finite() && m.bin(57).unwrap().acc > 0.0);
+}
+
+// ---- Centre histogram (task 15) ----
+
+#[test]
+fn centre_weight_is_one_from_c4_up_two_at_c2_down_and_monotone() {
+    assert_eq!(centre_weight(60), 1.0);
+    assert_eq!(centre_weight(100), 1.0);
+    assert_eq!(centre_weight(36), 2.0);
+    assert_eq!(centre_weight(16), 2.0);
+    assert!((centre_weight(48) - 1.5).abs() < 1e-6);
+    let mut prev = f32::INFINITY;
+    for midi in -1000..=1000 {
+        let w = centre_weight(midi);
+        assert!(w.is_finite() && (1.0..=2.0).contains(&w), "{midi}: {w}");
+        assert!(w <= prev, "monotone non-increasing at {midi}");
+        prev = w;
+    }
+    assert!(centre_weight(i32::MIN).is_finite() && centre_weight(i32::MAX).is_finite());
+}
+
+#[test]
+fn contributions_land_in_the_centre_histogram_weighted_by_register() {
+    let mut m = NoteMemory::new();
+    // A2 (110 Hz, midi 45) and A4 (440 Hz, midi 69), equal evidence.
+    m.add(110.0, -20.0, 1.0, 1.0, 1.0);
+    m.add(440.0, -20.0, 1.0, 1.0, 1.0);
+    let c = m.centre_histogram();
+    assert!((c[9] - (centre_weight(45) + 1.0)).abs() < 1e-5, "{}", c[9]);
+    // The plain histogram counts both once.
+    assert!((m.pitch_class_histogram()[9] - 2.0).abs() < 1e-5);
+    // Off-range and bad input add nothing.
+    let before = *m.centre_histogram();
+    m.add(f32::NAN, -20.0, 1.0, 1.0, 1.0);
+    m.add(5.0, -20.0, 1.0, 1.0, 1.0);
+    assert_eq!(&before, m.centre_histogram());
+}
+
+#[test]
+fn the_centre_histogram_decays_with_its_own_tau_and_clear_empties_it() {
+    let mut m = NoteMemory::new();
+    m.set_taus(MemoryTaus { centre: 4.0, ..MemoryTaus::default() });
+    m.add(220.0, -20.0, 1.0, 1.0, 1.0);
+    let (c0, k0) = (m.centre_histogram()[9], m.pitch_class_histogram()[9]);
+    m.advance(2.0);
+    assert!((m.centre_histogram()[9] - c0 * (-2.0f32 / 4.0).exp()).abs() < 1e-5);
+    assert!((m.pitch_class_histogram()[9] - k0 * (-2.0f32 / 60.0).exp()).abs() < 1e-5, "the key histogram keeps its tau");
+    // A long gap on reopen ages it like the others (capped by the key window).
+    let mut r = NoteMemory::new();
+    let dt = r.begin_hop(10, 48000., 2048);
+    r.add(220.0, -20.0, 1.0, 1.0, dt);
+    let c1 = r.centre_histogram()[9];
+    r.begin_hop(10 + 1_000_000, 48000., 2048);
+    let want = c1 * (-(60.0 + dt) / 12.0f32).exp();
+    assert!((r.centre_histogram()[9] - want).abs() < 1e-6 * c1, "{} vs {want}", r.centre_histogram()[9]);
+    m.clear();
+    assert!(m.centre_histogram().iter().all(|&v| v == 0.0));
+    assert_eq!(m.taus().centre, 4.0, "clear keeps the configured tau");
+}
+
+#[test]
+fn set_taus_clamps_the_centre_tau_and_ignores_non_finite() {
+    let mut m = NoteMemory::new();
+    m.set_taus(MemoryTaus { centre: 0.0, ..MemoryTaus::default() });
+    assert_eq!(m.taus().centre, 0.05);
+    m.set_taus(MemoryTaus { centre: 1.0e9, ..MemoryTaus::default() });
+    assert_eq!(m.taus().centre, 3600.0);
+    m.set_taus(MemoryTaus { centre: f32::NAN, ..MemoryTaus::default() });
+    assert_eq!(m.taus().centre, 3600.0);
 }

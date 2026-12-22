@@ -9,8 +9,8 @@ pub mod tracker;
 pub mod types;
 
 pub use harmony::{
-    estimate_key, missing_tones, rank_chords, ChordReading, ChordReadings, ChordStabilizer, KeyGuess,
-    Quality,
+    estimate_centre, missing_tones, rank_chords, read_key, read_mode, ChordReading, ChordReadings, ChordStabilizer,
+    KeyReading, KeyTracker, Mode, Quality,
 };
 pub use memory::{MemoryTaus, NoteMemory};
 pub use sc_ring::ScNoteRing;

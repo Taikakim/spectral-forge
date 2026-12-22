@@ -107,6 +107,7 @@ fn partials_overlay_survives_save_load() {
         bar_decay_s: 4.0,
         key_window_s: 120.0,
         now_window_s: 0.8,
+        centre_window_s: 20.0,
     };
     *p1.partials_overlay.lock() = s;
     let serialized = p1.serialize_fields();
@@ -226,7 +227,7 @@ fn settings_roundtrip_keeps_layer_flags() {
 fn settings_new_fields_default_and_roundtrip() {
     use spectral_forge::editor::partial_overlay::PartialsOverlaySettings;
     let d = PartialsOverlaySettings::default();
-    assert_eq!((d.bar_fill, d.bar_decay_s, d.key_window_s, d.now_window_s), (0.8, 3.0, 60.0, 0.5));
+    assert_eq!((d.bar_fill, d.bar_decay_s, d.key_window_s, d.now_window_s, d.centre_window_s), (0.8, 3.0, 60.0, 0.5, 12.0));
     // (The params struct is large: two instances only, to keep the test thread's stack small.)
     let p = SpectralForgeParams::default();
     let q = SpectralForgeParams::default();
@@ -240,13 +241,14 @@ fn settings_new_fields_default_and_roundtrip() {
     // A save from before the fields existed loads the defaults and keeps the rest.
     let got = load(r#"{"enabled":true,"view":1,"show_harmony":true}"#);
     assert!(got.enabled && got.show_harmony && got.view == 1);
-    assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s), (0.8, 3.0, 60.0, 0.5));
+    assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s, got.centre_window_s), (0.8, 3.0, 60.0, 0.5, 12.0));
     // Values round-trip through serde_json.
     let want = PartialsOverlaySettings {
         bar_fill: 0.55,
         bar_decay_s: 7.5,
         key_window_s: 240.0,
         now_window_s: 1.25,
+        centre_window_s: 25.0,
         ..Default::default()
     };
     let got = load(&serde_json::to_string(&want).unwrap());
@@ -256,6 +258,11 @@ fn settings_new_fields_default_and_roundtrip() {
     assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s), (1.0, 1.0, 10.0, 2.0));
     let got = load(r#"{"bar_fill":0.01,"bar_decay_s":100.0,"key_window_s":1e9,"now_window_s":0.0}"#);
     assert_eq!((got.bar_fill, got.bar_decay_s, got.key_window_s, got.now_window_s), (0.3, 12.0, 600.0, 0.4));
+    // The centre window clamps to 3..=60 s; a save from before it existed loads 12 s.
+    assert_eq!(load(r#"{"centre_window_s":1.0}"#).centre_window_s, 3.0);
+    assert_eq!(load(r#"{"centre_window_s":1e9}"#).centre_window_s, 60.0);
+    assert_eq!(load(r#"{"centre_window_s":1e39}"#).centre_window_s, 12.0);
+    assert_eq!(load(r#"{"centre_window_s":30.0}"#).centre_window_s, 30.0);
     // Values below the raised minima of a save from the previous build.
     let got = load(r#"{"key_window_s":5.0,"now_window_s":0.2}"#);
     assert_eq!((got.key_window_s, got.now_window_s), (10.0, 0.4));

@@ -2,7 +2,7 @@
 //!
 //! GUI-side, pure and allocation-free: fixed arrays only, no egui, nothing here touches the
 //! audio thread. Note frames feed it through [`NoteMemory::add`]; the aurora reads back a
-//! strength per semitone, a pitch-class histogram (the key estimate's input) and the pitch
+//! strength per semitone, two pitch-class histograms (the key readout's inputs: the note set and the bass-weighted centre) and the pitch
 //! classes currently sounding (the chord label's input).
 
 /// Lowest remembered MIDI note (E0 is 16).
@@ -24,11 +24,15 @@ pub const TAU_KEY_S: f32 = 60.0;
 /// which keeps an old chord's notes for several seconds after a change; the "now" outline of
 /// the note line reads it too.
 pub const TAU_CHORD_S: f32 = 0.5;
+/// Default decay time constant of the centre histogram, seconds (the "Centre window" slider): the
+/// shorter, bass-weighted memory the key readout takes its centre (tonic) from, so the centre can
+/// follow a changing bass root while the note set (the slow key histogram) stays.
+pub const TAU_CENTRE_S: f32 = 12.0;
 /// Smallest and largest decay time constant `NoteMemory::set_taus` accepts, seconds.
 pub const TAU_MIN_S: f32 = 0.05;
 pub const TAU_MAX_S: f32 = 3600.0;
 
-/// The three decay time constants of a [`NoteMemory`], seconds.
+/// The four decay time constants of a [`NoteMemory`], seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MemoryTaus {
     /// Per-semitone accumulator (the bars).
@@ -37,12 +41,20 @@ pub struct MemoryTaus {
     pub key: f32,
     /// Fast chord accumulator (the chord label and the "now" outline).
     pub chord: f32,
+    /// Bass-weighted pitch-class histogram (the key readout's centre).
+    pub centre: f32,
 }
 
 impl Default for MemoryTaus {
     fn default() -> Self {
-        Self { bars: TAU_BARS_S, key: TAU_KEY_S, chord: TAU_CHORD_S }
+        Self { bars: TAU_BARS_S, key: TAU_KEY_S, chord: TAU_CHORD_S, centre: TAU_CENTRE_S }
     }
+}
+
+/// Weight of a contribution at `midi` in the centre histogram: 1.0 from middle C (60) up, rising
+/// linearly to 2.0 at two octaves below (36) and lower, so a low note counts up to twice.
+pub fn centre_weight(midi: i32) -> f32 {
+    1.0 + (60i64 - midi as i64).clamp(0, 24) as f32 / 24.0
 }
 /// Accumulator value at which a bin's strength reaches `1 - 1/e`.
 pub const ACC_REF: f32 = 1.0;
@@ -90,6 +102,8 @@ pub struct NoteMemory {
     /// Per semitone, the same contributions as `bins[i].acc`, decaying with the chord tau.
     chord_acc: [f32; MEMORY_BINS],
     histogram: [f32; 12],
+    /// Pitch-class histogram weighted by `centre_weight`, decaying with the centre tau.
+    centre_histogram: [f32; 12],
     taus: MemoryTaus,
     /// Hop index of the last `begin_hop`, `None` until the first one.
     last_hop: Option<u64>,
@@ -109,6 +123,7 @@ impl NoteMemory {
             bins: [MemoryBin::default(); MEMORY_BINS],
             chord_acc: [0.0; MEMORY_BINS],
             histogram: [0.0; 12],
+            centre_histogram: [0.0; 12],
             taus: MemoryTaus::default(),
             last_hop: None,
             config: None,
@@ -142,6 +157,7 @@ impl NoteMemory {
             bars: pick(t.bars, self.taus.bars),
             key: pick(t.key, self.taus.key),
             chord: pick(t.chord, self.taus.chord),
+            centre: pick(t.centre, self.taus.centre),
         };
     }
 
@@ -190,6 +206,7 @@ impl NoteMemory {
         let bars = (-dt_s / self.taus.bars).exp();
         let key = (-dt_s / self.taus.key).exp();
         let chord = (-dt_s / self.taus.chord).exp();
+        let centre = (-dt_s / self.taus.centre).exp();
         for b in self.bins.iter_mut() {
             b.acc *= bars;
         }
@@ -198,6 +215,9 @@ impl NoteMemory {
         }
         for h in self.histogram.iter_mut() {
             *h *= key;
+        }
+        for h in self.centre_histogram.iter_mut() {
+            *h *= centre;
         }
     }
 
@@ -227,7 +247,9 @@ impl NoteMemory {
         self.chord_acc[i] += inc;
         b.level_db = level_db;
         b.conf = conf;
-        self.histogram[midi.rem_euclid(12) as usize] += inc;
+        let pc = midi.rem_euclid(12) as usize;
+        self.histogram[pc] += inc;
+        self.centre_histogram[pc] += inc * centre_weight(midi);
     }
 
     /// Memory strength of a semitone, `1 - exp(-acc / ACC_REF)`; 0 outside the range.
@@ -254,6 +276,12 @@ impl NoteMemory {
     /// Decayed pitch-class weight (index = midi mod 12, C = 0).
     pub fn pitch_class_histogram(&self) -> &[f32; 12] {
         &self.histogram
+    }
+
+    /// Decayed, bass-weighted pitch-class weight (index = midi mod 12, C = 0): each contribution
+    /// counts `centre_weight(midi)` times, and it decays with the centre tau.
+    pub fn centre_histogram(&self) -> &[f32; 12] {
+        &self.centre_histogram
     }
 
     /// Per pitch class the strongest bin strength among bins at or above `min_strength`, and the
