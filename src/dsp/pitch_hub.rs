@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsp::modules::harmony_helpers::{best_chord_template, CHORD_TEMPLATES_24};
 use crate::dsp::note_tracker::harmony::{rank_chords, ChordStabilizer, CHORD_MIN_STRENGTH};
-use crate::dsp::note_tracker::memory::{evidence_weight, midi_of_freq, TAU_CHORD_S};
+use crate::dsp::note_tracker::memory::{evidence_weight, NoteMemory};
 use crate::dsp::note_tracker::Note;
 use crate::dsp::partial_tracker::PartialState;
 
@@ -82,10 +82,13 @@ pub fn hop_dt(sample_rate: f32, fft_size: usize) -> f32 {
 }
 
 /// Chord state of one note source on one channel.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 struct NoteChord {
-    /// Decaying credit per pitch class (the aurora's fast chord accumulator, per class).
-    acc: [f32; 12],
+    /// The aurora's pitch memory, used for its fast chord accumulator only: per semitone, decaying
+    /// with `TAU_CHORD_S`, read back as strength `1 - exp(-acc / ACC_REF)` with the max taken per
+    /// pitch class (`NoteMemory::sounding_now`). Same credit, same decay, same reading as the
+    /// chord label, so an octave doubling counts once.
+    memory: NoteMemory,
     stab: ChordStabilizer,
     target: Option<ChordTarget>,
     /// Seconds the target has been held since the stabilised reading emptied; `None` when the
@@ -95,16 +98,14 @@ struct NoteChord {
 
 impl NoteChord {
     fn clear(&mut self) {
-        self.acc = [0.0; 12];
+        self.memory.clear();
         self.stab.reset();
         self.target = None;
         self.hold_s = None;
     }
 
-    fn update(&mut self, dt: f32, decay: f32, notes: &[Note], extra: &[Note]) {
-        for a in self.acc.iter_mut() {
-            *a *= decay;
-        }
+    fn update(&mut self, dt: f32, notes: &[Note], extra: &[Note]) {
+        self.memory.advance(dt);
         let mut max_db = f32::NEG_INFINITY;
         for n in notes.iter().chain(extra.iter()) {
             if n.level_db.is_finite() && n.level_db > max_db {
@@ -116,27 +117,14 @@ impl NoteChord {
         } else {
             (max_db + WEIGHT_REL_THRESHOLD_DB).max(WEIGHT_FLOOR_DB)
         };
-        let mut bass: Option<(i32, u8)> = None; // (midi, pitch class) of the lowest note
         for n in notes.iter().chain(extra.iter()) {
             if !matches!(n.state, PartialState::Born | PartialState::Active) {
                 continue;
             }
-            let Some(midi) = midi_of_freq(n.f0_hz) else { continue };
-            if !n.level_db.is_finite() {
-                continue;
-            }
-            let pc = midi.rem_euclid(12) as u8;
-            self.acc[pc as usize] += dt * evidence_weight(n.level_db - threshold_db);
-            if bass.map_or(true, |(m, _)| midi < m) {
-                bass = Some((midi, pc));
-            }
+            self.memory.add(n.f0_hz, n.level_db, n.confidence, evidence_weight(n.level_db - threshold_db), dt);
         }
-        let mut strengths = [0.0f32; 12];
-        for (s, &a) in strengths.iter_mut().zip(self.acc.iter()) {
-            let v = 1.0 - (-a).exp();
-            *s = if v >= CHORD_MIN_STRENGTH { v } else { 0.0 };
-        }
-        let candidate = rank_chords(&strengths, bass.map(|(_, pc)| pc));
+        let (strengths, bass) = self.memory.sounding_now(CHORD_MIN_STRENGTH);
+        let candidate = rank_chords(&strengths, bass);
         let shown = *self.stab.update(dt, &candidate);
         match shown.best() {
             Some(best) => {
@@ -162,7 +150,6 @@ impl NoteChord {
 /// `update_*` of the requested sources once per hop and channel, then reads `target`.
 pub struct PitchHub {
     dt: f32,
-    decay: f32,
     req: HubRequests,
     spectrum: [Option<ChordTarget>; CHANNELS],
     notes: [NoteChord; CHANNELS],
@@ -180,7 +167,6 @@ impl PitchHub {
     pub fn new() -> Self {
         let mut h = Self {
             dt: 0.0,
-            decay: 1.0,
             req: HubRequests::default(),
             spectrum: [None; CHANNELS],
             notes: Default::default(),
@@ -194,7 +180,6 @@ impl PitchHub {
     /// Forget everything and take the hop time of the new sample rate and FFT size.
     pub fn reset(&mut self, sample_rate: f32, fft_size: usize) {
         self.dt = hop_dt(sample_rate, fft_size);
-        self.decay = (-self.dt / TAU_CHORD_S).exp();
         self.req = HubRequests::default();
         self.spectrum = [None; CHANNELS];
         for c in self.notes.iter_mut().chain(self.sc_notes.iter_mut()) {
@@ -253,7 +238,7 @@ impl PitchHub {
             return;
         }
         if let Some(c) = chords.get_mut(ch) {
-            c.update(self.dt, self.decay, notes, extra);
+            c.update(self.dt, notes, extra);
         }
     }
 

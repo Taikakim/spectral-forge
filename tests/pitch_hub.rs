@@ -299,3 +299,29 @@ fn pitch_source_serde_round_trip() {
         assert_eq!(serde_json::from_str::<ChordSnap>(&j).unwrap(), s);
     }
 }
+
+#[test]
+fn octave_doubling_counts_once() {
+    // Per pitch class the strongest semitone counts, not the sum (the aurora's reading). E and G at
+    // the evidence floor (weight 0.25) under a loud C: with E and G doubled an additive accumulator
+    // would credit them twice as fast, cross CHORD_MIN_STRENGTH sooner and settle the chord earlier.
+    let mut loud = note(C3, PartialState::Active);
+    loud.level_db = -10.0;
+    let mut weak_e = note(E3, PartialState::Active);
+    weak_e.level_db = -70.0;
+    let mut weak_g = note(G3, PartialState::Active);
+    weak_g.level_db = -70.0;
+    let mut weak_e2 = weak_e;
+    weak_e2.f0_hz *= 2.0;
+    let mut weak_g2 = weak_g;
+    weak_g2.f0_hz *= 2.0;
+    let single = [loud, weak_e, weak_g];
+    let doubled = [loud, weak_e, weak_g, weak_e2, weak_g2];
+    let mut a = hub();
+    let mut b = hub();
+    for i in 0..80 {
+        hop_notes(&mut a, &single, &[]);
+        hop_notes(&mut b, &doubled, &[]);
+        assert_eq!(a.target(PitchSource::Notes, 0), b.target(PitchSource::Notes, 0), "hop {i}");
+    }
+}
