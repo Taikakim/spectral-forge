@@ -78,10 +78,12 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
     a pitch shift of that note.
 18. With `By note`, play something not tonal (drums, noise). Look for: little or nothing moves
     (it needs tonal material); it does not make a mess.
-19. With `By note`, put another effect before Spectral Forge in the chain (a pitch shifter or a
-    filter), or place Harmony in a later slot after a module that changes the pitch. Look for: it
-    moves where the dry partials were, not where the earlier effect put them. This is a known limit
-    (the trackers hear the plugin's dry input), not a fault.
+19. With `By note`, put the Harmony slot after another slot inside the plugin that changes the
+    pitch (for example a Harmony shift mode in an earlier slot). Look for: it moves where the
+    partials were at the plugin's input, not where the earlier slot put them. This is a known limit
+    (the trackers hear the plugin's own input), not a fault.
+    Then put a pitch shifter as a host effect before Spectral Forge instead. Look for: `By note`
+    follows the shifted audio, because that is the plugin's input.
 20. With `By note` and a chord from `MIDI`, hold the notes while a sustained pad plays. Look for: the
     pad's notes land on the held chord's tones, and the pad's tone colour stays close to the
     original.
