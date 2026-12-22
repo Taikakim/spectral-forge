@@ -166,6 +166,14 @@ pub struct Pipeline {
     /// read inside the hop closure to populate ModuleContext.
     held_notes:         [bool; crate::dsp::midi::NUM_MIDI_NOTES],
     held_pitch_classes: [bool; crate::dsp::midi::NUM_PITCH_CLASSES],
+    /// Pitch hub: chord targets for Chordification from Spectrum / Notes / Sidechain notes / MIDI.
+    /// Fed per hop inside the STFT closure, read by modules through `ModuleContext::pitch`.
+    pitch_hub: crate::dsp::pitch_hub::PitchHub,
+    /// Last successfully read per-slot snapshots the hub requests are computed from; a block where
+    /// the GUI holds a lock keeps the previous value (the same values are pushed to `fx_matrix`).
+    harmony_modes_snap: [crate::dsp::modules::harmony::HarmonyMode; 9],
+    pitch_sources_snap: [crate::dsp::pitch_hub::PitchSource; 9],
+    chord_snaps_snap:   [crate::dsp::pitch_hub::ChordSnap; 9],
     /// Per-(slot, curve, node) audio-thread ring transform state.
     /// Fixed array of 378 entries (9 × 7 × 6); indexed via `RingStateBank::key_index`.
     /// No heap allocation. Reset to sentinel defaults by both `new()` and `reset()`.
@@ -306,6 +314,14 @@ impl Pipeline {
             overlay_pub: crate::dsp::partial_tracker::OverlayPublisher::new(),
             held_notes:         [false; crate::dsp::midi::NUM_MIDI_NOTES],
             held_pitch_classes: [false; crate::dsp::midi::NUM_PITCH_CLASSES],
+            pitch_hub: {
+                let mut h = crate::dsp::pitch_hub::PitchHub::new();
+                h.reset(sample_rate, fft_size);
+                h
+            },
+            harmony_modes_snap: [crate::dsp::modules::harmony::HarmonyMode::default(); 9],
+            pitch_sources_snap: [crate::dsp::pitch_hub::PitchSource::default(); 9],
+            chord_snaps_snap:   [crate::dsp::pitch_hub::ChordSnap::default(); 9],
             ring_transforms: [RingTransformState::default(); RING_KEY_COUNT],
             sample_rate,
             fft_size,
@@ -360,6 +376,7 @@ impl Pipeline {
         for v in &mut self.if_prev_phase { v.fill(0.0); }
         // PartialTrackerBank::reset never allocates (preallocated at construction).
         self.partial_bank.reset(self.sample_rate, self.fft_size);
+        self.pitch_hub.reset(self.sample_rate, self.fft_size);
         crate::dsp::midi::clear_midi_state(&mut self.held_notes, &mut self.held_pitch_classes);
         self.history.reset();
         self.fx_matrix.clear_state();
@@ -422,6 +439,7 @@ impl Pipeline {
         self.harmonic_groups.resize_with(num_channels,
             || crate::dsp::harmonic_groups::HarmonicGroupBuf::new());
         self.partial_bank.reset(sample_rate, fft_size);
+        self.pitch_hub.reset(sample_rate, fft_size);
         crate::dsp::midi::clear_midi_state(&mut self.held_notes, &mut self.held_pitch_classes);
         // History Buffer: rebuild if the depth changed; otherwise reset in place.
         let new_capacity = {
@@ -621,13 +639,28 @@ impl Pipeline {
         // a gap, and clears the sidechain partial ring. Sidechain tracking (spec §6.1) runs
         // only with an aux input AND either the open overlay showing a sidechain source or
         // a slot whose spec needs partials.
-        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, overlay_active);
+        //
+        // Pitch hub requests: which sources the Harmony slots in Chordification need this block,
+        // from the per-slot snapshots (try_lock, the previous value on a miss; no blocking lock).
+        // They open the main note layer (Notes, By note) and the sidechain note layer (Sidechain
+        // notes, only with an aux input), and nothing else.
+        if let Some(m) = params.slot_harmony_mode.try_lock() { self.harmony_modes_snap = *m; }
+        if let Some(m) = params.slot_pitch_source.try_lock() { self.pitch_sources_snap = *m; }
+        if let Some(m) = params.slot_chord_snap.try_lock() { self.chord_snaps_snap = *m; }
+        let hub_req = crate::dsp::pitch_hub::hub_requests(
+            &slot_types_snap,
+            &self.harmony_modes_snap,
+            &self.pitch_sources_snap,
+            &self.chord_snaps_snap,
+        );
+        let any_needs_partials = crate::dsp::partial_tracker::partials_gate(&slot_types_snap, overlay_active, hub_req);
         let sc_has_aux = aux.inputs.get(0).map(|a| a.samples() > 0).unwrap_or(false);
         let sc_track = crate::dsp::partial_tracker::sc_partials_gate(
             &slot_types_snap,
             overlay_active,
             overlay_src.is_sidechain(),
             sc_has_aux,
+            hub_req,
         );
         self.partial_bank.begin_block(any_needs_partials, sc_track);
         // Note layer gate: a slot needs notes, or the open overlay shows the Notes view
@@ -637,9 +670,22 @@ impl Pipeline {
         // resets the note trackers, like the partial trackers.
         let overlay_notes_view = overlay_active
             && shared.overlay_view.load(std::sync::atomic::Ordering::Relaxed) == 1;
-        let any_needs_notes = crate::dsp::partial_tracker::notes_gate(&slot_types_snap, overlay_notes_view);
+        // The hub's main-notes request opens the main layer only; the sidechain layer follows the
+        // slot / overlay demand or the hub's own sidechain request.
+        let any_needs_notes = crate::dsp::partial_tracker::notes_gate(&slot_types_snap, overlay_notes_view, hub_req);
+        let notes_by_slot_or_overlay = crate::dsp::partial_tracker::notes_gate(
+            &slot_types_snap,
+            overlay_notes_view,
+            crate::dsp::pitch_hub::HubRequests::default(),
+        );
         debug_assert!(!any_needs_notes || any_needs_partials);
-        self.partial_bank.begin_block_notes(any_needs_notes, any_needs_notes && sc_track);
+        self.partial_bank.begin_block_notes(
+            any_needs_notes,
+            (notes_by_slot_or_overlay || hub_req.sc_notes) && sc_track,
+        );
+        // Hub: clears the sources not requested this block, takes this block's held MIDI keys.
+        self.pitch_hub.begin_block(hub_req);
+        self.pitch_hub.update_midi(&self.held_notes);
 
         // ── Process single stereo sidechain input ──
         let mut sc_active = false;
@@ -747,6 +793,7 @@ impl Pipeline {
         let peak_threshold_db: f32 = params.plpv_peak_threshold_db.smoothed.next_step(block_size);
         let stereo_link = params.stereo_link.value();
         let is_mid_side = stereo_link == StereoLink::MidSide;
+        let linked_stereo = stereo_link == StereoLink::Linked;
 
         let input_linear  = 10.0f32.powf(input_gain_db  / 20.0);
         let output_linear = 10.0f32.powf(output_gain_db / 20.0);
@@ -1090,18 +1137,12 @@ impl Pipeline {
         }
 
         // Propagate harmony modes + sub-modes each block (try_lock is non-blocking; skipped if GUI holds lock).
-        if let Some(modes) = params.slot_harmony_mode.try_lock() {
-            self.fx_matrix.set_harmony_modes(&*modes);
-        }
+        self.fx_matrix.set_harmony_modes(&self.harmony_modes_snap);
         if let Some(subs) = params.slot_harmony_inharmonic_submode.try_lock() {
             self.fx_matrix.set_harmony_inharmonic_submodes(&*subs);
         }
-        if let Some(sources) = params.slot_pitch_source.try_lock() {
-            self.fx_matrix.set_pitch_sources(&*sources);
-        }
-        if let Some(snaps) = params.slot_chord_snap.try_lock() {
-            self.fx_matrix.set_chord_snaps(&*snaps);
-        }
+        self.fx_matrix.set_pitch_sources(&self.pitch_sources_snap);
+        self.fx_matrix.set_chord_snaps(&self.chord_snaps_snap);
 
         // Propagate rhythm modes + grids each block (try_lock is non-blocking; skipped if GUI holds lock).
         // The two locks are independent — if either is held by GUI, skip dispatch this block;
@@ -1222,6 +1263,7 @@ impl Pipeline {
         let chromagram_buf_ref       = &mut self.chromagram_buf;
         let harmonic_groups_ref      = &mut self.harmonic_groups;
         let partial_bank_ref         = &mut self.partial_bank;
+        let pitch_hub_ref            = &mut self.pitch_hub;
         let tracker_cfg_ref          = &self.tracker_cfg;
         let overlay_tx_ref           = &mut shared.overlay_tx;
         let overlay_pub_ref          = &mut self.overlay_pub;
@@ -1414,6 +1456,10 @@ impl Pipeline {
                     &mut chromagram_buf_ref[ch],
                 );
                 hop_ctx.chromagram = Some(&chromagram_buf_ref[ch]);
+                if hub_req.spectrum {
+                    // Per channel in every stereo mode: today's chord pick, bit for bit.
+                    pitch_hub_ref.update_spectrum(ch, &chromagram_buf_ref[ch]);
+                }
             }
             if any_needs_groups {
                 harmonic_groups_ref[ch].detect(
@@ -1446,6 +1492,29 @@ impl Pipeline {
                     hop_ctx.notes = Some(partial_bank_ref.main_notes(ch));
                     hop_ctx.sc_notes = Some(partial_bank_ref.sc_notes_frame(sc_hop_idx[ch], ch));
                 }
+                // Pitch hub, Notes source. Linked: channel 0's chord reads its own notes plus
+                // channel 1's from the previous hop (ch 1's tracker has not run yet this hop),
+                // and channel 1 takes channel 0's target. Otherwise each channel its own.
+                if hub_req.notes {
+                    if linked_stereo {
+                        if ch == 0 {
+                            pitch_hub_ref.update_notes(
+                                crate::dsp::pitch_hub::PitchSource::Notes,
+                                0,
+                                partial_bank_ref.main_notes(0),
+                                partial_bank_ref.main_notes(1),
+                            );
+                            pitch_hub_ref.mirror_channel0(crate::dsp::pitch_hub::PitchSource::Notes);
+                        }
+                    } else {
+                        pitch_hub_ref.update_notes(
+                            crate::dsp::pitch_hub::PitchSource::Notes,
+                            ch,
+                            partial_bank_ref.main_notes(ch),
+                            &[],
+                        );
+                    }
+                }
                 // Overlay: one item per main hop for the selected source only: note frames in
                 // the Notes view (`overlay_notes_view`, read once per block like the gate),
                 // partial frames otherwise. A full ring drops the item; the audio thread never
@@ -1472,8 +1541,42 @@ impl Pipeline {
                     };
                     let _ = overlay_pub_ref.publish(overlay_tx_ref, overlay_notes_view, &meta, src, src_notes);
                 }
-                sc_hop_idx[ch] += 1;
             }
+
+            // Pitch hub, Sidechain notes source (independent of the main gate: only the sidechain
+            // note layer has to run). The sidechain frames are indexed by this channel's hop.
+            // Linked adds channel 1's frame of the same hop; in Mono both channels hold the
+            // mid's frame, so nothing is added there (no double credit).
+            if hub_req.sc_notes {
+                let idx = sc_hop_idx[ch];
+                if linked_stereo {
+                    if ch == 0 {
+                        let extra: &[crate::dsp::note_tracker::Note] =
+                            if tracker_cfg_ref.sc_mode == crate::dsp::partial_tracker::ScTrackMode::Stereo {
+                                partial_bank_ref.sc_notes_frame(idx, 1)
+                            } else {
+                                &[]
+                            };
+                        pitch_hub_ref.update_notes(
+                            crate::dsp::pitch_hub::PitchSource::SidechainNotes,
+                            0,
+                            partial_bank_ref.sc_notes_frame(idx, 0),
+                            extra,
+                        );
+                        pitch_hub_ref.mirror_channel0(crate::dsp::pitch_hub::PitchSource::SidechainNotes);
+                    }
+                } else {
+                    pitch_hub_ref.update_notes(
+                        crate::dsp::pitch_hub::PitchSource::SidechainNotes,
+                        ch,
+                        partial_bank_ref.sc_notes_frame(idx, ch),
+                        &[],
+                    );
+                }
+            }
+            sc_hop_idx[ch] += 1;
+
+            hop_ctx.pitch = Some(&*pitch_hub_ref);
 
             // Run all modules through the fx_matrix slot chain.
             fx_matrix.process_hop(
@@ -1642,6 +1745,16 @@ impl Pipeline {
     #[inline]
     pub fn note_off(&mut self, note: u8) {
         crate::dsp::midi::apply_note_off(note, &mut self.held_notes, &mut self.held_pitch_classes);
+    }
+
+    /// The pitch hub (read-only), for tests.
+    pub fn pitch_hub(&self) -> &crate::dsp::pitch_hub::PitchHub {
+        &self.pitch_hub
+    }
+
+    /// The tracker bank (read-only), for tests.
+    pub fn partial_bank(&self) -> &crate::dsp::partial_tracker::PartialTrackerBank {
+        &self.partial_bank
     }
 
     /// Read-only access to the current held-notes snapshot — used by tests.

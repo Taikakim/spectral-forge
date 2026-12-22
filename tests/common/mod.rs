@@ -360,3 +360,5 @@ pub fn voice(
     }
     out
 }
+
+pub mod pipeline_rig;

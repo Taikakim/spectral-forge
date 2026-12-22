@@ -156,6 +156,9 @@ pub struct ModuleContext<'block> {
     /// Notes of the sidechain input for the same hop; `Some` (empty unless sidechain tracking
     /// runs) while the notes gate is open, `None` otherwise.
     pub sc_notes: Option<&'block [crate::dsp::note_tracker::Note]>,
+    /// The pitch hub: chord targets for Chordification, one per source and channel
+    /// (`PitchHub::target`). `Some` in the pipeline; `None` where no hub runs (unit tests, probes).
+    pub pitch: Option<&'block crate::dsp::pitch_hub::PitchHub>,
 }
 
 impl<'block> ModuleContext<'block> {
@@ -185,6 +188,7 @@ impl<'block> ModuleContext<'block> {
             sc_partials: None,
             notes: None,
             sc_notes: None,
+            pitch: None,
         }
     }
 }

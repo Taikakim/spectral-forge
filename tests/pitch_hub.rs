@@ -1,9 +1,11 @@
 //! Pitch hub core: chord targets from Spectrum, Notes, Sidechain notes and MIDI.
 
+use spectral_forge::dsp::modules::harmony::HarmonyMode;
+use spectral_forge::dsp::modules::ModuleType;
 use spectral_forge::dsp::note_tracker::Note;
 use spectral_forge::dsp::partial_tracker::PartialState;
 use spectral_forge::dsp::pitch_hub::{
-    hop_dt, ChordSnap, ChordTarget, HubRequests, PitchHub, PitchSource, CHORD_HOLD_S,
+    hop_dt, hub_requests, ChordSnap, ChordTarget, HubRequests, PitchHub, PitchSource, CHORD_HOLD_S,
 };
 
 const SR: f32 = 48_000.0;
@@ -324,4 +326,80 @@ fn octave_doubling_counts_once() {
         hop_notes(&mut b, &doubled, &[]);
         assert_eq!(a.target(PitchSource::Notes, 0), b.target(PitchSource::Notes, 0), "hop {i}");
     }
+}
+
+fn harmony_slots(
+    on: &[(usize, PitchSource, ChordSnap)],
+) -> ([ModuleType; 9], [HarmonyMode; 9], [PitchSource; 9], [ChordSnap; 9]) {
+    let mut types = [ModuleType::Empty; 9];
+    types[8] = ModuleType::Master;
+    let modes = [HarmonyMode::Chordification; 9];
+    let mut sources = [PitchSource::Spectrum; 9];
+    let mut snaps = [ChordSnap::ByBin; 9];
+    for &(s, src, snap) in on {
+        types[s] = ModuleType::Harmony;
+        sources[s] = src;
+        snaps[s] = snap;
+    }
+    (types, modes, sources, snaps)
+}
+
+#[test]
+fn defaults_request_only_spectrum() {
+    let (t, m, s, c) = harmony_slots(&[(0, PitchSource::Spectrum, ChordSnap::ByBin)]);
+    assert_eq!(hub_requests(&t, &m, &s, &c), HubRequests { spectrum: true, ..Default::default() });
+    // No Harmony slot at all: nothing is requested.
+    let (t, m, s, c) = harmony_slots(&[]);
+    assert_eq!(hub_requests(&t, &m, &s, &c), HubRequests::default());
+}
+
+#[test]
+fn hub_requests_union_of_two_slots() {
+    // [RF 5] Slot 0 on MIDI, slot 2 on Notes with By note: the union.
+    let (t, m, s, c) = harmony_slots(&[
+        (0, PitchSource::Midi, ChordSnap::ByBin),
+        (2, PitchSource::Notes, ChordSnap::ByNote),
+    ]);
+    let r = hub_requests(&t, &m, &s, &c);
+    assert_eq!(
+        r,
+        HubRequests { spectrum: false, notes: true, sc_notes: false, midi: true, main_notes_for_by_note: true }
+    );
+    assert!(r.needs_main_notes());
+    // A sidechain slot adds only the sidechain source.
+    let (t, m, s, c) = harmony_slots(&[(1, PitchSource::SidechainNotes, ChordSnap::ByBin)]);
+    assert_eq!(hub_requests(&t, &m, &s, &c), HubRequests { sc_notes: true, ..Default::default() });
+    // By note on the Spectrum source needs the main notes but no Notes chord.
+    let (t, m, s, c) = harmony_slots(&[(1, PitchSource::Spectrum, ChordSnap::ByNote)]);
+    let r = hub_requests(&t, &m, &s, &c);
+    assert!(r.spectrum && !r.notes && r.main_notes_for_by_note && r.needs_main_notes());
+}
+
+#[test]
+fn non_chordification_harmony_requests_nothing() {
+    let (t, mut m, s, c) = harmony_slots(&[(0, PitchSource::Notes, ChordSnap::ByNote)]);
+    for mode in [HarmonyMode::Undertone, HarmonyMode::Companding, HarmonyMode::Shuffler, HarmonyMode::Lifter] {
+        m[0] = mode;
+        assert_eq!(hub_requests(&t, &m, &s, &c), HubRequests::default(), "{mode:?}");
+    }
+    // A non-Harmony slot carrying stale settings asks for nothing either.
+    let (mut t, m, s, c) = harmony_slots(&[(0, PitchSource::Midi, ChordSnap::ByNote)]);
+    t[0] = ModuleType::Dynamics;
+    assert_eq!(hub_requests(&t, &m, &s, &c), HubRequests::default());
+}
+
+#[test]
+fn mirror_channel0_copies_only_requested_note_sources() {
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    for _ in 0..80 {
+        hop_notes(&mut h, &chord, &[]);
+    }
+    let t0 = h.target(PitchSource::Notes, 0).expect("target");
+    assert_eq!(h.target(PitchSource::Notes, 1), None);
+    h.mirror_channel0(PitchSource::Notes);
+    assert_eq!(h.target(PitchSource::Notes, 1), Some(t0));
+    // Not requested: nothing is copied for the sidechain source.
+    h.mirror_channel0(PitchSource::SidechainNotes);
+    assert_eq!(h.target(PitchSource::SidechainNotes, 1), None);
 }

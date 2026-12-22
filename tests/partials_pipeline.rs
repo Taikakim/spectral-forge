@@ -19,6 +19,15 @@ use spectral_forge::dsp::{
     pipeline::MAX_NUM_BINS,
 };
 use spectral_forge::dsp::note_tracker::{Note, NoteConfig};
+use spectral_forge::dsp::pitch_hub::HubRequests;
+
+const NONE: HubRequests = HubRequests {
+    spectrum: false,
+    notes: false,
+    sc_notes: false,
+    midi: false,
+    main_notes_for_by_note: false,
+};
 use spectral_forge::params::{FxChannelTarget, StereoLink};
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -45,14 +54,14 @@ fn gate_off_when_no_slot_needs_and_overlay_hidden() {
         ModuleType::Punch, ModuleType::Master,
     ] {
         assert!(!module_spec(ty).needs_partials, "{ty:?} must not declare needs_partials yet");
-        assert!(!partials_gate(&types_with(ty), false), "gate on for {ty:?}");
+        assert!(!partials_gate(&types_with(ty), false, NONE), "gate on for {ty:?}");
     }
 }
 
 #[test]
 fn gate_on_with_overlay() {
-    assert!(partials_gate(&types_with(ModuleType::Empty), true));
-    assert!(partials_gate(&types_with(ModuleType::Dynamics), true));
+    assert!(partials_gate(&types_with(ModuleType::Empty), true, NONE));
+    assert!(partials_gate(&types_with(ModuleType::Dynamics), true, NONE));
 }
 
 // ── bank ────────────────────────────────────────────────────────────────────
@@ -234,16 +243,16 @@ fn bank_epoch_changes_only_on_resets() {
 fn sc_gate_follows_overlay_source_not_main_gate() {
     let empty = types_with(ModuleType::Empty);
     // Overlay open on a main source: main gate on, sidechain trackers off.
-    assert!(partials_gate(&empty, true));
-    assert!(!sc_partials_gate(&empty, true, false, true));
+    assert!(partials_gate(&empty, true, NONE));
+    assert!(!sc_partials_gate(&empty, true, false, true, NONE));
     // Overlay open on a sidechain source with aux present: on.
-    assert!(sc_partials_gate(&empty, true, true, true));
+    assert!(sc_partials_gate(&empty, true, true, true, NONE));
     // No aux input: off. Overlay closed: off.
-    assert!(!sc_partials_gate(&empty, true, true, false));
-    assert!(!sc_partials_gate(&empty, false, true, true));
+    assert!(!sc_partials_gate(&empty, true, true, false, NONE));
+    assert!(!sc_partials_gate(&empty, false, true, true, NONE));
     for ty in [ModuleType::Dynamics, ModuleType::Freeze, ModuleType::Harmonic] {
         assert_eq!(
-            sc_partials_gate(&types_with(ty), false, false, true),
+            sc_partials_gate(&types_with(ty), false, false, true, NONE),
             module_spec(ty).needs_partials,
         );
     }
@@ -393,8 +402,8 @@ fn notes_gate_truth_table() {
     // passes `overlay_active && view == Notes`.
     for ty in ALL_TYPES {
         let t = types_with(ty);
-        assert_eq!(notes_gate(&t, false), module_spec(ty).needs_notes, "{ty:?}");
-        assert!(notes_gate(&t, true), "overlay Notes view opens the gate for {ty:?}");
+        assert_eq!(notes_gate(&t, false, NONE), module_spec(ty).needs_notes, "{ty:?}");
+        assert!(notes_gate(&t, true, NONE), "overlay Notes view opens the gate for {ty:?}");
     }
     // (overlay_active, view == Notes) -> (partials gate, notes gate). The Notes view needs the
     // overlay, so (false, true) cannot occur; the Partials view runs the partials only.
@@ -404,8 +413,8 @@ fn notes_gate_truth_table() {
         (true, false, true, false),
         (true, true, true, true),
     ] {
-        assert_eq!(partials_gate(&empty, overlay_active), partials);
-        assert_eq!(notes_gate(&empty, notes_view), notes);
+        assert_eq!(partials_gate(&empty, overlay_active, NONE), partials);
+        assert_eq!(notes_gate(&empty, notes_view, NONE), notes);
     }
 }
 
@@ -420,11 +429,11 @@ fn needs_notes_implies_the_partial_gates() {
                 if notes_view && !overlay_active {
                     continue;
                 }
-                if notes_gate(&t, notes_view) {
-                    assert!(partials_gate(&t, overlay_active || module_spec(ty).needs_notes));
+                if notes_gate(&t, notes_view, NONE) {
+                    assert!(partials_gate(&t, overlay_active || module_spec(ty).needs_notes, NONE));
                     if module_spec(ty).needs_notes {
-                        assert!(partials_gate(&t, false), "{ty:?}");
-                        assert!(sc_partials_gate(&t, false, false, true), "{ty:?}");
+                        assert!(partials_gate(&t, false, NONE), "{ty:?}");
+                        assert!(sc_partials_gate(&t, false, false, true, NONE), "{ty:?}");
                     }
                 }
             }
@@ -756,4 +765,33 @@ fn note_frame_absent_members_use_the_sentinel() {
     let many = vec![note; 40];
     fill_overlay_note_frame(&mut out, 6, 48_000.0, 2048, &many, &partials);
     assert_eq!(out.count as usize, spectral_forge::dsp::note_tracker::MAX_NOTES);
+}
+
+// ── pitch hub requests open the gates ──────────────────────────────────────
+
+#[test]
+fn hub_requests_open_the_gates() {
+    let empty = types_with(ModuleType::Empty);
+    let by_note = HubRequests { main_notes_for_by_note: true, ..NONE };
+    let notes = HubRequests { notes: true, ..NONE };
+    let sc = HubRequests { sc_notes: true, ..NONE };
+    let others = [HubRequests { spectrum: true, ..NONE }, HubRequests { midi: true, ..NONE }];
+    // Main notes (Notes source or By note) open the note layer and the partials under it.
+    for req in [notes, by_note] {
+        assert!(notes_gate(&empty, false, req));
+        assert!(partials_gate(&empty, false, req));
+        // ... but not the sidechain trackers.
+        assert!(!sc_partials_gate(&empty, false, false, true, req));
+    }
+    // Sidechain notes open the sidechain trackers, only with an aux input, and not the main layer.
+    assert!(sc_partials_gate(&empty, false, false, true, sc));
+    assert!(!sc_partials_gate(&empty, false, false, false, sc), "no aux, no tracker");
+    assert!(!notes_gate(&empty, false, sc));
+    assert!(!partials_gate(&empty, false, sc));
+    // Spectrum and MIDI need no tracker at all.
+    for req in others {
+        assert!(!notes_gate(&empty, false, req));
+        assert!(!partials_gate(&empty, false, req));
+        assert!(!sc_partials_gate(&empty, false, false, true, req));
+    }
 }

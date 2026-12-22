@@ -17,13 +17,16 @@ use crate::dsp::note_tracker::{Note, NoteConfig, NoteTracker, ScNoteRing};
 use super::tracker::PartialTracker;
 use super::types::{Partial, ScTrackMode, TrackerConfig};
 use crate::dsp::modules::{module_spec, ModuleType};
+use crate::dsp::pitch_hub::HubRequests;
 use crate::dsp::pipeline::MAX_NUM_BINS;
 
 /// True when the main-input tracker must run this block: any slot's spec asks for
 /// partials or notes (`needs_notes` implies `needs_partials`), or the (dev) overlay is visible
-/// (in either view: the Notes view is built from the partials).
-pub fn partials_gate(slot_types: &[ModuleType; 9], overlay_active: bool) -> bool {
+/// (in either view: the Notes view is built from the partials), or the pitch hub needs the main
+/// notes (`req`).
+pub fn partials_gate(slot_types: &[ModuleType; 9], overlay_active: bool, req: HubRequests) -> bool {
     overlay_active
+        || req.needs_main_notes()
         || slot_types.iter().any(|&ty| {
             let spec = module_spec(ty);
             spec.needs_partials || spec.needs_notes
@@ -32,23 +35,26 @@ pub fn partials_gate(slot_types: &[ModuleType; 9], overlay_active: bool) -> bool
 
 /// True when the note layer must run this block: any slot's spec asks for notes, or the overlay
 /// is visible AND shows the Notes view (the caller passes `overlay_active && view == Notes`
-/// as `overlay_notes_view`). Whenever this is true, `partials_gate` is true as well.
-pub fn notes_gate(slot_types: &[ModuleType; 9], overlay_notes_view: bool) -> bool {
-    overlay_notes_view || slot_types.iter().any(|&ty| module_spec(ty).needs_notes)
+/// as `overlay_notes_view`), or the pitch hub needs the main notes (`req`). Whenever this is true,
+/// `partials_gate` is true as well.
+pub fn notes_gate(slot_types: &[ModuleType; 9], overlay_notes_view: bool, req: HubRequests) -> bool {
+    overlay_notes_view || req.needs_main_notes() || slot_types.iter().any(|&ty| module_spec(ty).needs_notes)
 }
 
 /// True when the sidechain trackers must run this block (spec §6.1): an aux input is
 /// present AND either the open overlay shows a sidechain source or some slot's spec asks
 /// for partials or notes (`needs_partials` / `needs_notes` are the slot-side proxy for "needs
-/// sidechain partials").
+/// sidechain partials"), or the pitch hub reads sidechain notes (`req.sc_notes`).
 pub fn sc_partials_gate(
     slot_types: &[ModuleType; 9],
     overlay_active: bool,
     overlay_shows_sidechain: bool,
     has_aux: bool,
+    req: HubRequests,
 ) -> bool {
     has_aux
-        && ((overlay_active && overlay_shows_sidechain)
+        && (req.sc_notes
+            || (overlay_active && overlay_shows_sidechain)
             || slot_types.iter().any(|&ty| {
                 let spec = module_spec(ty);
                 spec.needs_partials || spec.needs_notes

@@ -9,7 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::dsp::modules::harmony::HarmonyMode;
 use crate::dsp::modules::harmony_helpers::{best_chord_template, CHORD_TEMPLATES_24};
+use crate::dsp::modules::ModuleType;
 use crate::dsp::note_tracker::harmony::{rank_chords, ChordStabilizer, CHORD_MIN_STRENGTH};
 use crate::dsp::note_tracker::memory::{evidence_weight, NoteMemory};
 use crate::dsp::note_tracker::Note;
@@ -70,6 +72,33 @@ impl HubRequests {
     pub fn needs_main_notes(&self) -> bool {
         self.notes || self.main_notes_for_by_note
     }
+}
+
+/// The sources this block needs, from the per-slot snapshots. Only Harmony slots in Chordification
+/// count: a slot asks for the source it selected, and a By note slot also asks for the main notes
+/// it moves. Anything else asks for nothing, so with no such slot no tracker or chord work runs.
+pub fn hub_requests(
+    slot_types: &[ModuleType; 9],
+    harmony_modes: &[HarmonyMode; 9],
+    sources: &[PitchSource; 9],
+    snaps: &[ChordSnap; 9],
+) -> HubRequests {
+    let mut r = HubRequests::default();
+    for s in 0..9 {
+        if slot_types[s] != ModuleType::Harmony || harmony_modes[s] != HarmonyMode::Chordification {
+            continue;
+        }
+        match sources[s] {
+            PitchSource::Spectrum => r.spectrum = true,
+            PitchSource::Notes => r.notes = true,
+            PitchSource::SidechainNotes => r.sc_notes = true,
+            PitchSource::Midi => r.midi = true,
+        }
+        if snaps[s] == ChordSnap::ByNote {
+            r.main_notes_for_by_note = true;
+        }
+    }
+    r
 }
 
 /// Seconds per hop: `fft_size / 4 / sample_rate` (0.0 for an unusable rate or size).
@@ -192,20 +221,21 @@ impl PitchHub {
     /// its state is cleared, so requesting it again starts from nothing (no stale chord from
     /// before the gap).
     pub fn begin_block(&mut self, req: HubRequests) {
-        if !req.spectrum {
+        // Only a source that was requested last block can hold state.
+        if self.req.spectrum && !req.spectrum {
             self.spectrum = [None; CHANNELS];
         }
-        if !req.notes {
+        if self.req.notes && !req.notes {
             for c in self.notes.iter_mut() {
                 c.clear();
             }
         }
-        if !req.sc_notes {
+        if self.req.sc_notes && !req.sc_notes {
             for c in self.sc_notes.iter_mut() {
                 c.clear();
             }
         }
-        if !req.midi {
+        if self.req.midi && !req.midi {
             self.midi = None;
         }
         self.req = req;
@@ -240,6 +270,17 @@ impl PitchHub {
         if let Some(c) = chords.get_mut(ch) {
             c.update(self.dt, notes, extra);
         }
+    }
+
+    /// Linked stereo: channel 1 takes channel 0's Notes / Sidechain target (its own accumulator is
+    /// not fed). No-op for Spectrum and MIDI, whose channels are independent or shared already.
+    pub fn mirror_channel0(&mut self, src: PitchSource) {
+        let chords = match src {
+            PitchSource::Notes if self.req.notes => &mut self.notes,
+            PitchSource::SidechainNotes if self.req.sc_notes => &mut self.sc_notes,
+            _ => return,
+        };
+        chords[1].target = chords[0].target;
     }
 
     /// MIDI source: the held keys are the chord, with no recognition, dwell or hold.

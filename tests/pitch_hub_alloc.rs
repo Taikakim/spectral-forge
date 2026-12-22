@@ -2,9 +2,12 @@
 //! arrangement as `note_tracker_alloc.rs`: debug builds run inside `assert_no_alloc`, release
 //! builds install a counting allocator here.
 
+mod common;
+
+use common::pipeline_rig::{process_block_with, rig, tone, B2, BLOCK, D3, G2};
 use spectral_forge::dsp::note_tracker::{rank_chords, ChordStabilizer, Note};
 use spectral_forge::dsp::partial_tracker::PartialState;
-use spectral_forge::dsp::pitch_hub::{HubRequests, PitchHub, PitchSource};
+use spectral_forge::dsp::pitch_hub::{ChordSnap, HubRequests, PitchHub, PitchSource};
 
 #[cfg(not(debug_assertions))]
 mod counting {
@@ -130,4 +133,56 @@ fn rank_chords_and_stabilizer_never_allocate() {
     });
     assert!(shown > 0);
     assert_eq!(allocs, 0, "rank_chords / stabilizer allocated {allocs} times");
+}
+
+/// The whole pipeline with every pitch source and By note active, main and sidechain input, MIDI
+/// keys held: the audio-thread call never allocates (the note layers, the hub and the module
+/// context included). Block buffers are built outside the guarded call.
+#[test]
+fn pipeline_with_every_source_never_allocates() {
+    // Pipeline is large; keep it off the default test stack.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let mut r = rig(&[
+                (0, PitchSource::Spectrum, ChordSnap::ByBin),
+                (1, PitchSource::Notes, ChordSnap::ByNote),
+                (2, PitchSource::SidechainNotes, ChordSnap::ByBin),
+                (3, PitchSource::Midi, ChordSnap::ByNote),
+            ]);
+            for k in [43u8, 47, 50] {
+                r.pipeline.note_on(k);
+            }
+            let mut allocs = 0usize;
+            let mut targets = 0usize;
+            // A first stretch outside the guard absorbs one-off lazy initialisation.
+            for b in 0..600usize {
+                let x = tone(&[G2, B2, D3], b * BLOCK, BLOCK);
+                let mut main = [x.clone(), x.clone()];
+                let quiet: Vec<f32> = x.iter().map(|v| v * 0.25).collect();
+                let mut aux = [quiet.clone(), quiet];
+                if b < 20 {
+                    process_block_with(&mut r, &mut main, Some(&mut aux), |run| run());
+                } else {
+                    // Toggle the sidechain input now and then so the gate edges run too.
+                    let with_aux = b % 150 < 100;
+                    let guard = |run: &mut dyn FnMut()| allocs += allocs_in(|| run());
+                    if with_aux {
+                        process_block_with(&mut r, &mut main, Some(&mut aux), guard);
+                    } else {
+                        process_block_with(&mut r, &mut main, None, guard);
+                    }
+                }
+                for s in [PitchSource::Spectrum, PitchSource::Notes, PitchSource::SidechainNotes, PitchSource::Midi] {
+                    if r.pipeline.pitch_hub().target(s, 0).is_some() {
+                        targets += 1;
+                    }
+                }
+            }
+            assert!(targets > 0, "the hub never produced a target; the test did not exercise it");
+            assert_eq!(allocs, 0, "Pipeline::process allocated {allocs} times");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

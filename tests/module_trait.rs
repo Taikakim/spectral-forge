@@ -842,6 +842,7 @@ fn life_non_newtonian_limits_fast_transients() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     module.process(
@@ -927,6 +928,7 @@ fn life_stiction_holds_quiet_bins_then_releases() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     module.process(
@@ -998,6 +1000,7 @@ fn life_yield_clamps_above_threshold_passthrough_below() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     module.process(
@@ -1066,6 +1069,7 @@ fn life_capillary_wicks_sustained_energy_upward() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     // Run 99 warm-up hops (reset only the source/target bins each time so the
@@ -1151,6 +1155,7 @@ fn life_sandpaper_emits_sparks_to_higher_bins() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     module.process(
@@ -1225,6 +1230,7 @@ fn life_brownian_drifts_with_temperature() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     let mut bins = bins_template.clone();
@@ -1298,6 +1304,7 @@ fn life_set_mode_persists_across_calls() {
         sc_partials:         None,
         notes:               None,
         sc_notes:               None,
+        pitch:               None,
     };
 
     module.process(
@@ -1398,6 +1405,7 @@ fn life_all_modes_finite_and_bounded() {
             sc_partials:         None,
             notes:               None,
             sc_notes:               None,
+            pitch:               None,
         };
 
         // bins accumulate across 200 hops within a channel — exercises stateful kernels.
