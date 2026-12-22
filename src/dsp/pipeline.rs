@@ -685,6 +685,7 @@ impl Pipeline {
         );
         // Hub: clears the sources not requested this block, takes this block's held MIDI keys.
         self.pitch_hub.begin_block(hub_req);
+        self.pitch_hub.set_linked(params.stereo_link.value() == StereoLink::Linked);
         self.pitch_hub.update_midi(&self.held_notes);
 
         // ── Process single stereo sidechain input ──

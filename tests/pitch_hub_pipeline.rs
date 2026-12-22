@@ -120,7 +120,7 @@ fn midi_waits_for_a_held_key_then_follows_it() {
 
 #[test]
 fn switching_source_drops_the_old_chord() {
-    // [RF 1] Notes -> MIDI -> Spectrum: the old source's state does not survive the switch.
+    // [RF 1] Notes -> MIDI -> Spectrum -> Notes: the old source's state does not survive a switch.
     let mut r = rig(&[(0, PitchSource::Notes, ChordSnap::ByBin)]);
     let b = play_until_target(&mut r, 0, 400, false, PitchSource::Notes);
     assert!(has_target(&r, PitchSource::Notes, 0));
@@ -128,9 +128,17 @@ fn switching_source_drops_the_old_chord() {
     play_chord(&mut r, b, 2, false);
     assert!(r.pipeline.pitch_hub().target(PitchSource::Notes, 0).is_none(), "stale Notes chord");
     assert!(r.pipeline.pitch_hub().target(PitchSource::Midi, 0).is_none(), "no key held yet");
-    // Back to Notes: it starts from nothing (the dwell has to elapse again), not from the old chord.
+    // Spectrum: its own target from the chromagram, still nothing from the sources left behind.
+    r.params.slot_pitch_source.lock()[0] = PitchSource::Spectrum;
+    play_chord(&mut r, b + 2, 2, false);
+    assert!(has_target(&r, PitchSource::Spectrum, 0), "Spectrum has its own target");
+    assert!(r.pipeline.pitch_hub().target(PitchSource::Notes, 0).is_none(), "stale Notes chord after Spectrum");
+    assert!(r.pipeline.pitch_hub().target(PitchSource::Midi, 0).is_none(), "stale MIDI chord after Spectrum");
+    // And away from Spectrum again: its target is dropped, Notes starts from nothing (the dwell has
+    // to elapse again), not from the old chord.
     r.params.slot_pitch_source.lock()[0] = PitchSource::Notes;
-    play_chord(&mut r, b + 2, 3, false);
+    play_chord(&mut r, b + 4, 3, false);
+    assert!(r.pipeline.pitch_hub().target(PitchSource::Spectrum, 0).is_none(), "stale Spectrum target");
     assert!(r.pipeline.pitch_hub().target(PitchSource::Notes, 0).is_none(), "restarts clean");
 }
 
@@ -165,14 +173,30 @@ fn reset_clears_the_hub() {
 
 #[test]
 fn fft_size_change_resets_hub() {
-    // [RF 4] The rebuilt pipeline at another FFT size starts with an empty hub.
-    let mut r = rig(&[(0, PitchSource::Notes, ChordSnap::ByBin)]);
-    play_until_target(&mut r, 0, 400, false, PitchSource::Notes);
-    assert!(has_target(&r, PitchSource::Notes, 0));
-    let mut types = [ModuleType::Empty; 9];
-    types[0] = ModuleType::Harmony;
-    types[8] = ModuleType::Master;
-    let p = Pipeline::new(SR, 2, 4096, &types, 1.0);
-    assert!(p.pitch_hub().target(PitchSource::Notes, 0).is_none());
-    assert_eq!(p.fft_size(), 4096);
+    // [RF 4] The plugin applies an FFT size change only in `initialize()`, which builds a fresh
+    // `Pipeline` (`Pipeline::reset` keeps the size). So the real path is: drop the running
+    // pipeline, build a new one at the new size. The hub of the new pipeline starts empty and then
+    // works at the new hop time. Run on a big stack: two pipelines are alive at once.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let mut r = rig(&[(0, PitchSource::Notes, ChordSnap::ByBin)]);
+            play_until_target(&mut r, 0, 400, false, PitchSource::Notes);
+            assert!(has_target(&r, PitchSource::Notes, 0));
+            let mut types = [ModuleType::Empty; 9];
+            types[0] = ModuleType::Harmony;
+            types[8] = ModuleType::Master;
+            // Same assignment as lib.rs `initialize()`.
+            r.pipeline = Pipeline::new(SR, 2, 4096, &types, 1.0);
+            assert_eq!(r.pipeline.fft_size(), 4096);
+            assert!(!has_target(&r, PitchSource::Notes, 0), "stale Notes target after the FFT change");
+            assert!(!has_target(&r, PitchSource::Notes, 1));
+            assert!(r.pipeline.pitch_hub().hold_elapsed_s(PitchSource::Notes, 0).is_none());
+            // It is the same hub plumbing at the new size: a target appears again, from nothing.
+            play_until_target(&mut r, 0, 600, false, PitchSource::Notes);
+            assert!(has_target(&r, PitchSource::Notes, 0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

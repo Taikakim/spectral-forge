@@ -403,3 +403,44 @@ fn mirror_channel0_copies_only_requested_note_sources() {
     h.mirror_channel0(PitchSource::SidechainNotes);
     assert_eq!(h.target(PitchSource::SidechainNotes, 1), None);
 }
+
+#[test]
+fn leaving_linked_clears_channel1_chord() {
+    // Linked: channel 1 only mirrors channel 0's target; its own stabiliser is never fed. After
+    // switching to Independent / Mid-Side with the source still requested, channel 1 must not keep
+    // channel 0's last chord (it would hold it for up to a second).
+    let mut h = hub();
+    let chord = [note(C3, PartialState::Active), note(E3, PartialState::Active), note(G3, PartialState::Active)];
+    let req = HubRequests { notes: true, sc_notes: true, ..Default::default() };
+    h.set_linked(true);
+    for _ in 0..(0.8 / dt()) as usize {
+        h.begin_block(req);
+        h.update_notes(PitchSource::Notes, 0, &chord, &[]);
+        h.update_notes(PitchSource::SidechainNotes, 0, &chord, &[]);
+        h.mirror_channel0(PitchSource::Notes);
+        h.mirror_channel0(PitchSource::SidechainNotes);
+    }
+    for s in [PitchSource::Notes, PitchSource::SidechainNotes] {
+        assert!(h.target(s, 0).is_some(), "{s:?} ch0 target");
+        assert_eq!(h.target(s, 1), h.target(s, 0), "{s:?} ch1 mirrors ch0 while Linked");
+    }
+    // Still Linked next block: nothing is cleared.
+    h.begin_block(req);
+    h.set_linked(true);
+    assert!(h.target(PitchSource::Notes, 1).is_some());
+    // The first non-Linked block drops channel 1's mirrored chord; channel 0 is untouched.
+    h.begin_block(req);
+    h.set_linked(false);
+    for s in [PitchSource::Notes, PitchSource::SidechainNotes] {
+        assert_eq!(h.target(s, 1), None, "{s:?} ch1 stale after leaving Linked");
+        assert!(h.target(s, 0).is_some(), "{s:?} ch0 must survive");
+        assert_eq!(h.hold_elapsed_s(s, 1), None);
+    }
+    // Independent from here: channel 1 builds its own chord from its own notes, from nothing.
+    for _ in 0..5 {
+        h.begin_block(req);
+        h.set_linked(false);
+        h.update_notes(PitchSource::Notes, 1, &chord, &[]);
+    }
+    assert_eq!(h.target(PitchSource::Notes, 1), None, "restarts clean, the dwell has to elapse again");
+}

@@ -184,6 +184,8 @@ pub struct PitchHub {
     notes: [NoteChord; CHANNELS],
     sc_notes: [NoteChord; CHANNELS],
     midi: Option<ChordTarget>,
+    /// Stereo link of the previous block: Linked mirrors channel 0's chord into channel 1.
+    linked: bool,
 }
 
 impl Default for PitchHub {
@@ -201,6 +203,7 @@ impl PitchHub {
             notes: Default::default(),
             sc_notes: Default::default(),
             midi: None,
+            linked: false,
         };
         h.reset(48_000.0, 2048);
         h
@@ -215,6 +218,20 @@ impl PitchHub {
             c.clear();
         }
         self.midi = None;
+        self.linked = false;
+    }
+
+    /// Tell the hub whether this block runs Linked stereo (call after `begin_block`). In Linked
+    /// mode channel 1's note chords only mirror channel 0's target and its own accumulator is never
+    /// fed, so when the link changes channel 1's Notes and Sidechain chord state is cleared: it
+    /// must neither keep channel 0's last chord after leaving Linked, nor carry its own stale
+    /// accumulator into Linked.
+    pub fn set_linked(&mut self, linked: bool) {
+        if linked != self.linked {
+            self.notes[1].clear();
+            self.sc_notes[1].clear();
+        }
+        self.linked = linked;
     }
 
     /// Start a block with the sources it needs. A source that is not requested is not updated and

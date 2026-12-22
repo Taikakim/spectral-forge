@@ -20,6 +20,7 @@ use spectral_forge::dsp::{
 };
 use spectral_forge::dsp::note_tracker::{Note, NoteConfig};
 use spectral_forge::dsp::pitch_hub::HubRequests;
+use spectral_forge::params::{FxChannelTarget, StereoLink};
 
 const NONE: HubRequests = HubRequests {
     spectrum: false,
@@ -28,7 +29,6 @@ const NONE: HubRequests = HubRequests {
     midi: false,
     main_notes_for_by_note: false,
 };
-use spectral_forge::params::{FxChannelTarget, StereoLink};
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
 
