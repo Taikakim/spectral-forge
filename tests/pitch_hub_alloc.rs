@@ -186,3 +186,93 @@ fn pipeline_with_every_source_never_allocates() {
         .join()
         .unwrap();
 }
+
+/// By note on its own: notes and partials in, bins moved, nothing allocated (scratch spectrum and
+/// accumulator tables are fixed-size, built in `new`). Both channels, PLPV cells present, a note
+/// coming and going, the target lost and regained.
+#[test]
+fn by_note_never_allocates() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::harmony::{HarmonyMode, HarmonyModule};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::dsp::partial_tracker::Partial;
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+    use std::cell::Cell;
+
+    const N: usize = 1025;
+    let bin_hz = 48_000.0 / 2048.0;
+    let partials: Vec<Partial> = (1..=12u32)
+        .map(|h| Partial {
+            id: h - 1,
+            freq_hz: 226.4 * h as f32,
+            amp: 0.1,
+            slope_hz_s: 0.0,
+            age: 20,
+            state: PartialState::Active,
+            noisiness: 0.0,
+            low_k: ((226.4 * (h as f32 - 0.5)) / bin_hz).ceil() as u32,
+            high_k: ((226.4 * (h as f32 + 0.5)) / bin_hz).floor() as u32,
+        })
+        .collect();
+    let mut members = [0u32; 32];
+    for (i, m) in members.iter_mut().take(12).enumerate() {
+        *m = i as u32 + 1;
+    }
+    let low = Note { id: 1, f0_hz: 226.4, level_db: -20.0, state: PartialState::Active, members, ..Note::EMPTY };
+    let mut members2 = [0u32; 32];
+    members2[0] = 2; // shares the partial of low's harmonic 2
+    let high = Note { id: 2, f0_hz: 452.8, level_db: -20.0, state: PartialState::Born, members: members2, ..Note::EMPTY };
+    let both = [high, low];
+    let one = [low];
+    let coasting = [Note { state: PartialState::Coasting, ..low }];
+
+    let mut held = [false; 128];
+    held[57] = true;
+    held[64] = true;
+    let mut hub = PitchHub::new();
+    hub.begin_block(HubRequests { midi: true, ..Default::default() });
+    hub.update_midi(&held);
+    let mut none = PitchHub::new();
+    none.begin_block(HubRequests { midi: true, ..Default::default() });
+    none.update_midi(&[false; 128]);
+
+    let mut m = HarmonyModule::new();
+    m.reset(48_000.0, 2048);
+    m.set_mode(HarmonyMode::Chordification);
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+    SpectralModule::set_chord_snap(&mut m, ChordSnap::ByNote);
+
+    let ones = vec![1.0f32; N];
+    let zeros = vec![0.0f32; N];
+    let curves: Vec<&[f32]> = vec![&ones, &zeros, &zeros, &ones, &zeros, &ones];
+    let cells: Vec<Cell<f32>> = (0..N).map(|_| Cell::new(0.0)).collect();
+    let template: Vec<Complex<f32>> = (0..N).map(|k| Complex::from_polar(0.5 + (k % 7) as f32, k as f32 * 0.3)).collect();
+    let mut bins = [template.clone(), template.clone()];
+    let mut sup = vec![0.0f32; N];
+
+    let mut changed = 0usize;
+    let allocs = allocs_in(|| {
+        for hop in 0..300usize {
+            let mut ctx = ModuleContext::new(48_000.0, 2048, N, 10.0, 100.0, 0.5, 0.0, false, false);
+            ctx.partials = Some(&partials);
+            ctx.notes = Some(match hop % 40 {
+                0..=19 => &both[..],
+                20..=29 => &one[..],
+                _ => &coasting[..],
+            });
+            ctx.pitch = Some(if hop % 90 < 70 { &hub } else { &none });
+            if hop % 2 == 0 {
+                ctx.unwrapped_phase = Some(&cells);
+            }
+            for (ch, b) in bins.iter_mut().enumerate() {
+                b.copy_from_slice(&template);
+                m.process(ch, StereoLink::Linked, FxChannelTarget::All, b, None, &curves, &mut sup, None, &ctx);
+                if b[..] != template[..] {
+                    changed += 1;
+                }
+            }
+        }
+    });
+    assert!(changed > 0, "the module never moved anything; the test did not exercise By note");
+    assert_eq!(allocs, 0, "By note allocated {allocs} times");
+}

@@ -898,3 +898,493 @@ fn amount_zero_clears_the_fade_state() {
     run(&mut m, 0, &mut b, &on, &ctx); // AMOUNT back up, still no target
     assert_eq!(bits(&b), bits(&bins0), "a stale chord faded in after AMOUNT came back");
 }
+
+// ── Chordification By note ───────────────────────────────────────────────────────────────────
+
+use spectral_forge::dsp::note_tracker::Note;
+use spectral_forge::dsp::partial_tracker::{Partial, PartialState};
+
+const SR: f32 = 48_000.0;
+const FFT: usize = 2048;
+const HOP: usize = FFT / 4;
+
+fn partial(id: u32, freq_hz: f32, low_k: u32, high_k: u32) -> Partial {
+    Partial {
+        id,
+        freq_hz,
+        amp: 0.1,
+        slope_hz_s: 0.0,
+        age: 20,
+        state: PartialState::Active,
+        noisiness: 0.0,
+        low_k,
+        high_k,
+    }
+}
+
+/// A note whose harmonic `h` (1-based) is the partial with `ids[h - 1]` (`None` = absent).
+fn note(id: u32, f0_hz: f32, state: PartialState, ids: &[Option<u32>]) -> Note {
+    let mut members = [0u32; 32];
+    for (i, m) in ids.iter().enumerate() {
+        members[i] = m.map_or(0, |p| p + 1);
+    }
+    Note { id, f0_hz, level_db: -20.0, confidence: 0.9, age: 50, state, members, ..Note::EMPTY }
+}
+
+fn by_note_module(src: PitchSource) -> HarmonyModule {
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, src);
+    SpectralModule::set_chord_snap(&mut m, ChordSnap::ByNote);
+    m
+}
+
+/// `f0` shifted by `cents`.
+fn detuned(f0: f32, cents: f32) -> f32 {
+    f0 * 2.0_f32.powf(cents / 1200.0)
+}
+
+/// Spectrum of a Hann-windowed tone of `nh` harmonics of `f0` (frame starting at sample `t0`),
+/// with the matching partials (Voronoi spans) and one Active note.
+fn harmonic_frame(f0: f32, nh: usize, t0: usize) -> (Vec<Complex<f32>>, Vec<Partial>, Note) {
+    use realfft::RealFftPlanner;
+    let w = |n: usize| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / FFT as f32).cos();
+    let mut frame = vec![0.0_f32; FFT];
+    for (n, o) in frame.iter_mut().enumerate() {
+        let t = (t0 + n) as f64;
+        let mut s = 0.0_f64;
+        for h in 1..=nh {
+            s += 0.2 * (2.0 * std::f64::consts::PI * (f0 as f64 * h as f64) * t / SR as f64).sin();
+        }
+        *o = s as f32 * w(n);
+    }
+    let mut spec = vec![Complex::new(0.0_f32, 0.0); FFT / 2 + 1];
+    RealFftPlanner::<f32>::new().plan_fft_forward(FFT).process(&mut frame, &mut spec).unwrap();
+    let mut partials = Vec::new();
+    let mut ids = Vec::new();
+    for h in 1..=nh {
+        let f = f0 * h as f32;
+        let lo_f = if h == 1 { 0.0 } else { f0 * (h as f32 - 0.5) };
+        let hi_f = f0 * (h as f32 + 0.5);
+        let low_k = ((lo_f / BIN_HZ).ceil() as u32).max(1);
+        let high_k = (hi_f / BIN_HZ).floor() as u32;
+        partials.push(partial(h as u32 - 1, f, low_k, high_k));
+        ids.push(Some(h as u32 - 1));
+    }
+    (spec, partials, note(7, f0, PartialState::Active, &ids))
+}
+
+/// Magnitude centroid (in bins) of `bins` around `centre_hz`, +- `half` bins.
+fn centroid(bins: &[Complex<f32>], centre_hz: f32, half: usize) -> f32 {
+    let c = (centre_hz / BIN_HZ).round() as usize;
+    let (mut num, mut den) = (0.0_f32, 0.0_f32);
+    for k in c - half..=c + half {
+        num += k as f32 * bins[k].norm();
+        den += bins[k].norm();
+    }
+    num / den
+}
+
+#[test]
+fn by_note_keeps_harmonic_ratios() {
+    let f0 = detuned(220.0, 50.0);
+    let (bins0, partials, n) = harmonic_frame(f0, 6, 0);
+    let notes = [n];
+    let hub = midi_hub(&[57]); // A only
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    let mut m = by_note_module(PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+    for h in 1..=6 {
+        let want = 220.0 * h as f32 / BIN_HZ;
+        let before = centroid(&bins0, f0 * h as f32, 4);
+        let after = centroid(&bins, 220.0 * h as f32, 4);
+        assert!(
+            (before - f0 * h as f32 / BIN_HZ).abs() < 0.2,
+            "harmonic {h}: the fixture itself is off ({before})"
+        );
+        assert!((after - want).abs() < 0.5, "harmonic {h}: centroid {after} bins, want {want}");
+    }
+}
+
+#[test]
+fn note_on_a_chord_tone_is_not_moved() {
+    let (bins0, partials, n) = harmonic_frame(220.0, 6, 0);
+    let notes = [n];
+    let hub = midi_hub(&[57]);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    let mut m = by_note_module(PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+    assert_eq!(bits(&bins), bits(&bins0));
+}
+
+#[test]
+fn coasting_note_is_not_moved() {
+    for state in [PartialState::Coasting, PartialState::Dying] {
+        let (bins0, partials, mut n) = harmonic_frame(detuned(220.0, 50.0), 6, 0);
+        n.state = state;
+        let notes = [n];
+        let hub = midi_hub(&[57]);
+        let mut ctx = ctx_default();
+        ctx.partials = Some(&partials);
+        ctx.notes = Some(&notes);
+        ctx.pitch = Some(&hub);
+        let mut m = by_note_module(PitchSource::Midi);
+        let mut bins = bins0.clone();
+        run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+        assert_eq!(bits(&bins), bits(&bins0), "{state:?}");
+    }
+}
+
+/// One partial of harmonic 10 of a note 40 cents flat of A3, a one-bin span at bin 100.
+/// r = 2^(40/1200) puts bin 100 at 102.337: bins 102 (0.663) and 103 (0.337).
+fn dest_fixture() -> (Vec<Complex<f32>>, [Partial; 1], [Note; 1], f32) {
+    let f0 = detuned(220.0, -40.0);
+    let partials = [partial(3, 100.0 * BIN_HZ, 100, 100)];
+    let mut ids = [None; 10];
+    ids[9] = Some(3);
+    let notes = [note(1, f0, PartialState::Active, &ids)];
+    let mut bins = vec![Complex::new(0.0_f32, 0.0); N];
+    bins[100] = Complex::new(1.0, 0.5);
+    bins[102] = Complex::new(0.3, -0.2);
+    bins[103] = Complex::new(-0.1, 0.4);
+    (bins, partials, notes, f0)
+}
+
+#[test]
+fn moved_energy_adds_at_destination() {
+    let (bins0, partials, notes, f0) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    let mut m = by_note_module(PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+
+    // The documented placement: the (-1)^k frame-centre alternation is taken out before the
+    // linear split and put back at the destination bin; the rotation is wrap(h * theta).
+    let r = 2.0_f32.powf(40.0 / 1200.0);
+    let theta = std::f32::consts::TAU * f0 * (r - 1.0) * HOP as f32 / SR;
+    let rot = Complex::from_polar(1.0, spectral_forge::dsp::plpv::principal_arg(10.0 * theta));
+    let x = 100.0 * r;
+    let frac = x - x.floor();
+    let moved = bins0[100] * rot;
+    let want102 = bins0[102] + moved * (1.0 - frac);       // 100 -> 102: same parity
+    let want103 = bins0[103] - moved * frac;               // 100 -> 103: opposite parity
+    assert_eq!(bins[100], Complex::new(0.0, 0.0), "mix 1: the source bin is emptied");
+    // (f0 and r come from f32 pow / log2 round trips: a few 1e-5 of slack.)
+    assert!((bins[102] - want102).norm() < 1e-4, "102: {:?} want {:?}", bins[102], want102);
+    assert!((bins[103] - want103).norm() < 1e-4, "103: {:?} want {:?}", bins[103], want103);
+
+    // MIX 0.25 keeps three quarters of the source.
+    let mut m = by_note_module(PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 0.25), &ctx);
+    assert!((bins[100] - bins0[100] * 0.75).norm() < 1e-6);
+    assert!((bins[102] - (bins0[102] + moved * (0.25 * (1.0 - frac)))).norm() < 1e-4);
+}
+
+#[test]
+fn shared_partial_moves_with_the_lower_note() {
+    // Octave partial shared by a low note (40 cents flat of A3) and a high note (30 cents sharp
+    // of A4): it belongs to the lower one whichever way round the notes arrive.
+    let partials = [
+        partial(0, 10.0 * BIN_HZ, 10, 10),   // low note only
+        partial(5, 40.0 * BIN_HZ, 40, 40),   // shared: low note's h2, high note's h1
+        partial(9, 80.0 * BIN_HZ, 80, 80),   // high note only
+    ];
+    let low = note(1, detuned(220.0, -40.0), PartialState::Active, &[Some(0), Some(5)]);
+    let high = note(2, detuned(440.0, 30.0), PartialState::Active, &[Some(5), Some(9)]);
+    let hub = midi_hub(&[57]);
+    for notes in [[low, high], [high, low]] {
+        let mut ctx = ctx_default();
+        ctx.partials = Some(&partials);
+        ctx.notes = Some(&notes);
+        ctx.pitch = Some(&hub);
+        let mut bins0 = vec![Complex::new(0.0_f32, 0.0); N];
+        bins0[40] = Complex::new(1.0, 0.0);
+        let mut m = by_note_module(PitchSource::Midi);
+        let mut bins = bins0.clone();
+        run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+        // Low note: +40 cents -> 40 * 1.0234 = 40.93, bins 40 (0.07) and 41 (0.93).
+        // High note would have gone -30 cents -> 39.3, bins 39 (0.7) and 40 (0.3).
+        assert_eq!(bins[39].norm(), 0.0, "moved by the higher note");
+        assert!(bins[41].norm() > 0.9, "not moved by the lower note: {:?}", bins[41]);
+    }
+}
+
+#[test]
+fn phase_accumulator_stays_wrapped() {
+    let (bins0, partials, notes, f0) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    let mut m = by_note_module(PitchSource::Midi);
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let r = 2.0_f64.powf(40.0 / 1200.0);
+    let step = std::f64::consts::TAU * f0 as f64 * (r - 1.0) * HOP as f64 / SR as f64;
+    let mut exact = 0.0_f64;
+    let mut last = 0.0_f32;
+    for hop in 0..10_000 {
+        let mut bins = bins0.clone();
+        run(&mut m, 0, &mut bins, &curves, &ctx);
+        let theta = m.note_phase(0, 1).expect("the note has an accumulator");
+        assert!(theta > -std::f32::consts::PI - 1e-6 && theta <= std::f32::consts::PI + 1e-6,
+            "hop {hop}: theta {theta} left (-pi, pi]");
+        exact += step;
+        let want = exact.rem_euclid(std::f64::consts::TAU);
+        let d = ((theta as f64 - want) + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        assert!(d.abs() < 0.05, "hop {hop}: theta {theta} drifted from {want}");
+        last = theta;
+    }
+    assert!(last != 0.0);
+    assert!(m.note_phase(1, 1).is_none(), "channel 1 has its own table");
+}
+
+#[test]
+fn note_phase_is_dropped_with_its_note_and_new_notes_start_at_zero() {
+    let (bins0, partials, notes, _) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let mut m = by_note_module(PitchSource::Midi);
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    for _ in 0..5 {
+        let mut b = bins0.clone();
+        run(&mut m, 0, &mut b, &curves, &ctx);
+    }
+    assert!(m.note_phase(0, 1).unwrap().abs() > 0.0);
+    // The note disappears: its accumulator goes.
+    let empty: [Note; 0] = [];
+    ctx.notes = Some(&empty);
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &curves, &ctx);
+    assert!(m.note_phase(0, 1).is_none());
+    // A note with the same id again starts from zero: its first hop is one step.
+    ctx.notes = Some(&notes);
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &curves, &ctx);
+    let mut fresh = by_note_module(PitchSource::Midi);
+    let mut b = bins0.clone();
+    run(&mut fresh, 0, &mut b, &curves, &ctx);
+    assert_eq!(m.note_phase(0, 1), fresh.note_phase(0, 1));
+}
+
+#[test]
+fn by_note_without_notes_is_passthrough() {
+    let (bins0, partials, notes, _) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let empty: [Note; 0] = [];
+    for (p, n) in [
+        (Some(&partials[..]), None),
+        (None, Some(&notes[..])),
+        (Some(&partials[..]), Some(&empty[..])),
+        (None, None),
+    ] {
+        let mut ctx = ctx_default();
+        ctx.partials = p;
+        ctx.notes = n;
+        ctx.pitch = Some(&hub);
+        let mut m = by_note_module(PitchSource::Midi);
+        let mut bins = bins0.clone();
+        run(&mut m, 0, &mut bins, &curves, &ctx);
+        assert_eq!(bits(&bins), bits(&bins0));
+    }
+}
+
+#[test]
+fn by_note_follows_the_curves() {
+    let (bins0, partials, notes, _) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    let go = |curves: &Curves| {
+        let mut m = by_note_module(PitchSource::Midi);
+        let mut bins = bins0.clone();
+        run(&mut m, 0, &mut bins, curves, &ctx);
+        bins
+    };
+    // AMOUNT 0 at the f0 bin: nothing moves (the bin-100 value is not what is read).
+    assert_eq!(bits(&go(&Curves::flat(0.0, 0.0, 1.0, 1.0))), bits(&bins0));
+    // SPREAD 0: nothing moves.
+    assert_eq!(bits(&go(&Curves::flat(1.0, 0.0, 0.0, 1.0))), bits(&bins0));
+    // MIX 0: nothing moves.
+    assert_eq!(bits(&go(&Curves::flat(1.0, 0.0, 1.0, 0.0))), bits(&bins0));
+    // THRESHOLD above the note's level (-20 dBFS = 0.1 * 2048/4 = 51 bin units): nothing moves.
+    assert_eq!(bits(&go(&Curves::flat(1.0, 60.0, 1.0, 1.0))), bits(&bins0));
+    assert_ne!(bits(&go(&Curves::flat(1.0, 40.0, 1.0, 1.0))), bits(&bins0));
+    // AMOUNT 0.01 moves 0.4 cents: under the 1 cent floor.
+    assert_eq!(bits(&go(&Curves::flat(0.01, 0.0, 1.0, 1.0))), bits(&bins0));
+}
+
+#[test]
+fn by_note_fades_over_one_hop_when_the_target_is_lost() {
+    let (bins0, partials, notes, _) = dest_fixture();
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let held = midi_hub(&[57]);
+    let none = midi_hub(&[]);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    let mut m = by_note_module(PitchSource::Midi);
+    ctx.pitch = Some(&held);
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &curves, &ctx);
+    assert_eq!(b[100].norm(), 0.0);
+    ctx.pitch = Some(&none);
+    let mut fade = bins0.clone();
+    run(&mut m, 0, &mut fade, &curves, &ctx);
+    assert!((fade[100] - bins0[100] * 0.5).norm() < 1e-6, "half stays: {:?}", fade[100]);
+    let mut after = bins0.clone();
+    run(&mut m, 0, &mut after, &curves, &ctx);
+    assert_eq!(bits(&after), bits(&bins0), "then pass-through");
+    assert!(m.note_phase(0, 1).is_none(), "and the accumulators are gone");
+}
+
+#[test]
+fn by_note_writes_the_phase_plpv_will_read() {
+    // With PLPV on the pipeline rebuilds every bin from |bin| and ctx.unwrapped_phase, so the
+    // moved bins must carry their phase there.
+    use std::cell::Cell;
+    let (bins0, partials, notes, _) = dest_fixture();
+    let hub = midi_hub(&[57]);
+    let cells: Vec<Cell<f32>> = bins0.iter().map(|_| Cell::new(0.0)).collect();
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    ctx.unwrapped_phase = Some(&cells);
+    let mut m = by_note_module(PitchSource::Midi);
+    let mut bins = bins0.clone();
+    run(&mut m, 0, &mut bins, &Curves::flat(1.0, 0.0, 1.0, 1.0), &ctx);
+    for k in [102usize, 103] {
+        assert!((cells[k].get() - bins[k].arg()).abs() < 1e-6, "bin {k}");
+    }
+    for (k, c) in cells.iter().enumerate() {
+        if k != 102 && k != 103 {
+            assert_eq!(c.get(), 0.0, "bin {k} untouched");
+        }
+    }
+}
+
+/// Runs `x` through a Hann/Hann STFT (hop N/4) with the module between, optionally the way the
+/// pipeline's PLPV stage treats the bins afterwards (phase replaced by the unwrapped-phase cell).
+fn stft_through(
+    m: &mut HarmonyModule,
+    x: &[f32],
+    partials: &[Partial],
+    notes: &[Note],
+    hub: &PitchHub,
+    plpv: bool,
+) -> Vec<f32> {
+    use realfft::RealFftPlanner;
+    use std::cell::Cell;
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fwd = planner.plan_fft_forward(FFT);
+    let inv = planner.plan_fft_inverse(FFT);
+    let w: Vec<f32> = (0..FFT)
+        .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / FFT as f32).cos())
+        .collect();
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let mut out = vec![0.0_f32; x.len()];
+    let mut start = 0;
+    while start + FFT <= x.len() {
+        let mut frame: Vec<f32> = (0..FFT).map(|n| x[start + n] * w[n]).collect();
+        let mut spec = vec![Complex::new(0.0_f32, 0.0); N];
+        fwd.process(&mut frame, &mut spec).unwrap();
+        let cells: Vec<Cell<f32>> = spec.iter().map(|b| Cell::new(b.arg())).collect();
+        let mut ctx = ctx_default();
+        ctx.partials = Some(partials);
+        ctx.notes = Some(notes);
+        ctx.pitch = Some(hub);
+        if plpv {
+            ctx.unwrapped_phase = Some(&cells);
+        }
+        run(m, 0, &mut spec, &curves, &ctx);
+        if plpv {
+            for (b, c) in spec.iter_mut().zip(&cells) {
+                *b = Complex::from_polar(b.norm(), c.get());
+            }
+        }
+        spec[0].im = 0.0;
+        spec[N - 1].im = 0.0;
+        let mut y = vec![0.0_f32; FFT];
+        inv.process(&mut spec, &mut y).unwrap();
+        for n in 0..FFT {
+            out[start + n] += y[n] * w[n] / (FFT as f32 * 1.5);
+        }
+        start += HOP;
+    }
+    out
+}
+
+/// Peak frequency (Hz) and amplitude of the spectral line nearest `near_hz` in `seg`.
+fn line(seg: &[f32], near_hz: f32) -> (f32, f32) {
+    use realfft::RealFftPlanner;
+    let n = seg.len();
+    let mut buf: Vec<f32> = seg
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos()))
+        .collect();
+    let mut spec = vec![Complex::new(0.0_f32, 0.0); n / 2 + 1];
+    RealFftPlanner::<f32>::new().plan_fft_forward(n).process(&mut buf, &mut spec).unwrap();
+    let bin_hz = SR / n as f32;
+    let c = (near_hz / bin_hz).round() as usize;
+    let mut k = c;
+    for j in c - 4..=c + 4 {
+        if spec[j].norm() > spec[k].norm() {
+            k = j;
+        }
+    }
+    let (a, b, d) = (spec[k - 1].norm().ln(), spec[k].norm().ln(), spec[k + 1].norm().ln());
+    let off = 0.5 * (a - d) / (a - 2.0 * b + d);
+    (((k as f32) + off) * bin_hz, spec[k].norm() * 2.0 / (n as f32 * 0.5))
+}
+
+#[test]
+fn by_note_makes_a_steady_shifted_tone() {
+    // The real test of the phase handling: through an overlap-add STFT the six harmonics come out
+    // as six steady lines at the chord-tone multiples, full level, with nothing left at the old
+    // frequencies. Both without and with the pipeline's PLPV phase replacement.
+    let f0 = detuned(220.0, 50.0);
+    let len = HOP * 90;
+    let x: Vec<f32> = (0..len)
+        .map(|n| {
+            (1..=6).map(|h| 0.2 * (std::f64::consts::TAU * (f0 as f64 * h as f64) * n as f64 / SR as f64).sin()).sum::<f64>() as f32
+        })
+        .collect();
+    let (_, partials, n) = harmonic_frame(f0, 6, 0);
+    let notes = [n];
+    let hub = midi_hub(&[57]);
+    for plpv in [false, true] {
+        let mut m = by_note_module(PitchSource::Midi);
+        let y = stft_through(&mut m, &x, &partials, &notes, &hub, plpv);
+        let seg = &y[FFT * 2..FFT * 2 + 16384];
+        for h in 1..=6 {
+            let want = 220.0 * h as f32;
+            let (f, a) = line(seg, want);
+            assert!((f - want).abs() < 1.0, "plpv {plpv}, harmonic {h}: {f} Hz, want {want}");
+            assert!(a > 0.15 && a < 0.24, "plpv {plpv}, harmonic {h}: amplitude {a}, want about 0.2");
+            let (fo, ao) = line(seg, f0 * h as f32);
+            if (fo - want).abs() > 5.0 {
+                assert!(ao < 0.02, "plpv {plpv}, harmonic {h}: {ao} left at {fo} Hz");
+            }
+        }
+    }
+}

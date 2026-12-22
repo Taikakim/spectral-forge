@@ -2,7 +2,23 @@ use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use crate::params::{FxChannelTarget, StereoLink};
+use crate::dsp::note_tracker::MAX_NOTES;
+use crate::dsp::partial_tracker::{PartialState, MAX_TRACKS};
+use crate::dsp::pipeline::MAX_NUM_BINS;
+use crate::dsp::plpv::principal_arg;
 use super::{ModuleContext, ModuleType, SpectralModule};
+
+/// By note: one note's phase accumulator on one channel.
+#[derive(Clone, Copy)]
+struct NotePhase {
+    live: bool,
+    id: u32,
+    theta: f32,
+}
+
+impl NotePhase {
+    const FREE: NotePhase = NotePhase { live: false, id: 0, theta: 0.0 };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HarmonyMode {
@@ -33,6 +49,12 @@ pub struct HarmonyModule {
     /// Chordification: the tones last snapped to, per channel. When the target is lost the snap
     /// fades out over one hop with these (spec 5.5) instead of stopping dead.
     snap_prev:          [Option<[bool; 12]>; 2],
+    /// By note: per channel, the phase accumulator of every note being moved. Each is wrapped to
+    /// (-pi, pi] after every update (phase-handling spec, section 1).
+    note_phase:         [[NotePhase; MAX_NOTES]; 2],
+    /// By note: the moved energy, built up at full size and added into the bins at the end. Kept
+    /// all zero between calls (the add-back clears what it reads).
+    note_scratch:       Vec<Complex<f32>>,
     sample_rate:        f32,
     fft_size:           usize,
     num_bins:           usize,
@@ -75,6 +97,8 @@ impl HarmonyModule {
             pitch_source: crate::dsp::pitch_hub::PitchSource::default(),
             chord_snap: crate::dsp::pitch_hub::ChordSnap::default(),
             snap_prev: [None; 2],
+            note_phase: [[NotePhase::FREE; MAX_NOTES]; 2],
+            note_scratch: vec![Complex::new(0.0, 0.0); MAX_NUM_BINS],
             sample_rate: 48_000.0,
             fft_size: 2048,
             num_bins: 1025,
@@ -98,6 +122,7 @@ impl HarmonyModule {
         if m != self.mode {
             // A snap left over from another mode must not fade in when Chordification returns.
             self.snap_prev = [None; 2];
+            self.note_phase = [[NotePhase::FREE; MAX_NOTES]; 2];
         }
         self.mode = m;
     }
@@ -109,6 +134,11 @@ impl HarmonyModule {
     pub fn chord_snap(&self) -> crate::dsp::pitch_hub::ChordSnap { self.chord_snap }
     pub fn inharmonic_submode(&self) -> HarmonyInharmonicSubmode {
         self.inharmonic_submode
+    }
+    /// By note: the phase accumulator of note `note_id` on `channel` (wrapped to (-pi, pi]),
+    /// `None` when the note has none. For tests and diagnostics.
+    pub fn note_phase(&self, channel: usize, note_id: u32) -> Option<f32> {
+        self.note_phase.get(channel)?.iter().find(|e| e.live && e.id == note_id).map(|e| e.theta)
     }
 }
 
@@ -499,13 +529,16 @@ impl HarmonyModule {
             }
             None => match self.snap_prev[ch].take() {
                 Some(t) => (t, SNAP_FADE_WEIGHT),
-                None => return,
+                None => {
+                    // Pass-through: a shift that stops starts again from zero phase.
+                    self.clear_note_phases(ch);
+                    return;
+                }
             },
         };
         match self.chord_snap {
             crate::dsp::pitch_hub::ChordSnap::ByBin => self.snap_by_bin(bins, curves, ctx, &tones, weight),
-            // By note arrives with its own implementation; until then it moves bins like By bin.
-            crate::dsp::pitch_hub::ChordSnap::ByNote => self.snap_by_bin(bins, curves, ctx, &tones, weight),
+            crate::dsp::pitch_hub::ChordSnap::ByNote => self.snap_by_note(ch, bins, curves, ctx, &tones, weight),
         }
     }
 
@@ -569,6 +602,209 @@ impl HarmonyModule {
             let original = bins[k];
             bins[k] = original * (1.0 - mix_v);
             bins[target_bin] += original * mix_v;
+        }
+    }
+}
+
+/// The chord tone nearest to `midi` (a fractional MIDI note) as a signed distance in semitones in
+/// `[-6, 6)`; ties go to the lower tone. `None` when `tones` is empty.
+fn nearest_tone_delta(midi: f32, tones: &[bool; 12]) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for (pc, &on) in tones.iter().enumerate() {
+        if !on {
+            continue;
+        }
+        let x = pc as f32 - midi;
+        let d = x - 12.0 * ((x + 6.0) / 12.0).floor();
+        best = match best {
+            Some(b) if b.abs() < d.abs() || (b.abs() == d.abs() && b <= d) => Some(b),
+            _ => Some(d),
+        };
+    }
+    best
+}
+
+impl HarmonyModule {
+    fn clear_note_phases(&mut self, ch: usize) {
+        self.note_phase[ch.min(1)] = [NotePhase::FREE; MAX_NOTES];
+    }
+
+    /// The accumulator slot of note `id` on `ch`, taking a free one for a new note.
+    fn note_phase_slot(table: &mut [NotePhase; MAX_NOTES], id: u32) -> Option<&mut NotePhase> {
+        if let Some(i) = table.iter().position(|e| e.live && e.id == id) {
+            return Some(&mut table[i]);
+        }
+        let i = table.iter().position(|e| !e.live)?;
+        table[i] = NotePhase { live: true, id, theta: 0.0 };
+        Some(&mut table[i])
+    }
+
+    /// By note: every Born / Active note of the main input moves as one harmonic series toward
+    /// its nearest chord tone (spec 5.4, 7).
+    ///
+    /// Per note (curves read at its f0 bin): level above THRESHOLD, `snap_cents` = distance to the
+    /// nearest tone x AMOUNT x SPREAD, skipped under 1 cent; `r = 2^(snap_cents / 1200)`.
+    /// Each member partial (harmonic h = its index in `Note::members` + 1) owned by the note has
+    /// its span `low_k..=high_k` placed at `k * r`, split linearly between the two nearest bins,
+    /// rotated by `wrap(h * theta)` where `theta` accumulates `2 pi f0 (r - 1) hop / sr` per hop
+    /// and is wrapped to (-pi, pi] after every update. A partial listed by several notes belongs
+    /// to the one with the lowest f0, moved or not. The moved share (MIX) is added at the
+    /// destination; the source bins keep the rest. Bins outside every owned span are untouched.
+    ///
+    /// The frame-centre phase of a Hann frame alternates in sign from bin to bin, which would make
+    /// a linear split between neighbouring bins cancel. The sign `(-1)^k` is therefore taken out
+    /// at the source bin and put back at the destination bin.
+    ///
+    /// With PLPV on, the pipeline rebuilds each bin from its magnitude and `ctx.unwrapped_phase`,
+    /// so every bin that received energy gets its new phase written there too.
+    fn snap_by_note(
+        &mut self,
+        ch: usize,
+        bins: &mut [Complex<f32>],
+        curves: &[&[f32]],
+        ctx: &ModuleContext,
+        tones: &[bool; 12],
+        weight: f32,
+    ) {
+        let (Some(notes), Some(partials)) = (ctx.notes, ctx.partials) else {
+            self.clear_note_phases(ch);
+            return;
+        };
+        let n = self.num_bins.min(bins.len()).min(self.note_scratch.len());
+        if n < 4 {
+            return;
+        }
+
+        // Drop the accumulators of notes that are gone (a coasting note keeps its own).
+        for e in self.note_phase[ch].iter_mut() {
+            if e.live && !notes.iter().any(|nt| nt.id == e.id) {
+                *e = NotePhase::FREE;
+            }
+        }
+
+        // Born / Active notes, lowest f0 first (insertion sort in a fixed array).
+        let mut order = [0usize; MAX_NOTES];
+        let mut count = 0usize;
+        for (i, nt) in notes.iter().enumerate() {
+            if count == MAX_NOTES {
+                break;
+            }
+            if !matches!(nt.state, PartialState::Born | PartialState::Active) {
+                continue;
+            }
+            let mut p = count;
+            while p > 0 && notes[order[p - 1]].f0_hz > nt.f0_hz {
+                order[p] = order[p - 1];
+                p -= 1;
+            }
+            order[p] = i;
+            count += 1;
+        }
+
+        let amount    = curves.get(0).copied().unwrap_or(&[]);
+        let threshold = curves.get(1).copied().unwrap_or(&[]);
+        let spread    = curves.get(3).copied().unwrap_or(&[]);
+        let mix       = curves.get(5).copied().unwrap_or(&[]);
+
+        let bin_hz = ctx.sample_rate / ctx.fft_size as f32;
+        let hop_s = (ctx.fft_size / 4) as f32 / ctx.sample_rate;
+        // Raw bin magnitude of a full-scale sine is N / 4 (the Dynamics convention).
+        let to_bin_mag = ctx.fft_size as f32 / 4.0;
+
+        let mut claimed = [false; MAX_TRACKS];
+        let mut moved_any = false;
+
+        for &ni in &order[..count] {
+            let nt = &notes[ni];
+            let f0 = nt.f0_hz;
+            let level_ok = nt.level_db.is_finite() && f0.is_finite() && f0 >= 27.5;
+
+            // The move this note asks for, if any.
+            let mut plan: Option<(f32, f32)> = None; // (r, mix)
+            if level_ok {
+                let kf = ((f0 / bin_hz + 0.5) as usize).clamp(1, n - 1);
+                let amt = amount.get(kf).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let thr = threshold.get(kf).copied().unwrap_or(0.0);
+                let level = 10.0_f32.powf(nt.level_db / 20.0) * to_bin_mag;
+                let mix_v = mix.get(kf).copied().unwrap_or(1.0).clamp(0.0, 1.0) * weight;
+                if amt >= 1e-9 && level >= thr && mix_v > 0.0 {
+                    let midi = 12.0 * (f0 / 440.0).log2() + 69.0;
+                    if let Some(delta) = nearest_tone_delta(midi, tones) {
+                        let s = spread.get(kf).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+                        let snap_cents = delta * 100.0 * amt * s;
+                        if snap_cents.abs() >= 1.0 {
+                            plan = Some((2.0_f32.powf(snap_cents / 1200.0), mix_v));
+                        }
+                    }
+                }
+            }
+
+            // Advance this note's accumulator only when it moves (it holds while it does not).
+            let theta = match plan {
+                Some((r, _)) => Self::note_phase_slot(&mut self.note_phase[ch], nt.id).map(|e| {
+                    e.theta = principal_arg(e.theta + std::f32::consts::TAU * f0 * (r - 1.0) * hop_s);
+                    e.theta
+                }),
+                None => None,
+            };
+
+            for h in 1..=nt.members.len() {
+                let m = nt.members[h - 1];
+                if m == 0 {
+                    continue;
+                }
+                let Some(pi) = partials.iter().position(|p| p.id == m - 1) else { continue };
+                if pi >= MAX_TRACKS || claimed[pi] {
+                    continue; // owned by a note with a lower f0
+                }
+                claimed[pi] = true;
+                let (Some((r, mix_v)), Some(theta)) = (plan, theta) else { continue };
+
+                let rot = Complex::from_polar(1.0, principal_arg(h as f32 * theta));
+                let p = &partials[pi];
+                let lo = (p.low_k as usize).max(1);
+                let hi = (p.high_k as usize).min(n - 1);
+                for k in lo..=hi {
+                    let x = k as f32 * r;
+                    let j = x as usize; // x >= 0
+                    let frac = x - j as f32;
+                    let ok_lo = (1..n - 1).contains(&j);
+                    let ok_hi = frac > 0.0 && (1..n - 1).contains(&(j + 1));
+                    if !ok_lo && !ok_hi {
+                        continue;
+                    }
+                    let original = bins[k];
+                    bins[k] = original * (1.0 - mix_v);
+                    let moved = original * rot * mix_v;
+                    if ok_lo {
+                        let sign = if (k ^ j) & 1 == 1 { -1.0 } else { 1.0 };
+                        self.note_scratch[j] += moved * ((1.0 - frac) * sign);
+                    }
+                    if ok_hi {
+                        let sign = if (k ^ (j + 1)) & 1 == 1 { -1.0 } else { 1.0 };
+                        self.note_scratch[j + 1] += moved * (frac * sign);
+                    }
+                    moved_any = true;
+                }
+            }
+        }
+
+        if !moved_any {
+            return;
+        }
+        let zero = Complex::new(0.0, 0.0);
+        for k in 0..n {
+            let add = self.note_scratch[k];
+            if add == zero {
+                continue;
+            }
+            self.note_scratch[k] = zero;
+            bins[k] += add;
+            if let Some(cells) = ctx.unwrapped_phase {
+                if let Some(c) = cells.get(k) {
+                    c.set(bins[k].arg());
+                }
+            }
         }
     }
 }
@@ -721,6 +957,7 @@ impl SpectralModule for HarmonyModule {
     fn reset(&mut self, sample_rate: f32, fft_size: usize) {
         self.rng_state   = 0xC0FFEE_u32;
         self.snap_prev   = [None; 2];
+        self.note_phase  = [[NotePhase::FREE; MAX_NOTES]; 2];
         self.sample_rate = sample_rate;
         self.fft_size    = fft_size;
         self.num_bins    = fft_size / 2 + 1;
@@ -765,6 +1002,7 @@ impl SpectralModule for HarmonyModule {
             // with no target there is nothing to fade in.
             if self.mode == HarmonyMode::Chordification {
                 self.snap_prev[channel.min(1)] = None;
+                self.clear_note_phases(channel.min(1));
             }
             return;
         }
