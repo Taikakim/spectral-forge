@@ -1413,3 +1413,120 @@ fn by_note_makes_a_steady_shifted_tone() {
         }
     }
 }
+
+// ── By note, stereo (spec 7: in Linked, channel 0 drives both channels) ─────────────────────
+
+fn run_link(m: &mut HarmonyModule, ch: usize, link: StereoLink, bins: &mut [Complex<f32>], curves: &Curves, ctx: &ModuleContext) {
+    let mut sup = vec![0.0_f32; N];
+    m.process(ch, link, FxChannelTarget::All, bins, None, &curves.refs(), &mut sup, None, ctx);
+}
+
+#[test]
+fn linked_by_note_channels_agree() {
+    let f0 = detuned(220.0, 50.0);
+    let (bins0, partials, loud) = harmonic_frame(f0, 6, 0);
+    let mut quiet = loud;
+    quiet.level_db = -120.0; // far below THRESHOLD in this channel's own tracker
+    let (loud, quiet) = ([loud], [quiet]);
+    let hub = midi_hub(&[57]);
+    let curves = Curves::flat(1.0, 10.0, 1.0, 1.0);
+
+    let mut ctx0 = ctx_default();
+    ctx0.partials = Some(&partials);
+    ctx0.notes = Some(&loud);
+    ctx0.pitch = Some(&hub);
+    let mut ctx1 = ctx_default();
+    ctx1.partials = Some(&partials);
+    ctx1.notes = Some(&quiet);
+    ctx1.pitch = Some(&hub);
+
+    // Linked: channel 0 decides, channel 1 follows although its own note is too quiet.
+    let mut m = by_note_module(PitchSource::Midi);
+    let (mut l, mut r) = (bins0.clone(), bins0.clone());
+    run_link(&mut m, 0, StereoLink::Linked, &mut l, &curves, &ctx0);
+    run_link(&mut m, 1, StereoLink::Linked, &mut r, &curves, &ctx1);
+    assert_ne!(bits(&l), bits(&bins0), "channel 0 should have moved the note");
+    assert_eq!(bits(&l), bits(&r), "L and R must agree in Linked");
+    assert!(m.note_phase(1, 7).is_none(), "channel 1 advances no accumulator of its own");
+
+    // Independent: each channel decides alone, so the quiet channel stays as it was.
+    let mut m = by_note_module(PitchSource::Midi);
+    let (mut l, mut r) = (bins0.clone(), bins0.clone());
+    run_link(&mut m, 0, StereoLink::Independent, &mut l, &curves, &ctx0);
+    run_link(&mut m, 1, StereoLink::Independent, &mut r, &curves, &ctx1);
+    assert_ne!(bits(&l), bits(&bins0));
+    assert_eq!(bits(&r), bits(&bins0), "Independent: channel 1 judges its own note");
+}
+
+#[test]
+fn linked_by_note_follows_channel_zero_every_hop() {
+    let f0 = detuned(220.0, 50.0);
+    let (bins0, partials, base) = harmonic_frame(f0, 6, 0);
+    let hub = midi_hub(&[57]);
+    let curves = Curves::flat(1.0, 10.0, 1.0, 1.0);
+    let mut m = by_note_module(PitchSource::Midi);
+    let mut was_moving = false;
+    for hop in 0..60 {
+        // Channel 0's note becomes loud at hop 20 and falls quiet again at hop 40.
+        let mut n0 = base;
+        n0.level_db = if (20..40).contains(&hop) { -20.0 } else { -120.0 };
+        // Channel 1 sees something else entirely: a loud note at another pitch.
+        let mut n1 = base;
+        n1.level_db = -20.0;
+        n1.f0_hz = detuned(f0, 30.0);
+        let (n0, n1) = ([n0], [n1]);
+        let mut ctx0 = ctx_default();
+        ctx0.partials = Some(&partials);
+        ctx0.notes = Some(&n0);
+        ctx0.pitch = Some(&hub);
+        let mut ctx1 = ctx_default();
+        ctx1.partials = Some(&partials);
+        ctx1.notes = Some(&n1);
+        ctx1.pitch = Some(&hub);
+        let (mut l, mut r) = (bins0.clone(), bins0.clone());
+        run_link(&mut m, 0, StereoLink::Linked, &mut l, &curves, &ctx0);
+        run_link(&mut m, 1, StereoLink::Linked, &mut r, &curves, &ctx1);
+        assert_eq!(bits(&l), bits(&r), "hop {hop}: L and R differ");
+        let moving = bits(&l) != bits(&bins0);
+        assert_eq!(moving, (20..40).contains(&hop), "hop {hop}: moving = {moving}");
+        was_moving |= moving;
+    }
+    assert!(was_moving);
+}
+
+#[test]
+fn linked_channel_one_passes_through_without_a_fresh_plan() {
+    let f0 = detuned(220.0, 50.0);
+    let (bins0, partials, n) = harmonic_frame(f0, 6, 0);
+    let notes = [n];
+    let hub = midi_hub(&[57]);
+    let curves = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let mut ctx = ctx_default();
+    ctx.partials = Some(&partials);
+    ctx.notes = Some(&notes);
+    ctx.pitch = Some(&hub);
+    let mut m = by_note_module(PitchSource::Midi);
+
+    // Channel 1 alone: nothing to follow.
+    let mut r = bins0.clone();
+    run_link(&mut m, 1, StereoLink::Linked, &mut r, &curves, &ctx);
+    assert_eq!(bits(&r), bits(&bins0));
+
+    // One plan serves one channel-1 call; a second call in the same hop passes through.
+    let mut l = bins0.clone();
+    run_link(&mut m, 0, StereoLink::Linked, &mut l, &curves, &ctx);
+    let mut r1 = bins0.clone();
+    run_link(&mut m, 1, StereoLink::Linked, &mut r1, &curves, &ctx);
+    assert_eq!(bits(&l), bits(&r1));
+    let mut r2 = bins0.clone();
+    run_link(&mut m, 1, StereoLink::Linked, &mut r2, &curves, &ctx);
+    assert_eq!(bits(&r2), bits(&bins0));
+
+    // Channel 0 passing through (AMOUNT 0) leaves channel 1 with no plan either.
+    let off = Curves::flat(0.0, 0.0, 1.0, 1.0);
+    let mut l = bins0.clone();
+    run_link(&mut m, 0, StereoLink::Linked, &mut l, &off, &ctx);
+    let mut r = bins0.clone();
+    run_link(&mut m, 1, StereoLink::Linked, &mut r, &curves, &ctx);
+    assert_eq!(bits(&r), bits(&bins0));
+}

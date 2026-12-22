@@ -182,8 +182,12 @@ this list and the sections above differ, the code and this list win.
   notes plus channel 1's previous-hop notes (Sidechain: only in Stereo sc mode). Channel 1 reads
   channel 0's target (`PitchHub::mirror_channel0`). Switching the stereo mode clears channel 1's
   chord state (`set_linked`). Not the summed pitch-class strengths of §7.
-- **Linked stereo (By note):** each channel moves its own tracked notes. §7's "channel 0 drives
-  both" is not implemented; the chord target is shared as above.
+- **Linked stereo (By note):** as §7 says, channel 0 drives both channels. Channel 0 plans from its
+  own notes (THRESHOLD test, r, MIX, the θ accumulator, the owned spans and harmonic numbers) and
+  stores the plan in fixed module state; channel 1 plans nothing and advances no θ, it replays that
+  plan on its own bins (same spans, r, MIX and rotation) and passes through when channel 0 left no
+  plan for the hop. Independent and Mid/Side move each channel's own notes. (The first build moved
+  each channel's own notes in Linked; the final review corrected it.)
 - **Audio-side note weight:** `memory::evidence_weight` (shared with the overlay). Threshold proxy =
   loudest note level − 60 dB, floor −96 dB. The hub reuses `NoteMemory`, so octave doublings count once,
   as in the aurora.

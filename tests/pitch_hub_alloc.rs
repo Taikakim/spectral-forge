@@ -188,7 +188,7 @@ fn pipeline_with_every_source_never_allocates() {
 }
 
 /// By note on its own: notes and partials in, bins moved, nothing allocated (scratch spectrum and
-/// accumulator tables are fixed-size, built in `new`). Both channels, PLPV cells present, a note
+/// accumulator tables are fixed-size, built in `new`). Both channels (Linked and Independent), PLPV cells present, a note
 /// coming and going, the target lost and regained.
 #[test]
 fn by_note_never_allocates() {
@@ -264,9 +264,11 @@ fn by_note_never_allocates() {
             if hop % 2 == 0 {
                 ctx.unwrapped_phase = Some(&cells);
             }
+            // Linked (channel 1 replays channel 0's plan) and Independent (each plans alone).
+            let link = if (hop / 50) % 2 == 0 { StereoLink::Linked } else { StereoLink::Independent };
             for (ch, b) in bins.iter_mut().enumerate() {
                 b.copy_from_slice(&template);
-                m.process(ch, StereoLink::Linked, FxChannelTarget::All, b, None, &curves, &mut sup, None, &ctx);
+                m.process(ch, link, FxChannelTarget::All, b, None, &curves, &mut sup, None, &ctx);
                 if b[..] != template[..] {
                     changed += 1;
                 }

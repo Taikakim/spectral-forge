@@ -20,6 +20,21 @@ impl NotePhase {
     const FREE: NotePhase = NotePhase { live: false, id: 0, theta: 0.0 };
 }
 
+/// By note: one owned partial span to move, as decided by channel 0 (and replayed by channel 1 in
+/// Linked stereo). `rot` is `e^(i wrap(h theta))` of the note's harmonic number.
+#[derive(Clone, Copy)]
+struct NoteSpan {
+    lo: usize,
+    hi: usize,
+    r: f32,
+    mix: f32,
+    rot: Complex<f32>,
+}
+
+impl NoteSpan {
+    const NONE: NoteSpan = NoteSpan { lo: 0, hi: 0, r: 1.0, mix: 0.0, rot: Complex { re: 1.0, im: 0.0 } };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HarmonyMode {
     #[default]
@@ -55,6 +70,12 @@ pub struct HarmonyModule {
     /// By note: the moved energy, built up at full size and added into the bins at the end. Kept
     /// all zero between calls (the add-back clears what it reads).
     note_scratch:       Vec<Complex<f32>>,
+    /// By note, Linked stereo (spec 7): channel 0's plan for this hop, applied again by channel 1.
+    /// One entry per moved partial span (a partial is claimed once, so at most MAX_TRACKS).
+    linked_spans:       [NoteSpan; MAX_TRACKS],
+    linked_span_n:      usize,
+    /// True from channel 0 finishing its By note plan until channel 1 has used it (or the next hop).
+    linked_plan_fresh:  bool,
     sample_rate:        f32,
     fft_size:           usize,
     num_bins:           usize,
@@ -99,6 +120,9 @@ impl HarmonyModule {
             snap_prev: [None; 2],
             note_phase: [[NotePhase::FREE; MAX_NOTES]; 2],
             note_scratch: vec![Complex::new(0.0, 0.0); MAX_NUM_BINS],
+            linked_spans: [NoteSpan::NONE; MAX_TRACKS],
+            linked_span_n: 0,
+            linked_plan_fresh: false,
             sample_rate: 48_000.0,
             fft_size: 2048,
             num_bins: 1025,
@@ -520,11 +544,20 @@ impl HarmonyModule {
     fn process_chordification(
         &mut self,
         channel: usize,
+        stereo_link: StereoLink,
         bins: &mut [Complex<f32>],
         curves: &[&[f32]],
         ctx: &ModuleContext,
     ) {
         let ch = channel.min(1);
+        // By note, Linked: channel 0 drives both channels (spec 7); channel 1 only replays its plan.
+        if ch == 1
+            && stereo_link == StereoLink::Linked
+            && self.chord_snap == crate::dsp::pitch_hub::ChordSnap::ByNote
+        {
+            self.apply_linked_plan(bins, ctx);
+            return;
+        }
         // No target: pass through, except for one fading hop with the last chord after a loss.
         let (tones, weight) = match self.chord_tones(ch, ctx) {
             Some(t) => {
@@ -661,6 +694,10 @@ impl HarmonyModule {
     ///
     /// With PLPV on, the pipeline rebuilds each bin from its magnitude and `ctx.unwrapped_phase`,
     /// so every bin that received energy gets its new phase written there too.
+    ///
+    /// Linked stereo (spec 7): channel 0 runs this and records every span it moves in
+    /// `linked_spans`; channel 1 does not plan at all, `apply_linked_plan` replays those spans
+    /// (same r, MIX and rotation, so one accumulator serves both channels).
     fn snap_by_note(
         &mut self,
         ch: usize,
@@ -766,49 +803,100 @@ impl HarmonyModule {
 
                 let rot = Complex::from_polar(1.0, principal_arg(h as f32 * theta));
                 let p = &partials[pi];
-                let lo = (p.low_k as usize).max(1);
-                let hi = (p.high_k as usize).min(n - 1);
-                for k in lo..=hi {
-                    let x = k as f32 * r;
-                    let j = x as usize; // x >= 0
-                    let frac = x - j as f32;
-                    let ok_lo = (1..n - 1).contains(&j);
-                    let ok_hi = frac > 0.0 && (1..n - 1).contains(&(j + 1));
-                    if !ok_lo && !ok_hi {
-                        continue;
-                    }
-                    let original = bins[k];
-                    bins[k] = original * (1.0 - mix_v);
-                    let moved = original * rot * mix_v;
-                    if ok_lo {
-                        let sign = if (k ^ j) & 1 == 1 { -1.0 } else { 1.0 };
-                        self.note_scratch[j] += moved * ((1.0 - frac) * sign);
-                    }
-                    if ok_hi {
-                        let sign = if (k ^ (j + 1)) & 1 == 1 { -1.0 } else { 1.0 };
-                        self.note_scratch[j + 1] += moved * (frac * sign);
-                    }
-                    moved_any = true;
+                let span = NoteSpan {
+                    lo: (p.low_k as usize).max(1),
+                    hi: (p.high_k as usize).min(n - 1),
+                    r,
+                    mix: mix_v,
+                    rot,
+                };
+                if ch == 0 && self.linked_span_n < MAX_TRACKS {
+                    self.linked_spans[self.linked_span_n] = span;
+                    self.linked_span_n += 1;
                 }
+                moved_any |= Self::move_span(&mut self.note_scratch, bins, n, &span);
             }
         }
 
+        if ch == 0 {
+            self.linked_plan_fresh = true;
+        }
         if !moved_any {
             return;
         }
+        Self::flush_note_scratch(&mut self.note_scratch, bins, n, ctx);
+    }
+
+    /// Moves one span of `bins` to `k * r` (split between the two nearest bins, `(-1)^k`
+    /// demodulated, rotated by `span.rot`), scaled by `span.mix`, into `scratch`. The source bins
+    /// keep `1 - mix`. Returns whether any bin moved.
+    fn move_span(scratch: &mut [Complex<f32>], bins: &mut [Complex<f32>], n: usize, span: &NoteSpan) -> bool {
+        let mut moved_any = false;
+        for k in span.lo..=span.hi.min(n - 1) {
+            let x = k as f32 * span.r;
+            let j = x as usize; // x >= 0
+            let frac = x - j as f32;
+            let ok_lo = (1..n - 1).contains(&j);
+            let ok_hi = frac > 0.0 && (1..n - 1).contains(&(j + 1));
+            if !ok_lo && !ok_hi {
+                continue;
+            }
+            let original = bins[k];
+            bins[k] = original * (1.0 - span.mix);
+            let moved = original * span.rot * span.mix;
+            if ok_lo {
+                let sign = if (k ^ j) & 1 == 1 { -1.0 } else { 1.0 };
+                scratch[j] += moved * ((1.0 - frac) * sign);
+            }
+            if ok_hi {
+                let sign = if (k ^ (j + 1)) & 1 == 1 { -1.0 } else { 1.0 };
+                scratch[j + 1] += moved * (frac * sign);
+            }
+            moved_any = true;
+        }
+        moved_any
+    }
+
+    /// Adds the moved energy into `bins` and clears `scratch`; with PLPV, every bin that gained
+    /// energy gets its new phase written to `ctx.unwrapped_phase` (this channel's own cells).
+    fn flush_note_scratch(scratch: &mut [Complex<f32>], bins: &mut [Complex<f32>], n: usize, ctx: &ModuleContext) {
         let zero = Complex::new(0.0, 0.0);
         for k in 0..n {
-            let add = self.note_scratch[k];
+            let add = scratch[k];
             if add == zero {
                 continue;
             }
-            self.note_scratch[k] = zero;
+            scratch[k] = zero;
             bins[k] += add;
             if let Some(cells) = ctx.unwrapped_phase {
                 if let Some(c) = cells.get(k) {
                     c.set(bins[k].arg());
                 }
             }
+        }
+    }
+
+    /// By note, Linked stereo, channel 1: apply channel 0's plan of this hop to this channel's
+    /// bins (same notes, spans, r, MIX and rotation) so L and R never disagree (spec 7). Without a
+    /// fresh plan from channel 0 the bins pass through.
+    fn apply_linked_plan(&mut self, bins: &mut [Complex<f32>], ctx: &ModuleContext) {
+        // This channel keeps no accumulators of its own while it follows channel 0.
+        self.clear_note_phases(1);
+        if !self.linked_plan_fresh {
+            return;
+        }
+        self.linked_plan_fresh = false;
+        let n = self.num_bins.min(bins.len()).min(self.note_scratch.len());
+        if n < 4 {
+            return;
+        }
+        let mut moved_any = false;
+        for i in 0..self.linked_span_n {
+            let span = self.linked_spans[i];
+            moved_any |= Self::move_span(&mut self.note_scratch, bins, n, &span);
+        }
+        if moved_any {
+            Self::flush_note_scratch(&mut self.note_scratch, bins, n, ctx);
         }
     }
 }
@@ -985,7 +1073,7 @@ impl SpectralModule for HarmonyModule {
     fn process(
         &mut self,
         channel: usize,
-        _stereo_link: StereoLink,
+        stereo_link: StereoLink,
         _target: FxChannelTarget,
         bins: &mut [Complex<f32>],
         _sidechain: Option<&[f32]>,
@@ -995,6 +1083,12 @@ impl SpectralModule for HarmonyModule {
         ctx: &ModuleContext<'_>,
     ) {
         suppression_out.fill(0.0);
+
+        // Channel 0 runs first in every hop: its By note plan (Linked stereo) starts empty.
+        if channel == 0 {
+            self.linked_plan_fresh = false;
+            self.linked_span_n = 0;
+        }
 
         // AMOUNT = 0 ⇒ pure passthrough for every mode.
         // The curve is sampled at the centre bin to avoid expensive per-bin
@@ -1012,7 +1106,7 @@ impl SpectralModule for HarmonyModule {
         }
 
         match self.mode {
-            HarmonyMode::Chordification    => self.process_chordification(channel, bins, curves, ctx),
+            HarmonyMode::Chordification    => self.process_chordification(channel, stereo_link, bins, curves, ctx),
             HarmonyMode::Undertone         => self.process_undertone(bins, curves, ctx),
             HarmonyMode::Companding        => self.process_companding(bins, curves, ctx),
             HarmonyMode::FormantRotation   => self.process_formant_rotation(bins, curves, ctx),

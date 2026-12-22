@@ -90,7 +90,9 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
     pad's notes land on the held chord's tones, and the pad's tone colour stays close to the
     original.
 21. Switch Linked, Independent and Mid/Side stereo. Look for: in Linked the left and right agree on
-    the target pitch; in the other two each channel follows its own notes.
+    the target pitch; in the other two each channel follows its own notes. Then play a panned or
+    wide pad with `By note` in Linked. Look for: L and R move together; sum to mono and hear no
+    phasiness or comb filtering.
 
 ## 7. Switching while playing
 

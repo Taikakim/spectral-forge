@@ -355,6 +355,7 @@ set two rows; they appear only while the mode is Chordification.
 
 - Spectrum with By bin (the defaults) sounds exactly as it did before these rows existed.
 - THRESHOLD is the minimum level for a bin (By bin) or a note (By note) to be moved.
+- By note in Linked stereo follows the left channel's notes on both channels, so a panned or wide source moves together and stays mono-safe. Independent and Mid/Side move each channel's own notes.
 - By note hears the plugin's dry input, meaning the signal as it enters Spectral Forge. After an
   earlier slot in the plugin that changes pitch, it moves the partials where they were at the input,
   not where that slot put them. A host effect placed before the plugin is part of its input and is
