@@ -871,3 +871,30 @@ fn target_loss_fades_over_one_hop() {
     run(&mut m, 1, &mut b, &curves, &ctx);
     assert_eq!(bits(&b), bits(&bins0), "channel 1 never had a target, so nothing to fade");
 }
+
+#[test]
+fn amount_zero_clears_the_fade_state() {
+    // The AMOUNT = 0 early return must not leave the last chord armed: when AMOUNT rises again
+    // with no target there is nothing to fade in.
+    let (bins0, if_buf) = d5_bins();
+    let on = Curves::flat(1.0, 0.0, 1.0, 1.0);
+    let off = Curves::flat(0.0, 0.0, 1.0, 1.0);
+    let mut m = chord_module();
+    SpectralModule::set_pitch_source(&mut m, PitchSource::Midi);
+
+    let held = midi_hub(&[60]);
+    let mut ctx = ctx_with_if(&if_buf);
+    ctx.pitch = Some(&held);
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &on, &ctx); // arms the fade state with the C chord
+
+    let none = midi_hub(&[]);
+    ctx.pitch = Some(&none);
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &off, &ctx); // AMOUNT 0: early return
+    assert_eq!(bits(&b), bits(&bins0));
+
+    let mut b = bins0.clone();
+    run(&mut m, 0, &mut b, &on, &ctx); // AMOUNT back up, still no target
+    assert_eq!(bits(&b), bits(&bins0), "a stale chord faded in after AMOUNT came back");
+}

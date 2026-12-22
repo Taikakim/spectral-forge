@@ -760,7 +760,14 @@ impl SpectralModule for HarmonyModule {
         // dispatch; per-bin AMOUNT scaling lives inside each mode method.
         let amount_centre = curves.get(0)
             .and_then(|c| c.get(self.num_bins / 2)).copied().unwrap_or(0.0);
-        if amount_centre.abs() < 1e-9 { return; }
+        if amount_centre.abs() < 1e-9 {
+            // Silent Chordification must not leave the last chord armed: when AMOUNT rises again
+            // with no target there is nothing to fade in.
+            if self.mode == HarmonyMode::Chordification {
+                self.snap_prev[channel.min(1)] = None;
+            }
+            return;
+        }
 
         match self.mode {
             HarmonyMode::Chordification    => self.process_chordification(channel, bins, curves, ctx),
