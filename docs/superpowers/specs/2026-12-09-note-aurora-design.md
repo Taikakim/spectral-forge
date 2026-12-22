@@ -258,18 +258,18 @@ full rules):
    Krumhansl-Kessler tonic of that histogram; `KeyTracker` changes the held centre only when a
    challenger outweighs it by `CENTRE_SWITCH` (1.2x).
 3. *Mode*: the modes whose scale around the centre contains the whole set; one candidate is named
-   ("C Phrygian"), several or none give "major" or "minor" by the third and stay undecided. Where
-   several modes fit, quieter notes below the set threshold may break the tie (needed so that the
-   same notes read "A# Dorian" with the centre on A# rather than undecided between Dorian and
-   Aeolian). Locrian is never offered as a candidate: without it the bass-only loop reads Dorian,
-   Phrygian or Aeolian (as expected), and a set that fits Locrian also fits a minor mode with a
-   missing fifth.
+   ("C Phrygian"), several or none give "major" or "minor" by the third and stay undecided. Notes
+   below the set threshold never decide a mode, so with the centre on A# the same piece reads an
+   undecided "A# minor" (Dorian and Aeolian both fit the loud notes; the quiet G would tell them
+   apart) and with the centre on G# an undecided "G# major". Locrian is never offered as a
+   candidate: a tonic with a diminished fifth is not a stable centre, so a set that fits Locrian is
+   read through the major / minor fallback instead (the hover says Locrian is not named).
 
 Hovering the key text shows `KeyReading::explain`: the mode, the major key with the same notes and
-the centre's source for a decided reading; the candidate modes and the notes that would settle it for
-an undecided one. Limits: the deciding note counts only after `SET_MIN_SHARE`; on a busy mix
+the centre's source for a decided reading; the candidate modes and the notes that would narrow them
+(with what is left) for an undecided one. Limits: the deciding note counts only after `SET_MIN_SHARE`; on a busy mix
 spurious tracker series can add stray pitch classes that keep the mode undecided. The constants
-(`SET_MIN_SHARE`, `CENTRE_LEAD`, `CENTRE_SWITCH`, `TIEBREAK_MIN_SHARE`) are `pub` and tunable.
+(`SET_MIN_SHARE`, `CENTRE_LEAD`, `CENTRE_SWITCH`) are `pub` and tunable.
 
 ### 5.6 Harmony readout and UI spec amendments
 

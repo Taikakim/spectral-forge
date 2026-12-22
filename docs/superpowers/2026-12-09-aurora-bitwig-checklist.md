@@ -129,14 +129,17 @@ pair at the left end of the row, and open **Tune**. The last row of the Tune pan
     time, not at once (a shorter `Key window` follows sooner).
 32a. Loop a bass-only line, C, A#, D# with the C played twice as often, for about 20 seconds. Look
     for: `C minor`. Hover the key text. Look for: a short explanation naming the candidate modes
-    (Dorian, Phrygian and Aeolian) and the notes that would settle it (a D, a C#, an A, a G#).
+    (Dorian, Phrygian and Aeolian) and what each of a C#, a D, a G# and an A would narrow it to.
 32b. Keep looping, and now also play a C#. Look for: after a little while (the note must reach about
     1.5 % of the minute's history) the text becomes `C Phrygian`, and the hover says which major key
     has the same notes (G# major).
-32c. With the same notes, move the bass to A# for a few bars and then to G#. Look for: the centre
-    follows the bass (`A# Dorian`, `G# major`), within about the `Centre window` (12 s), without
-    flickering between neighbours. Drag `Centre window` down to 3 s: it follows sooner; to 60 s:
-    it stays on the old centre much longer.
+32c. With the notes C, C#, D# and A# only, move the bass to A# for a few bars. Look for: the centre
+    follows the bass within about the `Centre window` (12 s) and the text reads `A# minor` (Dorian
+    and Aeolian both fit; the hover names them and says a G would point to Dorian). Now also play a
+    G, at least about 2 % of the notes over a minute (a few short G's in a long loop): `A# Dorian`.
+    Move the bass to G# and add a G# (same amount): `G# major`. It should not flicker between
+    neighbouring centres. Drag `Centre window` down to 3 s: the centre follows sooner; to 60 s: it
+    stays on the old centre much longer.
 
 ## 7. Steadier markers (median) and the fade
 

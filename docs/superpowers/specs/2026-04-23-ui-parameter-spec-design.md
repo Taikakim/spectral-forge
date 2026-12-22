@@ -1001,11 +1001,11 @@ unsure. It is read in three steps (`harmony.rs`, pure, GUI side):
    until a challenger outweighs it by `CENTRE_SWITCH` (1.2x), so it does not flicker.
 3. **Mode**: the candidates are the modes (Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian;
    Locrian is never offered) whose scale around the centre contains every pitch class of the set.
-   One candidate decides the mode. With several, quieter notes below `SET_MIN_SHARE` may still
-   break the tie (the candidate leaving clearly the least histogram weight outside its scale,
-   `TIEBREAK_MIN_SHARE` 0.2 %); if they do not, or no mode fits (a stray note), the reading is
-   undecided and shows `major` or `minor` by the third (the set holds the minor and not the major
-   third or the reverse, else the better Krumhansl-Kessler class of the centre histogram).
+   One candidate decides the mode. Notes below `SET_MIN_SHARE` never decide anything. With
+   several candidates, or none (a stray note, or a set that fits only Locrian, which is not named
+   because a tonic with a diminished fifth is not a stable centre), the reading is undecided and
+   shows `major` or `minor` by the third (the set holds the minor and not the major third or the
+   reverse, else the better Krumhansl-Kessler class of the centre histogram).
 
 It is unsure (the dash) when the key histogram sums to less than `KEY_MIN_EVIDENCE` (1.0), is flat
 or non-finite, or the centre is unsure (no leader and a Krumhansl-Kessler margin under
@@ -1018,8 +1018,11 @@ and tunable.
 **Key hover.** Over the painted key text (its backing rectangle, `hit_test_key_text`) the hover
 text is `KeyReading::explain`, one short paragraph (at most 220 characters): a decided reading
 says which mode the notes of the last key window fit, which major key has the same notes and
-where the centre comes from; an undecided one names the modes that all fit and which notes
-(derived from the candidate scales) would settle it.
+that the centre is taken from the low notes of the last centre window; an undecided one names the
+modes that all fit and, derived from the candidate scales, which notes would narrow them and to
+what (`a C# (Phrygian), a D (Dorian or Aeolian)`; with four or more candidates it only says how
+many fit; a Locrian-only set says Locrian is not named and major or minor is shown by the third;
+a set no mode fits says so).
 
 **Hover priority** in the Notes view, and the tooltip: note outline, then chord label, then key readout, then aurora
 bar, all under the §10.4 exclusions (cursor inside `curve_rect`, not over the controls row or the

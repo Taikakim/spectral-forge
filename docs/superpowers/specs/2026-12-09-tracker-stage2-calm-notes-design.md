@@ -336,10 +336,12 @@ lived about 341 ms at FFT 8192. Four changes, all in `src/dsp/note_tracker/`:
 - `NoteConfig::coast_hops` / `fade_hops` are replaced by `coast_ms` / `fade_ms` (default 40 ms
   each). The tracker derives finder-hop counts `ceil(ms / 1000 / (hop_s * finder_every))`, at least
   1 (`ms <= 0` means no phase). At 2048 / 48 kHz that is 2 and 2, exactly the old behaviour; at 8192
-  it is 1 and 1.
+  it is 1 and 1. At 8192 `fade_n` = 1 and a note is born with age 2, so it is Active from its first
+  hop: the tracker never reports `Born` there (that state, and the "born" text of the overlay hover,
+  appears only at sizes where `fade_n` is 2 or more).
 
 Measured (FFT 2048): full-mix within-note steps of 80 cents or more 1730 to 172 (150 cents or more:
-851 to 53), displayed f0 drift of coasting or dying notes p90 3691 cents to 0, share of hops with
+851 to 53), displayed f0 drift p90 3691 cents (the all-hops metric of the investigation: coasting notes and the between-hop predictions) to 0 (measured over Coasting and Dying hops only; the all-hops p90 after the change is 40 cents), share of hops with
 more than 4 live notes 99.9 % to 58.6 %; busy-mix melody test (127 notes) merged tracks 16 to 0
 (missed notes 11 to 12); synthetic bass 11 tracks, 0 missed, 0 merged, unchanged. At FFT 8192 the
 bass note overhang past its note-off falls from 410 to 252 ms (median).
@@ -356,7 +358,7 @@ centring the gate on the last measurement (notes get stickier, one lived 12 s).
 ```rust
 pub struct Note {
     pub id: u32,              // stable for the note's life, per channel
-    pub f0_hz: f32,           // smoothed by the note's Kalman filter
+    pub f0_hz: f32,           // smoothed by the note's Kalman filter; Coasting / Dying notes hold the last matched f0
     pub level_db: f32,        // power sum of member partials, dBFS
     pub harmonic_count: u8,   // matched harmonics this hop
     pub members: [u32; 32],   // partial ids, index h-1 (0 = absent)

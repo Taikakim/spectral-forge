@@ -141,8 +141,9 @@ src/
       series.rs       — SeriesFinder: per-hop harmonic-series search (pure function of one
                         hop's partials, re-ranked greedy selection)
       tracker.rs      — NoteTracker: links series into notes (membership overlap, then pitch
-                        gate 100 c and timbre 5 dB), Kalman f0, births/coasting/fades (coast_ms / fade_ms = 40,
-                        derived into finder hops; an unmatched note holds its f0); finder every 2nd hop
+                        gate 100 c and timbre 5 dB), Kalman f0, births/coasting/fades (coast_ms /
+                        fade_ms = 40, derived into finder hops; an unmatched note holds its f0);
+                        finder every 2nd hop
       sc_ring.rs      — ScNoteRing: per-block ring of sidechain note frames, read by hop index
       memory.rs       — NoteMemory: decaying per-semitone pitch memory (MIDI 16..=135, tau 3 s),
                         pitch-class histogram (tau 60 s, the key's note set), a bass-weighted centre
