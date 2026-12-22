@@ -347,7 +347,7 @@ set two rows; they appear only while the mode is Chordification.
 | Row | Choice | What it does |
 |---|---|---|
 | Pitch source | Spectrum (default) | Chord read from the whole spectrum, major or minor only. Same as before the pitch source existed. |
-| Pitch source | Notes | Chord from this input's tracked notes. Nine chord types. Held for 1 s after the notes fade, then passes through. |
+| Pitch source | Notes | Chord from this input's tracked notes. Nine chord types. About 2 s after the notes stop the chord fades from memory, then it is held 1 s, then the audio passes through. |
 | Pitch source | Sidechain notes | As Notes, from the sidechain input's notes. Needs an aux input; without one the audio passes through. |
 | Pitch source | MIDI | The held keys are the chord, in any voicing. No key held: the audio passes through unchanged. |
 | Snap | By bin (default) | Every out-of-chord bin moves to the nearest chord tone on its own. Same as before. |

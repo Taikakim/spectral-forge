@@ -34,8 +34,8 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
 5. Load a project saved with the previous build that uses Chordification, or compare against the
    previous dev build on the same clip. Look for: the same sound with `Spectrum` + `By bin` (the
    defaults). It is meant to be bit-identical.
-6. With these defaults, watch the CPU meter against a build with no Harmony slot. Look for: no
-   extra cost beyond what Chordification already had.
+6. With these defaults, watch the CPU meter against the previous build with the same Chordification
+   slot (`Spectrum` / `By bin`). Look for: no extra cost beyond what Chordification already had.
 
 ## 3. MIDI
 
@@ -59,8 +59,9 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
 12. Route a synth on another track into the plugin's sidechain input (aux), playing a slow chord
     progression, and play a pad or a noisy loop on the main track. Look for: the main audio bends
     into the synth's chords, following its changes.
-13. Mute the synth. Look for: the last chord stays for about one second, then the audio passes
-    through (the hold after the chord is lost is 1 s).
+13. Mute the synth. Look for: the last chord stays for about two seconds, then the audio passes
+    through (the chord first fades from memory, about 0.5 to 0.9 s, the stabiliser then needs
+    0.3 s, and only then does the 1 s hold start).
 
 ## 5. Notes
 
@@ -112,12 +113,13 @@ across the curve (SPREAD wide enough to hear the snap), THRESHOLD low.
 - Nothing was heard in a host. The tests check the chord choice, the By note ratios, the phase
   wrapping, the hold, the fades and that nothing allocates; whether it sounds musical is for you.
 - The cost of `By note` with many notes on 16384-point FFTs was not measured in a host.
-- MIDI is read at block start (as the other MIDI modules do), so a key pressed mid-block is heard
-  from the next block.
+- MIDI is read at block start (as the other MIDI modules do): all of a block's events are drained
+  before the block is processed, so a key pressed mid-block applies from the start of that block,
+  up to one block early.
 
 ## Decisions for you
 
-- **Should Notes hold the chord for 1 s after it is lost?** It is the spec value; shorter feels
+- **Should Notes hold the chord for 1 s after the reading empties (about 2 s after the notes stop)?** The 1 s is the spec value; shorter feels
   tighter, longer is smoother.
 - **Is the By note timbre hold worth a separate switch,** or should `By note` be the default once
   you have heard it? The default stays `By bin` so that old projects sound the same.

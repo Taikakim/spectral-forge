@@ -527,7 +527,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Kinetics, 7, 3) => "Diamagnet · DAMPING — friction on the carving/redistribution dynamics.",
         (ModuleType::Kinetics, 7, 4) => "Diamagnet · MIX — wet/dry of the diamagnetic vs original spectrum.",
 
-        // ── Harmony (SC: no) ──
+        // ── Harmony (SC: only when Chordification's Pitch source is Sidechain notes) ──
         // 0=Chordification  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 5=MIX]
         (ModuleType::Harmony, 0, 0) => "Chordification · AMOUNT — pull strength toward the chord (set by Pitch source in the mode popup). 0 = no snap, 1 = full pitch-class quantize.",
         (ModuleType::Harmony, 0, 1) => "Chordification · THRESHOLD — minimum level for a bin (By bin) or a note (By note) to be moved. Higher = only louder material is snapped.",

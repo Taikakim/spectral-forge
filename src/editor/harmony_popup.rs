@@ -41,7 +41,7 @@ const PITCH_SOURCES: &[(PitchSource, &str, &str)] = &[
     (PitchSource::Spectrum, "Spectrum",
      "Spectrum — the chord is read from the whole spectrum of this input, major or minor only. This is the original Chordification behaviour."),
     (PitchSource::Notes, "Notes",
-     "Notes — the chord comes from the tracked notes of this input. Steadier than Spectrum, with nine chord types; it is held for 1 s after the notes fade."),
+     "Notes — the chord comes from the tracked notes of this input. Steadier than Spectrum, with nine chord types; about 2 s after the notes stop the chord fades from memory, then is held 1 s."),
     (PitchSource::SidechainNotes, "Sidechain notes",
      "Sidechain notes — the chord comes from the tracked notes of the sidechain input, nine chord types. Needs an aux input; without one the audio passes through."),
     (PitchSource::Midi, "MIDI",
@@ -52,7 +52,7 @@ const CHORD_SNAPS: &[(ChordSnap, &str, &str)] = &[
     (ChordSnap::ByBin, "By bin",
      "By bin — every out-of-chord bin moves to the nearest chord tone on its own. Works on any material, but a note's partials can drift apart."),
     (ChordSnap::ByNote, "By note",
-     "By note — each tracked note moves whole, so its timbre holds. Needs tonal material. It hears the plugin's dry input: after another effect it moves where the dry partials were."),
+     "By note — each tracked note moves whole, so its timbre holds. Needs tonal material. It hears the plugin's dry input: after an earlier slot in the plugin it moves where the dry partials were."),
 ];
 
 pub fn pitch_source_label(src: PitchSource) -> &'static str {

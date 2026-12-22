@@ -728,13 +728,6 @@ fn one_euro_step(x: &mut f32, dx: &mut f32, raw: f32, dt: f32, a_d: f32, fc_min:
     *x += a * (raw - *x);
 }
 
-/// Evidence weight for a partial `db_above` dB over the tracker threshold.
-/// The pure function lives in `dsp::note_tracker` (the pitch hub uses it too); the theme
-/// constants `PARTIAL_CALM_W_MIN` / `PARTIAL_CALM_W_FULL_DB` are its parameters.
-fn calm_weight(db_above: f32) -> f32 {
-    evidence_weight(db_above)
-}
-
 /// The Calm filter proper, generic over the item kept per id (`CompactPartial` for partials,
 /// `CompactNote` for notes), so partials and notes run the very same evidence, glide, hold,
 /// fade and take-over maths. `cap` bounds every list (`MAX_TRACKS` / `MAX_NOTES`).
@@ -830,7 +823,7 @@ impl<T: Copy> CalmCore<T> {
                     let raw = median_of(&e.ring, e.ring_len);
                     one_euro_step(&mut e.x[0], &mut e.dx[0], raw, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_OCT);
                     one_euro_step(&mut e.x[1], &mut e.dx[1], p.level_db, dt, a_d, fc_min, th::PARTIAL_CALM_BETA_DB);
-                    e.evidence += dt * calm_weight(p.level_db - threshold_db);
+                    e.evidence += dt * evidence_weight(p.level_db - threshold_db);
                     if e.evidence >= calm_s {
                         e.drawn = true;
                     }
@@ -888,7 +881,7 @@ impl<T: Copy> CalmCore<T> {
                     h
                 }
                 None => {
-                    let w = calm_weight(p.level_db - threshold_db);
+                    let w = evidence_weight(p.level_db - threshold_db);
                     let evidence = dt * w;
                     CalmEntry {
                         id: p.id,
@@ -2387,7 +2380,7 @@ impl NotesLayers {
 /// Feeds the pitch memory from the note Calm after `calm.push_notes(..)` of the frame at
 /// `frame_hop`: starts the hop (`begin_hop` ages the memory, clears it on a sample-rate or FFT
 /// size change) and credits every live (not held or fading) note at its Calm-smoothed pitch,
-/// with the evidence weight `calm_weight(level - threshold_db)`. `threshold_db` is
+/// with the evidence weight `evidence_weight(level - threshold_db)`. `threshold_db` is
 /// `note_frame_threshold_db` of the frame. Returns the hop duration in seconds (0.0 for an
 /// unusable sample rate or FFT size).
 pub fn feed_note_memory(
@@ -2401,7 +2394,7 @@ pub fn feed_note_memory(
     let dt = mem.begin_hop(frame_hop, sample_rate, fft_size);
     for d in calm.visible_notes().filter(|d| d.live) {
         let n = d.note;
-        mem.add(n.f0_hz, n.level_db, n.confidence, calm_weight(n.level_db - threshold_db), dt);
+        mem.add(n.f0_hz, n.level_db, n.confidence, evidence_weight(n.level_db - threshold_db), dt);
     }
     dt
 }

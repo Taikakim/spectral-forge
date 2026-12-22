@@ -1,6 +1,6 @@
 # Pitch source hub, and Chordification that follows it (design)
 
-> **Status: IMPLEMENTED (2026-12-22, `feature/next-gen-modules-plans`; Bitwig check pending).** Approved by Kim 2026-12-22.
+> **Status: IN PROGRESS (built 2026-12-22; Bitwig check pending).** Approved by Kim 2026-12-22.
 > Deviations from this text are listed under "As built" at the end. Check `docs/superpowers/STATUS.md` before relying on this document.
 
 ## 1. Intent

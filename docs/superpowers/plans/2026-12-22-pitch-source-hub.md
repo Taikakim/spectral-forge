@@ -1,6 +1,6 @@
 # Pitch Source Hub + Chordification Implementation Plan
 
-> **Status: IMPLEMENTED (2026-12-22, `feature/next-gen-modules-plans`; Bitwig check pending: `docs/superpowers/2026-12-22-pitch-hub-bitwig-checklist.md`).** Check `docs/superpowers/STATUS.md`.
+> **Status: IN PROGRESS (built 2026-12-22; Bitwig check pending: `docs/superpowers/2026-12-22-pitch-hub-bitwig-checklist.md`).** Check `docs/superpowers/STATUS.md`.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
