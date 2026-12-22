@@ -428,6 +428,10 @@ pub trait SpectralModule: Send {
     /// Update the Inharmonic sub-mode (Stiffness/Bessel/Prime) for Harmony modules.
     /// No-op for all other types.
     fn set_harmony_inharmonic_submode(&mut self, _: crate::dsp::modules::harmony::HarmonyInharmonicSubmode) {}
+    /// Update the pitch source for Chordification (Harmony modules). No-op for all other types.
+    fn set_pitch_source(&mut self, _: crate::dsp::pitch_hub::PitchSource) {}
+    /// Update the Chordification snap style (Harmony modules). No-op for all other types.
+    fn set_chord_snap(&mut self, _: crate::dsp::pitch_hub::ChordSnap) {}
 
     /// Update the arpeggiator step grid for Rhythm modules. Default no-op for all other types.
     fn set_arp_grid(&mut self, _: crate::dsp::modules::rhythm::ArpGrid) {}

@@ -490,3 +490,69 @@ fn companding_attenuates_harmonic_class_when_coefficient_high() {
         bins[333].norm(), snapshot[333].norm(),
     );
 }
+
+// ── Pitch source / chord snap push (pitch hub, Task 2) ───────────────────────
+
+use std::sync::{Arc, Mutex};
+use spectral_forge::dsp::fx_matrix::FxMatrix;
+use spectral_forge::dsp::pitch_hub::{ChordSnap, PitchSource};
+
+/// Records the pitch settings FxMatrix pushes into it.
+struct PitchSpy {
+    seen: Arc<Mutex<(PitchSource, ChordSnap)>>,
+}
+impl SpectralModule for PitchSpy {
+    fn process(
+        &mut self,
+        _channel: usize,
+        _stereo_link: StereoLink,
+        _target: FxChannelTarget,
+        _bins: &mut [Complex<f32>],
+        _sidechain: Option<&[f32]>,
+        _curves: &[&[f32]],
+        suppression_out: &mut [f32],
+        _physics: Option<&mut spectral_forge::dsp::bin_physics::BinPhysics>,
+        _ctx: &ModuleContext<'_>,
+    ) {
+        suppression_out.fill(0.0);
+    }
+    fn reset(&mut self, _sample_rate: f32, _fft_size: usize) {}
+    fn module_type(&self) -> ModuleType { ModuleType::Harmony }
+    fn num_curves(&self) -> usize { 0 }
+    fn set_pitch_source(&mut self, s: PitchSource) { self.seen.lock().unwrap().0 = s; }
+    fn set_chord_snap(&mut self, s: ChordSnap) { self.seen.lock().unwrap().1 = s; }
+}
+
+#[test]
+fn harmony_module_stores_pitch_source_and_snap() {
+    let mut m = HarmonyModule::new();
+    assert_eq!(m.pitch_source(), PitchSource::Spectrum);
+    assert_eq!(m.chord_snap(), ChordSnap::ByBin);
+    SpectralModule::set_pitch_source(&mut m, PitchSource::SidechainNotes);
+    SpectralModule::set_chord_snap(&mut m, ChordSnap::ByNote);
+    assert_eq!(m.pitch_source(), PitchSource::SidechainNotes);
+    assert_eq!(m.chord_snap(), ChordSnap::ByNote);
+}
+
+#[test]
+fn fx_matrix_pushes_pitch_source_and_snap_to_harmony_slots() {
+    let mut types = [ModuleType::Empty; 9];
+    types[8] = ModuleType::Master;
+    let mut fm = FxMatrix::new(48_000.0, 2048, &types);
+    let seen: Vec<_> = (0..2)
+        .map(|_| Arc::new(Mutex::new((PitchSource::Spectrum, ChordSnap::ByBin))))
+        .collect();
+    fm.slots[1] = Some(Box::new(PitchSpy { seen: seen[0].clone() }));
+    fm.slots[4] = Some(Box::new(PitchSpy { seen: seen[1].clone() }));
+
+    let mut sources = [PitchSource::Spectrum; 9];
+    let mut snaps = [ChordSnap::ByBin; 9];
+    sources[1] = PitchSource::Notes;
+    snaps[1] = ChordSnap::ByNote;
+    sources[4] = PitchSource::Midi;
+    fm.set_pitch_sources(&sources);
+    fm.set_chord_snaps(&snaps);
+
+    assert_eq!(*seen[0].lock().unwrap(), (PitchSource::Notes, ChordSnap::ByNote));
+    assert_eq!(*seen[1].lock().unwrap(), (PitchSource::Midi, ChordSnap::ByBin));
+}

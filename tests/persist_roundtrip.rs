@@ -54,6 +54,7 @@ fn persist_roundtrip_all_keys_present() {
         "slot_past_mode", "slot_past_sort_key",
         "slot_kinetics_mode", "slot_kinetics_well_source", "slot_kinetics_mass_source",
         "slot_harmony_mode", "slot_harmony_inharmonic_submode",
+        "slot_pitch_source", "slot_chord_snap",
         "slot_arp_grid", "slot_arp_trigger_source", "slot_curve_nodes",
         "editing_curve", "route_matrix", "fx_module_names",
         "fx_module_targets", "fx_route_matrix", "graph_db_max",
@@ -276,4 +277,35 @@ fn settings_new_fields_default_and_roundtrip() {
     let before = *q.partials_overlay.lock();
     let got = load(r#"{"bar_fill":"NaN"}"#);
     assert_eq!(got, before);
+}
+
+#[test]
+fn pitch_source_and_chord_snap_roundtrip() {
+    use spectral_forge::dsp::pitch_hub::{ChordSnap, PitchSource};
+    let p1 = SpectralForgeParams::default();
+    assert_eq!(*p1.slot_pitch_source.lock(), [PitchSource::Spectrum; 9]);
+    assert_eq!(*p1.slot_chord_snap.lock(), [ChordSnap::ByBin; 9]);
+    p1.slot_pitch_source.lock()[3] = PitchSource::Midi;
+    p1.slot_chord_snap.lock()[3] = ChordSnap::ByNote;
+    let serialized = p1.serialize_fields();
+    let p2 = SpectralForgeParams::default();
+    p2.deserialize_fields(&serialized);
+    assert_eq!(p2.slot_pitch_source.lock()[3], PitchSource::Midi);
+    assert_eq!(p2.slot_chord_snap.lock()[3], ChordSnap::ByNote);
+    assert_eq!(p2.slot_pitch_source.lock()[0], PitchSource::Spectrum);
+    assert_eq!(p2.slot_chord_snap.lock()[0], ChordSnap::ByBin);
+}
+
+#[test]
+fn old_project_without_pitch_keys_loads_defaults() {
+    use spectral_forge::dsp::pitch_hub::{ChordSnap, PitchSource};
+    let p1 = SpectralForgeParams::default();
+    let mut serialized = p1.serialize_fields();
+    serialized.remove("slot_pitch_source");
+    serialized.remove("slot_chord_snap");
+    // Keys absent: a fresh instance keeps the defaults.
+    let p3 = SpectralForgeParams::default();
+    p3.deserialize_fields(&serialized);
+    assert_eq!(*p3.slot_pitch_source.lock(), [PitchSource::Spectrum; 9]);
+    assert_eq!(*p3.slot_chord_snap.lock(), [ChordSnap::ByBin; 9]);
 }

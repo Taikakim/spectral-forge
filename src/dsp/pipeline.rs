@@ -1096,6 +1096,12 @@ impl Pipeline {
         if let Some(subs) = params.slot_harmony_inharmonic_submode.try_lock() {
             self.fx_matrix.set_harmony_inharmonic_submodes(&*subs);
         }
+        if let Some(sources) = params.slot_pitch_source.try_lock() {
+            self.fx_matrix.set_pitch_sources(&*sources);
+        }
+        if let Some(snaps) = params.slot_chord_snap.try_lock() {
+            self.fx_matrix.set_chord_snaps(&*snaps);
+        }
 
         // Propagate rhythm modes + grids each block (try_lock is non-blocking; skipped if GUI holds lock).
         // The two locks are independent — if either is held by GUI, skip dispatch this block;

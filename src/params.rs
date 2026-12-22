@@ -241,6 +241,10 @@ pub struct SpectralForgeParams {
     pub slot_harmony_mode: Arc<Mutex<[crate::dsp::modules::harmony::HarmonyMode; 9]>>,
     /// Per-slot Stiffness/Bessel/Prime sub-mode for Harmony's Inharmonic mode.
     pub slot_harmony_inharmonic_submode: Arc<Mutex<[crate::dsp::modules::harmony::HarmonyInharmonicSubmode; 9]>>,
+    /// Per-slot pitch source for Harmony's Chordification (Spectrum / Notes / Sidechain / MIDI).
+    pub slot_pitch_source: Arc<Mutex<[crate::dsp::pitch_hub::PitchSource; 9]>>,
+    /// Per-slot Chordification snap style (By bin / By note).
+    pub slot_chord_snap: Arc<Mutex<[crate::dsp::pitch_hub::ChordSnap; 9]>>,
 
     /// Per-slot 8-voice × 8-step grid for `RhythmModule`'s Arpeggiator mode. One mutex over the
     /// array; UI panel writes, audio thread reads each block.
@@ -462,6 +466,8 @@ impl Default for SpectralForgeParams {
             slot_kinetics_mass_source: Arc::new(Mutex::new([crate::dsp::modules::kinetics::MassSource::default();   9])),
             slot_harmony_mode:                Arc::new(Mutex::new([crate::dsp::modules::harmony::HarmonyMode::default(); 9])),
             slot_harmony_inharmonic_submode:  Arc::new(Mutex::new([crate::dsp::modules::harmony::HarmonyInharmonicSubmode::default(); 9])),
+            slot_pitch_source:                Arc::new(Mutex::new([crate::dsp::pitch_hub::PitchSource::default(); 9])),
+            slot_chord_snap:                  Arc::new(Mutex::new([crate::dsp::pitch_hub::ChordSnap::default(); 9])),
             slot_arp_grid:    Arc::new(Mutex::new([ArpGrid::default();    9])),
             slot_arp_trigger_source: Arc::new(Mutex::new([ArpTriggerSource::Bpm; 9])),
             slot_sc_gain_db: Arc::new(Mutex::new([0.0f32; 9])),
@@ -1182,6 +1188,8 @@ unsafe impl Params for SpectralForgeParams {
         persist_out!("slot_kinetics_mass_source",  slot_kinetics_mass_source);
         persist_out!("slot_harmony_mode",                slot_harmony_mode);
         persist_out!("slot_harmony_inharmonic_submode",  slot_harmony_inharmonic_submode);
+        persist_out!("slot_pitch_source",                slot_pitch_source);
+        persist_out!("slot_chord_snap",                  slot_chord_snap);
         persist_out!("slot_arp_grid",      slot_arp_grid);
         persist_out!("slot_arp_trigger_source", slot_arp_trigger_source);
         persist_out!("slot_curve_nodes",   slot_curve_nodes);
@@ -1249,6 +1257,8 @@ unsafe impl Params for SpectralForgeParams {
                 "slot_kinetics_mass_source"  => persist_in!("slot_kinetics_mass_source",  slot_kinetics_mass_source,  data),
                 "slot_harmony_mode"                => persist_in!("slot_harmony_mode",                slot_harmony_mode,                data),
                 "slot_harmony_inharmonic_submode"  => persist_in!("slot_harmony_inharmonic_submode",  slot_harmony_inharmonic_submode,  data),
+                "slot_pitch_source"                => persist_in!("slot_pitch_source",                slot_pitch_source,                data),
+                "slot_chord_snap"                  => persist_in!("slot_chord_snap",                  slot_chord_snap,                  data),
                 "slot_arp_grid"       => persist_in!("slot_arp_grid",       slot_arp_grid,       data),
                 "slot_arp_trigger_source" => persist_in!("slot_arp_trigger_source", slot_arp_trigger_source, data),
                 "slot_curve_nodes"    => persist_in!("slot_curve_nodes",   slot_curve_nodes,   data),

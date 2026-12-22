@@ -504,6 +504,26 @@ impl FxMatrix {
         }
     }
 
+    /// Propagate per-slot PitchSource from params to Harmony module instances.
+    /// Called once per audio block (before process_hop).
+    pub fn set_pitch_sources(&mut self, sources: &[crate::dsp::pitch_hub::PitchSource; 9]) {
+        for s in 0..MAX_SLOTS {
+            if let Some(ref mut m) = self.slots[s] {
+                m.set_pitch_source(sources[s]);
+            }
+        }
+    }
+
+    /// Propagate per-slot ChordSnap from params to Harmony module instances.
+    /// Called once per audio block (before process_hop).
+    pub fn set_chord_snaps(&mut self, snaps: &[crate::dsp::pitch_hub::ChordSnap; 9]) {
+        for s in 0..MAX_SLOTS {
+            if let Some(ref mut m) = self.slots[s] {
+                m.set_chord_snap(snaps[s]);
+            }
+        }
+    }
+
     /// Propagate per-slot RhythmMode + ArpGrid from params to RhythmModule instances.
     /// Called once per audio block (before process_hop).
     pub fn set_rhythm_modes_and_grids(

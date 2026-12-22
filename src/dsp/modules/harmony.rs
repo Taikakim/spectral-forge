@@ -28,6 +28,8 @@ pub enum HarmonyInharmonicSubmode {
 pub struct HarmonyModule {
     mode:               HarmonyMode,
     inharmonic_submode: HarmonyInharmonicSubmode,
+    pitch_source:       crate::dsp::pitch_hub::PitchSource,
+    chord_snap:         crate::dsp::pitch_hub::ChordSnap,
     sample_rate:        f32,
     fft_size:           usize,
     num_bins:           usize,
@@ -67,6 +69,8 @@ impl HarmonyModule {
         Self {
             mode: HarmonyMode::default(),
             inharmonic_submode: HarmonyInharmonicSubmode::default(),
+            pitch_source: crate::dsp::pitch_hub::PitchSource::default(),
+            chord_snap: crate::dsp::pitch_hub::ChordSnap::default(),
             sample_rate: 48_000.0,
             fft_size: 2048,
             num_bins: 1025,
@@ -91,6 +95,8 @@ impl HarmonyModule {
         self.inharmonic_submode = m;
     }
     pub fn mode(&self) -> HarmonyMode { self.mode }
+    pub fn pitch_source(&self) -> crate::dsp::pitch_hub::PitchSource { self.pitch_source }
+    pub fn chord_snap(&self) -> crate::dsp::pitch_hub::ChordSnap { self.chord_snap }
     pub fn inharmonic_submode(&self) -> HarmonyInharmonicSubmode {
         self.inharmonic_submode
     }
@@ -730,6 +736,12 @@ impl SpectralModule for HarmonyModule {
     }
     fn set_harmony_inharmonic_submode(&mut self, m: crate::dsp::modules::harmony::HarmonyInharmonicSubmode) {
         self.set_inharmonic_submode(m);
+    }
+    fn set_pitch_source(&mut self, s: crate::dsp::pitch_hub::PitchSource) {
+        self.pitch_source = s;
+    }
+    fn set_chord_snap(&mut self, s: crate::dsp::pitch_hub::ChordSnap) {
+        self.chord_snap = s;
     }
 
     #[cfg(any(test, feature = "probe"))]
