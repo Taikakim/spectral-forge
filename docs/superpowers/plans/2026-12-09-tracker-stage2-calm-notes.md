@@ -529,12 +529,12 @@ impl NoteTracker { pub fn new() -> Self; pub fn reset(&mut self, sample_rate: f3
 ```
 
 `NoteConfig` gains:
-- `pitch_gate_cents: f32` (default `150`, applied around the Kalman-predicted f0);
-- `timbre_max_db: f32` (default `9.0`; mean absolute dB difference over the profile bins present
-  in both);
+- `pitch_gate_cents: f32` (default `150`, applied around the Kalman-predicted f0; **now 100**, see the design's "Tuning (2026-12-22)");
+- `timbre_max_db: f32` (default `9.0`, **now 5.0**; mean absolute dB difference over the profile bins
+  present in both);
 - `profile_tau_s: f32` (default `0.5`);
-- `coast_hops: u32` (default `2`);
-- `fade_hops: u32` (default `2`).
+- `coast_hops: u32` (default `2`) and `fade_hops: u32` (default `2`) — **replaced** by `coast_ms` /
+  `fade_ms` (40 ms each, derived into finder hops), see the design's "Tuning (2026-12-22)".
 
 **Linking order:**
 1. **Membership:** a series continues note N when series members whose partial ids are in N's
@@ -557,7 +557,7 @@ impl NoteTracker { pub fn new() -> Self; pub fn reset(&mut self, sample_rate: f3
   - `filter_sweep_keeps_note`: a saw at A3 under a 500 Hz → 4 kHz sweep over 1 s gives 1 id.
   - `crossing_voices_keep_ids`: a saw (1/h) gliding up through a square (odd harmonics) gliding
     down. Each keeps its id after the crossing; assert by f0 direction after the crossing.
-  - `silence_kills_notes` (Review Focus 3): notes die within `coast_hops + fade_hops + 2` hops;
+  - `silence_kills_notes` (Review Focus 3): notes die within `coast + fade + 2` hops (now 40 ms + 40 ms, 8 + 2 hops at 2048);
     the output contains no NaN.
   - no allocation in `process_hop`.
 - [ ] **Steps 2–4:** fail → implement → pass.

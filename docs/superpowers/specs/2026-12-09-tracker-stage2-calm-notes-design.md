@@ -319,6 +319,38 @@ Runs per channel after the tracker, on its `Partial`s, only when gated (§5).
 - **Known limit:** two voices crossing in the bass (150 to 300 Hz) lose one voice's id (an
   `#[ignore]`d test pins it); at 400 to 800 Hz ids are kept.
 
+**Tuning (2026-12-22).** Kim reported that on a busy mix the note layer feels sticky and joins
+consecutive notes into one gliding note. Measured offline on the full mix (FFT 2048, 48 kHz) and on
+synthetic MIDI proxies (the exported stems held no isolated bass; numbers only, no audio in the
+repo). Causes: a dense mix gives 150 to 230 partials per hop, so the finder returns series at almost
+any f0; a note matched to one gets a large Kalman rate, its prediction slides 50 to 100 cents per
+finder hop, and the next series within the pitch gate and the timbre limit continued it (94 % of
+within-note steps of 80 cents or more were pitch-and-timbre links). An unmatched note also
+reported the still-extrapolating prediction, and coast / fade counted finder hops, so a dead note
+lived about 341 ms at FFT 8192. Four changes, all in `src/dsp/note_tracker/`:
+- `NoteConfig::timbre_max_db` 9 to 5 dB;
+- `NoteConfig::pitch_gate_cents` 150 to 100 (the gate and the Kalman prediction used for linking
+  are unchanged otherwise);
+- an unmatched (Coasting or Dying) note holds the f0 it had when it was last matched. Born and
+  Active notes still report the Kalman prediction between finder hops;
+- `NoteConfig::coast_hops` / `fade_hops` are replaced by `coast_ms` / `fade_ms` (default 40 ms
+  each). The tracker derives finder-hop counts `ceil(ms / 1000 / (hop_s * finder_every))`, at least
+  1 (`ms <= 0` means no phase). At 2048 / 48 kHz that is 2 and 2, exactly the old behaviour; at 8192
+  it is 1 and 1.
+
+Measured (FFT 2048): full-mix within-note steps of 80 cents or more 1730 to 172 (150 cents or more:
+851 to 53), displayed f0 drift of coasting or dying notes p90 3691 cents to 0, share of hops with
+more than 4 live notes 99.9 % to 58.6 %; busy-mix melody test (127 notes) merged tracks 16 to 0
+(missed notes 11 to 12); synthetic bass 11 tracks, 0 missed, 0 merged, unchanged. At FFT 8192 the
+bass note overhang past its note-off falls from 410 to 252 ms (median).
+
+Cost: a wide vibrato (+-100 cents at 5.5 Hz) can now split a note once (vib100 proxy: 4 to 6
+tracks; +-50 cents is unaffected, 4 tracks). FFT 8192 is too long for fast melodic material: in
+the 127-note melody proxy it misses 39 notes with the old settings and 48 with the new (81 on the
+busy mix), where 2048 misses none (12 on the busy mix), so use 2048 for such
+material. Rejected by the investigation: splitting a note on a pitch jump (it splits glides) and
+centring the gate on the last measurement (notes get stickier, one lived 12 s).
+
 **Output** (fixed capacity, no allocation): `ctx.notes: Option<&[Note]>` and `ctx.sc_notes`.
 
 ```rust
