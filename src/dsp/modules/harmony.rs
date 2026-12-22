@@ -1085,7 +1085,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[0, 1, 3, 5],
             label_overrides: &[],
             help_for:        |_| "",
-            mode_overview:   Some("Chordification: snaps out-of-chord bins toward the nearest in-chord pitch class; SPREAD controls snap radius."),
+            mode_overview:   Some("Chordification: snaps out-of-chord bins (or whole notes) toward the chord from the chosen Pitch source; SPREAD controls snap radius."),
         },
         1 => super::CurveLayout {
             // Undertone: peak detection via THRESHOLD; AMOUNT scales partial amplitudes;

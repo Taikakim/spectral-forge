@@ -529,8 +529,8 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
 
         // ── Harmony (SC: no) ──
         // 0=Chordification  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 5=MIX]
-        (ModuleType::Harmony, 0, 0) => "Chordification · AMOUNT — pull strength toward the nearest of 24 major/minor chord templates. 0 = no snap, 1 = full pitch-class quantize.",
-        (ModuleType::Harmony, 0, 1) => "Chordification · THRESHOLD — minimum bin magnitude to vote in the chromagram. Higher = stronger peaks decide the chord.",
+        (ModuleType::Harmony, 0, 0) => "Chordification · AMOUNT — pull strength toward the chord (set by Pitch source in the mode popup). 0 = no snap, 1 = full pitch-class quantize.",
+        (ModuleType::Harmony, 0, 1) => "Chordification · THRESHOLD — minimum level for a bin (By bin) or a note (By note) to be moved. Higher = only louder material is snapped.",
         (ModuleType::Harmony, 0, 3) => "Chordification · SPREAD — snap radius around each in-chord pitch class. Tight = aggressive; wide = subtle harmonization.",
         (ModuleType::Harmony, 0, 5) => "Chordification · MIX — wet/dry of chordified spectrum vs original.",
         // 1=Undertone  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 4=COEFFICIENT, 5=MIX]
