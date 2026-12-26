@@ -462,6 +462,52 @@ When adding a new mode-bearing module:
 - [ ] Verify the active set matches what the DSP actually consumes — a curve listed as active but ignored by DSP, or read by DSP but not in `active`, is the *same kind* of bug the legacy "always show 5 tabs" approach produced. The whole point of `active` is that it tells the truth.
 - [ ] Add a `tests/<module>_layout.rs` regression assertion: every visible curve in every layout has non-empty `help_for(idx)`.
 
+### Mode-specific curve names — required, mostly missing (Kim, 2026-12-27)
+
+**Rule.** Every curve tab in the top bar is named for what that curve does *in the current
+mode*, not with the module's generic slot name. Example: Harmony › Chordification's AMOUNT
+should read something like "Pull Strength", and its SPREAD something like "Snap Radius".
+The names follow the `active_layout` mode switch exactly as the tab set already does.
+
+**Consistency across modules.**
+- The same meaning gets the same word in every module. Pick one term per concept and reuse it.
+  For example, use "Mix" everywhere for wet/dry, and "Threshold" only for a level gate in dB.
+- A different meaning gets a different word, even when it sits on the same curve index.
+- Keep names short enough for the tab button at the narrowest editor width: aim for 14 characters or fewer.
+- The curve's axis unit and hover text (§1, §3) must agree with the new name. If a mode reuses a
+  curve with a different physical meaning, the display config needs that mode's range and unit as
+  well, not only a new label. Treat that as part of the same change.
+- The per-curve help text (`help_for`) is written at the same time, using the same term.
+
+**Current state (audit 2026-12-27).** The mechanism exists and works. `label_overrides` in
+`CurveLayout` is read by the top bar in `editor_ui.rs`, and Past is the only module that uses
+it. Every other mode-bearing module ships empty `label_overrides: &[]`, so the tabs show the
+generic names. Per-mode help text mostly exists already. It lives either in the layout's
+`help_for` (Past, Future) or in the central `multi_mode_curve_help` table in
+`editor/help_box.rs` (all the others). It uses the generic names too, for example
+"Phase Phaser · AMOUNT — …".
+
+| Module | Modes | Name overrides | Per-mode help |
+|---|---|---|---|
+| Past | 5 | done | `help_for` |
+| Future | 2 | none | `help_for` |
+| Harmony | 8 | none | help_box table |
+| Circuit | 11 | none | help_box table |
+| Life | 10 | none | help_box table |
+| Kinetics | 8 | none | help_box table |
+| Modulate | 8 | none | help_box table |
+| Rhythm | 3 | none | help_box table |
+| Geometry | 2 | none | help_box table |
+| Punch | 2 | none | help_box table |
+
+**To do when this is picked up.**
+1. Write one glossary table here: concept, then the chosen term.
+2. Fill `label_overrides` for every mode, starting with Harmony, and rename the curve in its
+   help text to match ("Chordification · Pull Strength — …").
+3. Check each name against what the DSP actually reads.
+4. Add a test asserting non-empty help for every active curve (the checklist item above) and
+   no tab label over the length limit.
+
 ## 9. Lessons learned (2026-05-08)
 
 Patterns that surfaced repeatedly during the D + E sweep and the help-system overhauls. Useful future-proofing:
