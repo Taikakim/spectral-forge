@@ -169,8 +169,75 @@ fn circuit_level_recovers_quickly_after_a_loud_to_quiet_step() {
             let (early, settled) = measure_step(T::Circuit, &*f, 10.0, -20.0);
             // The steady state at -20 dB, from a run that never saw the loud passage.
             let (_, steady) = measure_scaled(T::Circuit, &*f, -20.0, DEFAULT_FFT);
-            if !((early - settled).abs() <= 3.0 && (settled - steady).abs() <= 3.0) {
+            eprintln!("{mode}: early {early:.2}, settled {settled:.2}, steady {steady:.2}");
+            if !((early - steady).abs() <= 3.0 && (settled - steady).abs() <= 3.0) {
                 fails.push(format!("{mode}: first 0.3 s after the drop {early:.1} dB, settled {settled:.1} dB, steady state at -20 dB {steady:.1} dB"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// Mean of the finite values of `v[from..to]`.
+fn mean_db(v: &[f32], from: usize, to: usize) -> f32 {
+    let w: Vec<f32> = v[from..to].iter().copied().filter(|x| x.is_finite()).collect();
+    w.iter().sum::<f32>() / w.len().max(1) as f32
+}
+
+/// Notes of 0.3 s with 50 ms gaps (staccato, drums): the level of each note's first blocks must be
+/// within 3 dB of its sustained level. A make-up gain that falls during the gap would start every
+/// note well under and swell back.
+#[test]
+fn circuit_note_onsets_after_short_gaps_keep_their_level() {
+    big_stack(|| {
+        const PERIOD: usize = 16_800; // 0.35 s
+        const GAP: usize = 2_400;     // 50 ms
+        let gate = |i: usize| if i % PERIOD < PERIOD - GAP { 1.0f32 } else { 0.0 };
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Circuit) {
+            if !matches!(mode.as_str(), "TransformerSaturation" | "BiasFuzz" | "CrossoverDistortion") { continue; }
+            let blocks = 12 * PERIOD / BLOCK;
+            let lv = block_levels(T::Circuit, &*f, blocks, &gate);
+            let (mut onset, mut sustained, mut n) = (0.0f32, 0.0f32, 0);
+            for p in 5..11 {
+                // First output block of the note: its start plus the pipeline latency.
+                let b0 = (p * PERIOD + 2048 + BLOCK - 1) / BLOCK;
+                onset += mean_db(&lv, b0, b0 + 3);
+                sustained += mean_db(&lv, b0 + 8, b0 + 18);
+                n += 1;
+            }
+            let (onset, sustained) = (onset / n as f32, sustained / n as f32);
+            eprintln!("{mode}: onset {onset:.2} dB, sustained {sustained:.2} dB");
+            if !((onset - sustained).abs() <= 3.0) {
+                fails.push(format!("{mode}: note onset {onset:.1} dB vs sustained {sustained:.1} dB"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// A quiet entry after digital silence (a loud passage, 1 s of zeros, then -20 dB) must not start
+/// boosted by the loud passage's make-up gain: the loudest of its first 4 blocks is within 3 dB of its settled level.
+#[test]
+fn circuit_quiet_entry_after_silence_is_not_boosted() {
+    big_stack(|| {
+        const LOUD: usize = 48_000;          // 1 s at +10 dB
+        const SILENCE: usize = 48_000;       // 1 s of zeros
+        let g = |i: usize| -> f32 {
+            if i < LOUD { 10f32.powf(0.5) } else if i < LOUD + SILENCE { 0.0 } else { 0.1 }
+        };
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Circuit) {
+            if !matches!(mode.as_str(), "TransformerSaturation" | "BiasFuzz" | "CrossoverDistortion") { continue; }
+            let blocks = (LOUD + SILENCE) / BLOCK + 120;
+            let lv = block_levels(T::Circuit, &*f, blocks, &g);
+            let b0 = (LOUD + SILENCE + 2048 + BLOCK - 1) / BLOCK;
+            // The loudest of the first 4 blocks (a boost lasts 2 to 3 hops, a mean would hide it).
+            let entry = lv[b0..b0 + 4].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let settled = mean_db(&lv, b0 + 60, b0 + 100);
+            eprintln!("{mode}: entry {entry:.1} dB, settled {settled:.1} dB");
+            if !((entry - settled).abs() <= 3.0) {
+                fails.push(format!("{mode}: entry {entry:.1} dB vs settled {settled:.1} dB"));
             }
         }
         assert!(fails.is_empty(), "{}", fails.join("\n"));

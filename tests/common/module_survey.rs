@@ -163,17 +163,19 @@ pub fn measure_scaled(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), input_db: 
 }
 
 /// Loud-to-quiet step: 1 s of the rich signal at `hi_db`, then 4.5 s of it at `lo_db`. Returns the
-/// level (wet / empty-slot energy, dB) over the first 0.3 s after the drop and over the last 100
-/// blocks of the quiet run (settled). A level-matching mode must not stay at the loud passage's
-/// gain after the drop.
+/// level (wet / empty-slot energy, dB) as the mean of the per-block levels over the 0.3 s that start
+/// after the pipeline latency (`fft / BLOCK` blocks plus one: until then the output is still the
+/// loud passage), and over the last 100 blocks of the quiet run (settled). Per-block dB, so a short
+/// overshoot counts by its duration, not by its energy.
 pub fn measure_step(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, lo_db: f32) -> (f32, f32) {
     const HI: usize = 94;       // 1 s
     const LO: usize = 420;      // 4.5 s
     const EARLY: usize = 28;    // 0.3 s
+    const LATENCY: usize = DEFAULT_FFT / BLOCK + 1;
     const SETTLED: usize = 100;
     let mut wet = make_rig(ty, set_mode, DEFAULT_FFT, Curves::Defaults);
     let mut dry = make_rig(T::Empty, &|_| {}, DEFAULT_FFT, Curves::Defaults);
-    let (mut ew_e, mut er_e, mut ew_s, mut er_s) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut sum_e, mut n_e, mut sum_s, mut n_s) = (0.0f64, 0usize, 0.0f64, 0usize);
     for b in 0..HI + LO {
         let g = 10f32.powf(if b < HI { hi_db } else { lo_db } / 20.0);
         let mut x = rich(b * BLOCK, BLOCK, 1);
@@ -182,18 +184,50 @@ pub fn measure_step(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, 
         let mut c = x;
         process_block(&mut wet, &mut a, None);
         process_block(&mut dry, &mut c, None);
-        let early = b >= HI && b < HI + EARLY;
+        let early = b >= HI + LATENCY && b < HI + LATENCY + EARLY;
         let settled = b >= HI + LO - SETTLED;
         if early || settled {
+            let (mut ew, mut er) = (0.0f64, 0.0f64);
             for ch in 0..2 {
                 for (p, q) in a[ch].iter().zip(&c[ch]) {
-                    let (p, q) = (*p as f64, *q as f64);
-                    if early { ew_e += p * p; er_e += q * q; } else { ew_s += p * p; er_s += q * q; }
+                    ew += (*p as f64).powi(2);
+                    er += (*q as f64).powi(2);
                 }
             }
+            let db = 10.0 * (ew.max(1e-30) / er.max(1e-30)).log10();
+            if early { sum_e += db; n_e += 1; } else { sum_s += db; n_s += 1; }
         }
     }
-    ((10.0 * (ew_e / er_e.max(1e-30)).log10()) as f32, (10.0 * (ew_s / er_s.max(1e-30)).log10()) as f32)
+    ((sum_e / n_e as f64) as f32, (sum_s / n_s as f64) as f32)
+}
+
+/// Per-block level (wet / empty-slot energy, dB; NaN where the reference block is silent) of `ty` +
+/// mode on the rich signal multiplied sample by sample by `gain(sample_index)`, default curves,
+/// FFT `DEFAULT_FFT`. For tests that shape the input over time (gaps, steps, silence). The output
+/// lags the input by `DEFAULT_FFT` samples.
+pub fn block_levels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), blocks: usize, gain: &dyn Fn(usize) -> f32) -> Vec<f32> {
+    let mut wet = make_rig(ty, set_mode, DEFAULT_FFT, Curves::Defaults);
+    let mut dry = make_rig(T::Empty, &|_| {}, DEFAULT_FFT, Curves::Defaults);
+    let mut out = Vec::with_capacity(blocks);
+    for b in 0..blocks {
+        let mut x = rich(b * BLOCK, BLOCK, 1);
+        for ch in x.iter_mut() {
+            for (i, v) in ch.iter_mut().enumerate() { *v *= gain(b * BLOCK + i); }
+        }
+        let mut a = x.clone();
+        let mut c = x;
+        process_block(&mut wet, &mut a, None);
+        process_block(&mut dry, &mut c, None);
+        let (mut ew, mut er) = (0.0f64, 0.0f64);
+        for ch in 0..2 {
+            for (p, q) in a[ch].iter().zip(&c[ch]) {
+                ew += (*p as f64).powi(2);
+                er += (*q as f64).powi(2);
+            }
+        }
+        out.push(if er > 1e-12 { (10.0 * (ew.max(1e-30) / er).log10()) as f32 } else { f32::NAN });
+    }
+    out
 }
 
 /// Every curve of slot 0 flat at `gain`: (all output finite, level dB against the empty slot).

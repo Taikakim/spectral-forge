@@ -83,28 +83,85 @@ impl DbFollower {
     }
 }
 
+/// Running state of the make-up gain of the saturating modes: the gain follower plus what it needs
+/// to tell a gap from a drop (see `smoothed_makeup`). Runtime only; cleared on reset and mode change.
+#[derive(Clone, Copy, Default)]
+struct Makeup {
+    gain: DbFollower,
+    /// Running input level (dB of frame energy): rises over 0.1 s, falls over 1 s.
+    ref_db: f32,
+    ref_warm: bool,
+    /// How long the input has been a gap (silent, or far below the running level), seconds.
+    gap_s: f32,
+}
+
+/// A frame this far under the running level (dB) counts as a gap.
+const GAP_DB: f32 = 20.0;
+/// How long a gap holds the gain (s). A gap shorter than this (a staccato rest, a drum hit's
+/// decay between notes) keeps the gain, so the next note starts at its gain; a lasting drop (a
+/// breakdown, a fade, a reverb tail) is released after it, and the gain falls to the quiet
+/// frames' need.
+const GAP_HOLD_S: f32 = 0.04;
+/// Time constants (s) of the running level.
+const REF_RISE_S: f32 = 0.1;
+const REF_FALL_S: f32 = 1.0;
+/// Digital silence (frame energy at or under this) relaxes the held gain toward unity with this
+/// time constant (s), once the hold is over: an entry after a long silence starts at unity, not at
+/// the previous passage's gain.
+const SILENT_RELAX_S: f32 = 0.15;
+const SILENT_ENERGY: f32 = 1e-10;
+
 /// Gain that brings the wet frame's energy to the input's, so a saturating mode changes colour
 /// rather than level. The frame's own ratio `sqrt(E_in / E_out)` is the instant target, followed in
-/// dB by `st`, which falls fast (30 ms) and rises slowly (300 ms):
+/// dB by `st.gain`, which falls fast (30 ms) and rises slowly (300 ms):
 /// - a kick that the saturator crushes (instant target at the cap for a few hops) barely moves the
 ///   gain, so the background is not lifted on the hits; between hits the gain sits at what the calm
 ///   frames need;
-/// - when the material drops from loud to quiet the gain falls to the quiet frames' need within
-///   about 30 ms, instead of staying at the loud passage's gain (a breakdown or a reverb tail does
-///   not jump up).
+/// - when the material drops from loud to quiet, the gain falls to the quiet frames' need within
+///   about 30 ms (after the gap hold below), instead of staying at the loud passage's gain.
+/// One rule for gaps and silence: a frame that is silent or more than `GAP_DB` under the running
+/// level is a gap. For `GAP_HOLD_S` a gap changes nothing (50 ms rests between notes keep their gain,
+/// no swell on each onset). After that the gain follows the quiet frames' target, or, for digital
+/// silence, relaxes toward unity so that an entry after silence is not boosted.
 /// Cost: after a rise in level the gain reaches its new value over about 0.3 s, undershooting
 /// meanwhile (never overshooting). Unity until the first non-silent frame; non-finite energy gives
 /// unity.
 #[inline]
-fn smoothed_makeup(st: &mut DbFollower, e_in: f32, e_out: f32, hop_dt: f32) -> f32 {
+fn smoothed_makeup(st: &mut Makeup, e_in: f32, e_out: f32, hop_dt: f32) -> f32 {
     if !(e_in.is_finite() && e_out.is_finite()) {
         return 1.0;
     }
-    if e_in > 1e-20 && e_out > 1e-20 {
-        let g = (e_in / e_out).sqrt().clamp(MAKEUP_MIN, MAKEUP_MAX);
-        st.follow(20.0 * g.log10(), hop_dt);
+    let silent = e_in <= SILENT_ENERGY;
+    let level_db = if silent { f32::NEG_INFINITY } else { 10.0 * e_in.log10() };
+
+    let gap = silent || (st.ref_warm && level_db < st.ref_db - GAP_DB);
+    st.gap_s = if gap { st.gap_s + hop_dt } else { 0.0 };
+
+    // Running level (after the gap test, which compares with the level before this frame).
+    if silent {
+        if st.ref_warm {
+            // Forget it: a long silence resets the reference.
+            st.ref_db += (-200.0 - st.ref_db) * hop_alpha(hop_dt, REF_FALL_S);
+        }
+    } else if !st.ref_warm {
+        st.ref_db = level_db;
+        st.ref_warm = true;
+    } else {
+        let tau = if level_db > st.ref_db { REF_RISE_S } else { REF_FALL_S };
+        st.ref_db += (level_db - st.ref_db) * hop_alpha(hop_dt, tau);
     }
-    st.linear()
+
+    if !gap || st.gap_s > GAP_HOLD_S {
+        if silent {
+            if st.gain.warm {
+                st.gain.db += (0.0 - st.gain.db) * hop_alpha(hop_dt, SILENT_RELAX_S);
+            }
+        } else if e_out > 1e-20 {
+            let g = (e_in / e_out).sqrt().clamp(MAKEUP_MIN, MAKEUP_MAX);
+            st.gain.follow(20.0 * g.log10(), hop_dt);
+        }
+    }
+    st.gain.linear()
 }
 
 // ── BBD helpers ────────────────────────────────────────────────────────────
@@ -235,7 +292,7 @@ fn apply_schmitt(
 fn apply_crossover(
     bins: &mut [Complex<f32>],
     workspace: &mut [f32],
-    makeup: &mut DbFollower,
+    makeup: &mut Makeup,
     level_env: &mut DbFollower,
     curves: &[&[f32]],
     hop_dt: f32,
@@ -394,7 +451,7 @@ fn apply_transformer(
     xfmr_lp: &mut [f32],
     workspace: &mut [f32],
     mut flux: Option<&mut [f32]>,
-    makeup: &mut DbFollower,
+    makeup: &mut Makeup,
     curves: &[&[f32]],
     hop_dt: f32,
     unit: f32,
@@ -864,7 +921,7 @@ fn apply_bias_fuzz(
     bias_lp: &mut [f32],
     workspace: &mut [f32],
     mut bias: Option<&mut [f32]>,
-    makeup: &mut DbFollower,
+    makeup: &mut Makeup,
     curves: &[&[f32]],
     hop_dt: f32,
     unit: f32,
@@ -1032,7 +1089,7 @@ pub struct CircuitModule {
     xfmr_workspace:  [Vec<f32>; 2],
     // Make-up gain state of the saturating modes (Crossover, Transformer, Bias Fuzz): running
     // dB follower per channel of the make-up gain, and of Crossover's frame level. Runtime only.
-    makeup: [DbFollower; 2],
+    makeup: [Makeup; 2],
     level_env: [DbFollower; 2],
     // Power Sag state: per-channel scalar sag depth + per-bin smoothed gain reduction.
     sag_envelope:     [f32; 2],
@@ -1074,7 +1131,7 @@ impl CircuitModule {
             vactrol_slow: [Vec::new(), Vec::new()],
             xfmr_lp:       [Vec::new(), Vec::new()],
             xfmr_workspace: [Vec::new(), Vec::new()],
-            makeup: [DbFollower::default(); 2],
+            makeup: [Makeup::default(); 2],
             level_env: [DbFollower::default(); 2],
             sag_envelope:      [0.0, 0.0],
             sag_gain_reduction: [Vec::new(), Vec::new()],
@@ -1124,7 +1181,7 @@ impl CircuitModule {
                 for v in self.xfmr_workspace[ch].iter_mut() {
                     *v = 0.0;
                 }
-                self.makeup[ch] = DbFollower::default();
+                self.makeup[ch] = Makeup::default();
                 self.level_env[ch] = DbFollower::default();
                 self.sag_envelope[ch] = 0.0;
                 for v in self.sag_gain_reduction[ch].iter_mut() {
@@ -1361,7 +1418,7 @@ impl SpectralModule for CircuitModule {
             self.xfmr_lp[ch].resize(num_bins, 0.0);
             self.xfmr_workspace[ch].clear();
             self.xfmr_workspace[ch].resize(num_bins, 0.0);
-            self.makeup[ch] = DbFollower::default();
+            self.makeup[ch] = Makeup::default();
             self.level_env[ch] = DbFollower::default();
             self.sag_envelope[ch] = 0.0;
             self.sag_gain_reduction[ch].clear();
@@ -1480,7 +1537,7 @@ impl CircuitModule {
                     | CircuitMode::TransformerSaturation
                     | CircuitMode::BiasFuzz
             ) {
-                self.makeup[ch].linear()
+                self.makeup[ch].gain.linear()
             } else {
                 1.0
             },

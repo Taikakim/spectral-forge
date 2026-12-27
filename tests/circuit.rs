@@ -129,7 +129,7 @@ fn circuit_bias_fuzz_clips_against_top_rail() {
         }
     };
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    // 400 hops: the make-up gain follows the energy ratio with a 0.5 s time constant.
+    // 400 hops: the make-up gain rises toward the energy ratio over about 0.3 s.
     for _ in 0..400 {
         fill(&mut bins);
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
@@ -387,7 +387,7 @@ fn circuit_crossover_smooth_deadzone() {
     assert!((ratio - expected_ratio).abs() < 0.01 * expected_ratio,
         "bin 50 / bin 100 = {} not within tolerance of {}", ratio, expected_ratio);
 
-    // After the energy envelopes have settled (tau 0.5 s) the make-up gain keeps the frame's energy.
+    // After the make-up gain has settled (rise time 0.3 s) it keeps the frame's energy.
     for _ in 0..400 {
         frame(&mut bins, dz);
         bins[100] = Complex::new(loud, 0.0);
@@ -548,8 +548,8 @@ fn circuit_transformer_saturates_high_magnitudes_softly() {
     let mut suppression = vec![0.0_f32; num_bins];
     let ctx = circuit_test_ctx(num_bins);
 
-    // Several hops to let the magnitude smoother settle, then the make-up gain (0.5 s time
-    // constant, about 47 hops).
+    // Several hops to let the magnitude smoother settle, then the make-up gain (rise time 0.3 s,
+    // about 28 hops).
     for _ in 0..400 {
         bins[100] = Complex::new(0.5 * UNIT, 0.0);
         bins[200] = Complex::new(3.0 * UNIT, 0.0);
