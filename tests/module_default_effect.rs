@@ -155,3 +155,24 @@ fn circuit_level_holds_across_input_levels() {
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }
+
+/// After a drop from loud (+10 dB, peak 0 dBFS) to quiet (-20 dB), the saturating modes' level
+/// within the first 0.3 s must be within 3 dB of their settled level at -20 dB: the make-up gain
+/// and Crossover's deadzone must not hold on to the loud passage's values (a breakdown or a
+/// reverb tail must not jump up or vanish).
+#[test]
+fn circuit_level_recovers_quickly_after_a_loud_to_quiet_step() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Circuit) {
+            if !matches!(mode.as_str(), "TransformerSaturation" | "BiasFuzz" | "CrossoverDistortion") { continue; }
+            let (early, settled) = measure_step(T::Circuit, &*f, 10.0, -20.0);
+            // The steady state at -20 dB, from a run that never saw the loud passage.
+            let (_, steady) = measure_scaled(T::Circuit, &*f, -20.0, DEFAULT_FFT);
+            if !((early - settled).abs() <= 3.0 && (settled - steady).abs() <= 3.0) {
+                fails.push(format!("{mode}: first 0.3 s after the drop {early:.1} dB, settled {settled:.1} dB, steady state at -20 dB {steady:.1} dB"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}

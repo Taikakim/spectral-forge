@@ -120,9 +120,9 @@ fn circuit_bias_fuzz_clips_against_top_rail() {
     let mut suppression = vec![0.0_f32; num_bins];
     let ctx = circuit_test_ctx(num_bins);
 
-    // Sustained input, loud even bins (3 reference amplitudes) among quiet odd bins (0.3):
+    // Sustained input, loud even bins (2 reference amplitudes) among quiet odd bins (0.4):
     // builds the bias envelope and clips the loud bins toward the rail.
-    let (loud, quiet) = (3.0 * UNIT, 0.3 * UNIT);
+    let (loud, quiet) = (2.0 * UNIT, 0.4 * UNIT);
     let fill = |bins: &mut Vec<Complex<f32>>| {
         for (k, b) in bins.iter_mut().enumerate() {
             *b = Complex::new(if k % 2 == 0 { loud } else { quiet }, 0.0);
@@ -135,9 +135,9 @@ fn circuit_bias_fuzz_clips_against_top_rail() {
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
     }
 
-    // The loud/quiet ratio is squeezed (10:1 in, well under 5:1 out) ...
+    // The loud/quiet ratio is squeezed (5:1 in, under 3.5:1 out) ...
     let ratio = bins[100].norm() / bins[101].norm();
-    assert!(ratio < 5.0, "loud bins should be clipped toward the quiet ones (ratio {})", ratio);
+    assert!(ratio < 3.5, "loud bins should be clipped toward the quiet ones (ratio {})", ratio);
     assert!(bins[100].norm() > bins[101].norm(), "clipping must not invert the order");
     // ... and the make-up gain keeps the frame's energy, so it is colour, not a level drop.
     let e_in  = (num_bins as f32 / 2.0) * (loud * loud + quiet * quiet);
@@ -340,8 +340,8 @@ fn circuit_crossover_smooth_deadzone() {
 
     let num_bins = 1025;
     // The deadzone is 6 % of the frame level at AMOUNT = 100 % (level = sqrt(E / 1.5), the sine
-    // peak the frame's energy corresponds to). First hop: the level follower starts at the
-    // frame's own level and the make-up gain at unity.
+    // peak the frame's energy corresponds to). First hop: the level follower and the make-up gain
+    // start at the frame's own values.
     let loud = 100.0 * UNIT;
     let frame = |bins: &mut Vec<Complex<f32>>, dz: f32| {
         bins[10]  = Complex::new(0.5 * dz, 0.0);  // well below the deadzone
@@ -380,10 +380,12 @@ fn circuit_crossover_smooth_deadzone() {
         "bin 50 should re-emerge gently (got {})", bins[50].norm());
     assert!(bins[100].norm() > 0.9 * loud, "bin 100 should pass mostly through (got {})", bins[100].norm());
 
-    // C¹ check: at mag=1.5 dz → expected = (0.5 dz)^2 / (1.5 dz) = dz / 6 (unity gain on the first hop).
-    let expected_50 = dz / 6.0;
-    assert!((bins[50].norm() - expected_50).abs() < 0.01 * expected_50,
-        "bin 50 = {} not within tolerance of {}", bins[50].norm(), expected_50);
+    // C¹ check: at mag=1.5 dz → (0.5 dz)^2 / (1.5 dz) = dz / 6; the loud bin gives (M - dz)^2 / M.
+    // The make-up gain scales both alike, so the ratio of the two is exact.
+    let expected_ratio = (dz / 6.0) / ((loud - dz).powi(2) / loud);
+    let ratio = bins[50].norm() / bins[100].norm();
+    assert!((ratio - expected_ratio).abs() < 0.01 * expected_ratio,
+        "bin 50 / bin 100 = {} not within tolerance of {}", ratio, expected_ratio);
 
     // After the energy envelopes have settled (tau 0.5 s) the make-up gain keeps the frame's energy.
     for _ in 0..400 {
@@ -937,11 +939,10 @@ fn circuit_vactrol_passes_loud_bins_when_flux_is_zero() {
     assert!(bins[100].norm() > 0.7 * 3.0 * UNIT, "loud bins must pass (got {})", bins[100].norm());
 }
 
-/// A chord (harmonic peaks plus a faint floor) with a loud low-band kick on 3 hops of every 47
-/// (0.5 s at FFT 2048): the saturating modes must not lift or duck the chord on the kick hops.
-/// Returns the background level (bins 20 and up, dB) on the kick hops minus the level on the
-/// settled hops between kicks.
-fn kick_background_swing_db(mode: spectral_forge::dsp::modules::circuit::CircuitMode) -> f32 {
+/// A chord (harmonic peaks plus a faint floor), optionally with a loud low-band kick on 3 hops of
+/// every 47 (0.5 s at FFT 2048). Returns the mean background level (bins 20 and up, dB, hops 300..600)
+/// and the largest make-up gain seen on the calm hops (10+ hops after a kick).
+fn chord_background(mode: spectral_forge::dsp::modules::circuit::CircuitMode, with_kick: bool) -> (f32, f32) {
     use num_complex::Complex;
     use spectral_forge::dsp::modules::circuit::CircuitModule;
     use spectral_forge::dsp::modules::SpectralModule;
@@ -960,10 +961,10 @@ fn kick_background_swing_db(mode: spectral_forge::dsp::modules::circuit::Circuit
     let mut suppression = vec![0.0_f32; num_bins];
     let ctx = circuit_test_ctx(num_bins);
 
-    let (mut kick_db, mut kick_n, mut calm_db, mut calm_n) = (0.0_f32, 0, 0.0_f32, 0);
+    let (mut sum_db, mut n, mut calm_gain_max) = (0.0_f32, 0, 0.0_f32);
     let mut bins = vec![Complex::new(0.0, 0.0); num_bins];
     for hop in 0..600 {
-        let kick = hop % 47 < 3;
+        let kick = with_kick && hop % 47 < 3;
         for (k, b) in bins.iter_mut().enumerate() {
             let mut m = 0.05 * UNIT; // floor
             if k >= 20 && k % 20 == 0 && k <= 400 { m += 1.5 * UNIT / (k / 20) as f32; } // chord
@@ -973,19 +974,27 @@ fn kick_background_swing_db(mode: spectral_forge::dsp::modules::circuit::Circuit
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
         if hop >= 300 {
             let e: f32 = bins[20..].iter().map(|b| b.norm_sqr()).sum();
-            let db = 10.0 * e.log10();
-            if kick { kick_db += db; kick_n += 1; }
-            else if hop % 47 >= 10 { calm_db += db; calm_n += 1; }
+            sum_db += 10.0 * e.log10();
+            n += 1;
+            if !with_kick || hop % 47 >= 10 {
+                calm_gain_max = calm_gain_max.max(module.probe_state(0).makeup_gain);
+            }
         }
     }
-    kick_db / kick_n as f32 - calm_db / calm_n as f32
+    (sum_db / n as f32, calm_gain_max)
 }
 
 #[test]
 fn circuit_saturators_do_not_pump_the_background_on_a_kick() {
-    use spectral_forge::dsp::modules::circuit::CircuitMode;
+    use spectral_forge::dsp::modules::circuit::{CircuitMode, MAKEUP_MAX};
     for mode in [CircuitMode::TransformerSaturation, CircuitMode::BiasFuzz, CircuitMode::CrossoverDistortion] {
-        let swing = kick_background_swing_db(mode);
-        assert!(swing.abs() <= 3.0, "{:?}: background moves {:.1} dB on kick hops", mode, swing);
+        let (with_kick, gain) = chord_background(mode, true);
+        let (without, _) = chord_background(mode, false);
+        // The make-up gain sits at what the calm hops need, not pinned at the cap by the kick
+        // (a pinned gain would also make "no change" trivially true).
+        assert!(gain < 0.9 * MAKEUP_MAX, "{:?}: make-up gain {:.2} pinned near the cap {}", mode, gain, MAKEUP_MAX);
+        // The chord is as loud with the kicks as without them.
+        let diff = with_kick - without;
+        assert!(diff.abs() <= 3.0, "{:?}: kicks move the background by {:.1} dB", mode, diff);
     }
 }

@@ -162,6 +162,40 @@ pub fn measure_scaled(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), input_db: 
     (change, level)
 }
 
+/// Loud-to-quiet step: 1 s of the rich signal at `hi_db`, then 4.5 s of it at `lo_db`. Returns the
+/// level (wet / empty-slot energy, dB) over the first 0.3 s after the drop and over the last 100
+/// blocks of the quiet run (settled). A level-matching mode must not stay at the loud passage's
+/// gain after the drop.
+pub fn measure_step(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, lo_db: f32) -> (f32, f32) {
+    const HI: usize = 94;       // 1 s
+    const LO: usize = 420;      // 4.5 s
+    const EARLY: usize = 28;    // 0.3 s
+    const SETTLED: usize = 100;
+    let mut wet = make_rig(ty, set_mode, DEFAULT_FFT, Curves::Defaults);
+    let mut dry = make_rig(T::Empty, &|_| {}, DEFAULT_FFT, Curves::Defaults);
+    let (mut ew_e, mut er_e, mut ew_s, mut er_s) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for b in 0..HI + LO {
+        let g = 10f32.powf(if b < HI { hi_db } else { lo_db } / 20.0);
+        let mut x = rich(b * BLOCK, BLOCK, 1);
+        for v in x.iter_mut().flatten() { *v *= g; }
+        let mut a = x.clone();
+        let mut c = x;
+        process_block(&mut wet, &mut a, None);
+        process_block(&mut dry, &mut c, None);
+        let early = b >= HI && b < HI + EARLY;
+        let settled = b >= HI + LO - SETTLED;
+        if early || settled {
+            for ch in 0..2 {
+                for (p, q) in a[ch].iter().zip(&c[ch]) {
+                    let (p, q) = (*p as f64, *q as f64);
+                    if early { ew_e += p * p; er_e += q * q; } else { ew_s += p * p; er_s += q * q; }
+                }
+            }
+        }
+    }
+    ((10.0 * (ew_e / er_e.max(1e-30)).log10()) as f32, (10.0 * (ew_s / er_s.max(1e-30)).log10()) as f32)
+}
+
 /// Every curve of slot 0 flat at `gain`: (all output finite, level dB against the empty slot).
 pub fn measure_flat(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), gain: f32, fft: usize) -> (bool, f32) {
     let (_, level, finite) = run(ty, set_mode, false, fft, Curves::Flat(gain), 1.0);
