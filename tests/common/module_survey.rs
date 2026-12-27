@@ -19,6 +19,7 @@ use spectral_forge::bridge::SharedState;
 use spectral_forge::dsp::modules::ModuleType as T;
 use spectral_forge::dsp::modules::*;
 use spectral_forge::dsp::pipeline::{Pipeline, MAX_NUM_BINS};
+use nih_plug::prelude::Params;
 use spectral_forge::params::SpectralForgeParams;
 
 pub const SLOT: usize = 0;
@@ -53,6 +54,15 @@ fn make_rig(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), fft: usize, curves: 
     *params.slot_module_types.lock() = types;
     set_mode(&params);
     params.migrate_legacy_if_needed();
+    // A host resets every smoother to its parameter's value when the plugin initialises; a bare
+    // `SpectralForgeParams::default()` leaves them at 0, which zeroes every per-slot scalar
+    // (Kinetics peak windows, Life and Circuit tuning, ...) and makes those modes do nothing.
+    for (_, ptr, _) in params.param_map() {
+        if let nih_plug::prelude::ParamPtr::FloatParam(p) = ptr {
+            let p = unsafe { &*p };
+            p.smoothed.reset(p.value());
+        }
+    }
     params.mix.smoothed.reset(1.0);
     let pipeline = Pipeline::new(SR, 2, fft, &types, 1.0);
     let shared = SharedState::new(fft, SR);

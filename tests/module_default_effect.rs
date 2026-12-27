@@ -42,13 +42,13 @@ fn defaults_dynamics() {
 }
 
 #[test]
-#[ignore = "pending: Task 9 triage (level at FFT 8192 -9.4 dB)"]
+#[ignore = "pending: Task 9 triage (level at FFT 8192 -9.2 dB)"]
 fn defaults_freeze() {
     big_stack(|| check_module(T::Freeze));
 }
 
 #[test]
-#[ignore = "pending: triage (level at FFT 8192 -6.0 dB)"]
+#[ignore = "pending: triage (level -6.0 dB at FFT 2048, -6.1 dB at 8192)"]
 fn defaults_phase_smear() {
     big_stack(|| check_module(T::PhaseSmear));
 }
