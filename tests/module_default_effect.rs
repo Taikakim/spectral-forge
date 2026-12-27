@@ -249,13 +249,16 @@ fn harmony_level_holds_across_input_levels() {
                     fails.push(format!("{mode} at Shift Ratio 0 (0.5x): level {l:.1} dB"));
                 }
             }
-            // Pitch Gain (curve 4) moved off its default must still change the sound on the rich
-            // signal (the three-tone chord of harmony_modes_effect has no fine structure to lift).
+            // Pitch Gain (curve 4) moved off its default must move the output away from the
+            // default-curve Lifter output (not merely from an empty slot, which the default
+            // already differs from by -12.7 dB), on the rich signal: the three-tone chord of
+            // harmony_modes_effect has no fine structure to lift. Level stays in range too.
             if mode == "Lifter" {
                 for g in [0.0f32, 2.0] {
-                    let (c, l) = measure_with_curve(T::Harmony, &*f, 4, g, DEFAULT_FFT);
-                    eprintln!("{mode:<18} Pitch Gain {g}: change {c:.1} level {l:.1}");
-                    if !(c >= CHANGE_MIN_DB) { fails.push(format!("{mode} Pitch Gain {g}: change {c:.1} dB")); }
+                    let d = curve_effect_db(T::Harmony, &*f, 4, g, DEFAULT_FFT);
+                    let (_, l) = measure_with_curve(T::Harmony, &*f, 4, g, DEFAULT_FFT);
+                    eprintln!("{mode:<18} Pitch Gain {g}: vs default output {d:.1} dB, level {l:.1}");
+                    if !(d >= -30.0) { fails.push(format!("{mode} Pitch Gain {g}: moves the output only {d:.1} dB from the default")); }
                     if !(l >= LEVEL_MIN_DB && l <= LEVEL_MAX_DB) { fails.push(format!("{mode} Pitch Gain {g}: level {l:.1} dB")); }
                 }
             }

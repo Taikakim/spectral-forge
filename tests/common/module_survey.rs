@@ -127,8 +127,17 @@ pub fn rich(from: usize, n: usize, seed: u32) -> [Vec<f32>; 2] {
 /// Runs `ty` + mode and an empty slot side by side on the rich signal; returns
 /// (change dB, level dB, all output finite).
 fn run(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, curves: Curves, input_gain: f32) -> (f32, f32, bool) {
+    run_vs(ty, set_mode, sc, fft, curves, input_gain, None)
+}
+
+/// `run`, with the reference being the same module and mode with `reference` curves instead of an
+/// empty slot (so `change` is how far `curves` moved the output from `reference`'s).
+fn run_vs(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, curves: Curves, input_gain: f32, reference: Option<Curves>) -> (f32, f32, bool) {
     let mut wet = make_rig(ty, set_mode, fft, curves);
-    let mut dry = make_rig(T::Empty, &|_| {}, fft, Curves::Defaults);
+    let mut dry = match reference {
+        Some(r) => make_rig(ty, set_mode, fft, r),
+        None => make_rig(T::Empty, &|_| {}, fft, Curves::Defaults),
+    };
     let (mut e_ref, mut e_diff, mut e_wet) = (0.0f64, 0.0f64, 0.0f64);
     let mut finite = true;
     for b in 0..BLOCKS {
@@ -288,6 +297,13 @@ pub fn measure_flat(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), gain: f32, f
 pub fn measure_with_curve(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), curve: usize, gain: f32, fft: usize) -> (f32, f32) {
     let (change, level, _) = run(ty, set_mode, false, fft, Curves::DefaultsWith(curve, gain), 1.0);
     (change, level)
+}
+
+/// How far curve `curve` flat at `gain` moves the output from the same module's output at default
+/// curves: residual energy / default-curve output energy, in dB. Unlike `change` this cannot be
+/// satisfied by the module already differing from an empty slot, so it proves the curve is read.
+pub fn curve_effect_db(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), curve: usize, gain: f32, fft: usize) -> f32 {
+    run_vs(ty, set_mode, false, fft, Curves::DefaultsWith(curve, gain), 1.0, Some(Curves::Defaults)).0
 }
 
 /// Peak output (dBFS) of `ty` + mode fed 120 blocks of silence, over blocks 40..120. Zero output

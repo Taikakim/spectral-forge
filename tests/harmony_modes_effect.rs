@@ -6,7 +6,8 @@
 //! 1.4, Companding 1.0 = overtones -8 dB); the full rules live in `module_default_effect.rs`.
 //! `every_mode_changes_the_sound_once_moved` asserts each mode does something once its main curve
 //! is moved (Lifter Pitch Gain needs fine structure the three-tone chord lacks: it is checked on
-//! the survey signal in `module_default_effect.rs`), and `formant_rotation_shift_ratio_mapping` pins the Shift Ratio mapping.
+//! the survey signal in `module_default_effect.rs`, as a residual against the default-curve Lifter
+//! output), and `formant_rotation_shift_ratio_mapping` pins the Shift Ratio mapping.
 
 mod common;
 
