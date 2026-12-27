@@ -4,6 +4,8 @@ use crate::params::{FxChannelTarget, StereoLink};
 use super::{ModuleContext, ModuleType, SpectralModule};
 
 pub const MAX_ECHO_FRAMES: usize = 64;
+/// Print-Through: most a bin may grow over the louder of its dry level and its delayed leak (+3 dB).
+const PRINT_THROUGH_CEILING: f32 = 1.4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FutureMode {
@@ -125,7 +127,15 @@ impl SpectralModule for FutureModule {
                     let wet = self.ring[ch][read_pos][k];
                     // Print-through is additive: the dry signal stays and the delayed leak
                     // is laid over it. Mix scales the leak that is heard.
-                    bins[k] = dry + wet * mix;
+                    let wet_heard = wet * mix;
+                    let mut sum = dry + wet_heard;
+                    // A sustained tone returns in phase with itself (a bin-centred sine every hop
+                    // multiple), which would comb it up by 5 dB at full leak: hold the sum to
+                    // +3 dB over the louder of the dry bin and the print-through.
+                    let ceiling = PRINT_THROUGH_CEILING * dry.norm().max(wet_heard.norm());
+                    let sum_norm = sum.norm();
+                    if sum_norm > ceiling && sum_norm > 1e-12 { sum *= ceiling / sum_norm; }
+                    bins[k] = sum;
 
                     #[cfg(any(test, feature = "probe"))]
                     if k == probe_k {
@@ -265,7 +275,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
 
 fn print_through_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Leak: per-bin level of the delayed print-through added to the dry signal. 0 = none, 100% = 80% of the dry level (before Smear).",
+        0 => "Leak: per-bin level of the delayed print-through added to the dry signal. 0 = none, 100% = 80% of the dry level (before Smear). The sum never grows more than 3 dB.",
         1 => "Delay: delay length in hops (read at Nyquist/2). 1.0 = 8 hops.",
         3 => "Smear: per-bin spread of the leaked signal into neighbouring bins. 0 = none, 100% = 20% of it to each neighbour.",
         4 => "Mix: per-bin share of the delayed print-through laid over the dry signal. 0 = dry only, 100% = the full leak.",

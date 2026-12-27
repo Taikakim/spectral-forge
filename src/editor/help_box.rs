@@ -654,7 +654,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Punch, 0, 3) => "Punch · Direct · Fill Boost — boost depth applied to neighbours of carved bins. Compensates the carved energy by pushing it sideways.",
         (ModuleType::Punch, 0, 4) => "Punch · Direct · Release — recovery time after the SC peak dissolves. Slow heal = ducking that lingers.",
         (ModuleType::Punch, 0, 5) => "Punch · Direct · Mix — wet/dry of carved-and-filled vs original.",
-        (ModuleType::Punch, 1, 0) => "Punch · Inverse · Carve Depth — same carve mechanic as Direct, but at sidechain spectral troughs (carves where SC is quietest).",
+        (ModuleType::Punch, 1, 0) => "Punch · Inverse · Carve Depth — cut at sidechain spectral troughs (where SC is quietest). 100% = a full cut at each trough, fading out over the width.",
         (ModuleType::Punch, 1, 1) => "Punch · Inverse · Width — notch width.",
         (ModuleType::Punch, 1, 2) => "Punch · Inverse · Fill Shape — fill kernel choice.",
         (ModuleType::Punch, 1, 3) => "Punch · Inverse · Fill Boost — neighbour boost depth.",

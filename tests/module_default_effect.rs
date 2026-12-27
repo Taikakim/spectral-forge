@@ -104,7 +104,6 @@ fn future_geometry_punch_level_holds_across_input_levels() {
                 }
                 for db in [-20.0f32, 10.0] {
                     let (_, level) = if sc { measure_scaled_sc(ty, &*f, db, DEFAULT_FFT) } else { measure_scaled(ty, &*f, db, DEFAULT_FFT) };
-                    eprintln!("{ty:?} {mode} at {db:+} dB: level {level:.1}");
                     if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
                         fails.push(format!("{ty:?} {mode} at {db:+} dB: level {level:.1} dB"));
                     }

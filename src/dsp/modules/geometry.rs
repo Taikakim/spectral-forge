@@ -17,7 +17,7 @@
 //!
 //! Performance: both kernels are O(num_bins) and well under the heavy-CPU
 //! threshold — Chladni does two linear passes; Helmholtz does N_TRAPS × trap width
-//! work (8 × ~32 = ~256 ops at 2048-FFT). `heavy_cpu_for_mode()` stays at the
+//! work (the traps are about an octave wide: ~780 bins in all at 2048-FFT). `heavy_cpu_for_mode()` stays at the
 //! trait default (false). Re-measure if Wavefield (Phase 7) reuses any of this.
 
 use num_complex::Complex;

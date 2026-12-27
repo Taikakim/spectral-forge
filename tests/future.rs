@@ -303,3 +303,46 @@ fn future_set_future_mode_via_trait_changes_mode() {
     SpectralModule::set_future_mode(&mut m, FutureMode::PreEcho);
     assert_eq!(m.mode(), FutureMode::PreEcho);
 }
+
+/// A sustained sine returns in phase with itself (a bin-centred tone every hop multiple), so the
+/// print-through must not comb it up: steady output within +3 dB of the dry tone, bin-centred and
+/// off-centre, at the default Smear (1.0) and at Smear 0.
+#[test]
+fn print_through_sustained_sine_stays_within_3_db() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::{SpectralModule, ModuleContext};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    for &(offset, smear) in &[(0.0f32, 1.0f32), (0.0, 0.0), (0.3, 1.0), (0.3, 0.0), (0.5, 0.0)] {
+        let mut m = FutureModule::new();
+        m.set_mode(FutureMode::PrintThrough);
+        m.reset(48000.0, 1024);
+        let amount = vec![1.0f32; 513];
+        let time   = vec![1.0f32; 513];
+        let thresh = vec![1.0f32; 513];
+        let spread = vec![smear; 513];
+        let mix    = vec![1.0f32; 513];
+        let curves: Vec<&[f32]> = vec![&amount, &time, &thresh, &spread, &mix];
+        let ctx = ModuleContext::new(48000.0, 1024, 513, 10.0, 100.0, 0.5, 1.0, false, false);
+        let k0 = 100usize;
+        let dphi = 2.0 * std::f32::consts::PI * (k0 as f32 + offset) / 4.0; // phase advance per hop (hop = N/4)
+        let (mut e_dry, mut e_out) = (0.0f64, 0.0f64);
+        let mut supp = vec![0.0f32; 513];
+        for h in 0..120 {
+            let ph = Complex::from_polar(1.0, (dphi * h as f32) % (2.0 * std::f32::consts::PI));
+            // A Hann-windowed tone: the centre bin and half-size, opposite-sign neighbours.
+            let mut bins = vec![Complex::new(0.0, 0.0); 513];
+            bins[k0] = ph;
+            bins[k0 - 1] = ph * -0.5;
+            bins[k0 + 1] = ph * -0.5;
+            let dry: f64 = bins.iter().map(|b| b.norm_sqr() as f64).sum();
+            m.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut supp, None, &ctx);
+            if h >= 60 {
+                e_dry += dry;
+                e_out += bins.iter().map(|b| b.norm_sqr() as f64).sum::<f64>();
+            }
+        }
+        let db = 10.0 * (e_out / e_dry).log10();
+        assert!(db <= 3.0, "offset {offset}, smear {smear}: steady output {db:.2} dB over dry (want <= 3)");
+    }
+}

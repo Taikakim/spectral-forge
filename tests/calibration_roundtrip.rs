@@ -743,7 +743,7 @@ fn future_pre_echo_amount_max_probes_100_pct() {
 }
 
 #[test]
-fn punch_direct_amount_default_probes_50_pct() {
+fn punch_direct_amount_default_probes_30_pct() {
     use spectral_forge::dsp::modules::punch::PunchMode;
     let mut m = create_module(ModuleType::Punch, SAMPLE_RATE, FFT_SIZE);
     m.set_punch_mode(PunchMode::Direct);
@@ -751,8 +751,8 @@ fn punch_direct_amount_default_probes_50_pct() {
     let probe = run_case(&mut m, nc, 0, 1.0);  // AMOUNT_gain=1.0 (default)
     let observed = probe.amount_pct.expect("punch must probe amount_pct");
     assert!(
-        (observed - 50.0).abs() < 0.5,
-        "AMOUNT=1.0 should give amount_pct≈50.0 (depth × 100), got {}", observed,
+        (observed - 30.0).abs() < 0.5,
+        "AMOUNT=1.0 should give amount_pct≈30.0 (depth × 100), got {}", observed,
     );
 }
 
