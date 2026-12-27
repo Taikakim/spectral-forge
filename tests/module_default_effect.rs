@@ -104,7 +104,6 @@ fn defaults_modulate() {
 }
 
 #[test]
-#[ignore = "pending: Task 3: Circuit"]
 fn defaults_circuit() {
     big_stack(|| check_module(T::Circuit));
 }

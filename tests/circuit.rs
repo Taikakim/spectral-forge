@@ -1,5 +1,9 @@
 use spectral_forge::dsp::modules::{module_spec, ModuleContext, ModuleType};
 
+/// Raw bin magnitude of one reference amplitude at FFT 2048 (`unit_mag` in circuit.rs: a sine of
+/// 0.01 full scale peaks at 0.01 * 2048 / 4). Knee, Top Rail, Deadzone and Drive are in these units.
+const UNIT: f32 = 0.01 * 2048.0 / 4.0;
+
 fn circuit_test_ctx(num_bins: usize) -> ModuleContext<'static> {
     ModuleContext::new(
         48_000.0, 2048, num_bins,
@@ -104,7 +108,8 @@ fn circuit_bias_fuzz_clips_against_top_rail() {
     module.set_circuit_mode(CircuitMode::BiasFuzz);
 
     let num_bins = 1025;
-    // AMOUNT=2 (max clip), THRESHOLD=1.0 (top rail = 1.0), SPREAD=0, RELEASE=0.1 (fast bias env), MIX=2.
+    // AMOUNT=2 (max clip), THRESHOLD=1.0 (top rail = 1 reference amplitude), SPREAD=0,
+    // RELEASE=0.1 (fast bias env), MIX=2.
     let amount  = vec![2.0_f32; num_bins];
     let thresh  = vec![1.0_f32; num_bins];
     let spread  = vec![0.0_f32; num_bins];
@@ -115,17 +120,28 @@ fn circuit_bias_fuzz_clips_against_top_rail() {
     let mut suppression = vec![0.0_f32; num_bins];
     let ctx = circuit_test_ctx(num_bins);
 
-    // Sustained loud input: builds bias envelope, clips top.
-    let mut bins: Vec<Complex<f32>> = vec![Complex::new(2.0, 0.0); num_bins];
+    // Sustained input, loud even bins (3 reference amplitudes) among quiet odd bins (0.3):
+    // builds the bias envelope and clips the loud bins toward the rail.
+    let (loud, quiet) = (3.0 * UNIT, 0.3 * UNIT);
+    let fill = |bins: &mut Vec<Complex<f32>>| {
+        for (k, b) in bins.iter_mut().enumerate() {
+            *b = Complex::new(if k % 2 == 0 { loud } else { quiet }, 0.0);
+        }
+    };
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
     for _ in 0..100 {
-        for b in bins.iter_mut() { *b = Complex::new(2.0, 0.0); }
+        fill(&mut bins);
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
     }
 
-    // Output bounded by ~top_rail.
-    for k in 0..num_bins {
-        assert!(bins[k].norm() < 1.5, "bin {} should be clipped (got {})", k, bins[k].norm());
-    }
+    // The loud/quiet ratio is squeezed (10:1 in, well under 5:1 out) ...
+    let ratio = bins[100].norm() / bins[101].norm();
+    assert!(ratio < 5.0, "loud bins should be clipped toward the quiet ones (ratio {})", ratio);
+    assert!(bins[100].norm() > bins[101].norm(), "clipping must not invert the order");
+    // ... and the make-up gain keeps the frame's energy, so it is colour, not a level drop.
+    let e_in  = (num_bins as f32 / 2.0) * (loud * loud + quiet * quiet);
+    let e_out: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+    assert!((e_out / e_in - 1.0).abs() < 0.1, "energy should be matched (out/in = {})", e_out / e_in);
     let probe = module.probe_state(0);
     assert!(probe.bias_lp_avg > 0.1, "bias env should build (got {})", probe.bias_lp_avg);
 }
@@ -323,11 +339,11 @@ fn circuit_crossover_smooth_deadzone() {
 
     let num_bins = 1025;
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    bins[10]  = Complex::new(0.05, 0.0); // well below dz=0.1
-    bins[50]  = Complex::new(0.15, 0.0); // just above dz (50% above)
-    bins[100] = Complex::new(2.0, 0.0);  // well above dz
-
-    // AMOUNT=1 → dz_width = 0.1, MIX=2 → full wet. THRESH/SPREAD/RELEASE unused.
+    // AMOUNT=1 → dz_width = 0.5 reference amplitudes, MIX=2 → full wet. THRESH/SPREAD/RELEASE unused.
+    let dz = 0.5 * UNIT;
+    bins[10]  = Complex::new(0.5 * dz, 0.0);  // well below the deadzone
+    bins[50]  = Complex::new(1.5 * dz, 0.0);  // just above dz (50% above)
+    bins[100] = Complex::new(20.0 * dz, 0.0); // well above dz
     let amount = vec![1.0_f32; num_bins];
     let thresh = vec![1.0_f32; num_bins];
     let spread = vec![1.0_f32; num_bins];
@@ -344,15 +360,20 @@ fn circuit_crossover_smooth_deadzone() {
 
     module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
 
-    assert!(bins[10].norm() < 0.005, "bin 10 should be deadzoned (got {})", bins[10].norm());
-    assert!(bins[50].norm() > 0.0 && bins[50].norm() < 0.1,
+    assert!(bins[10].norm() < 0.005 * UNIT, "bin 10 should be deadzoned (got {})", bins[10].norm());
+    assert!(bins[50].norm() > 0.0 && bins[50].norm() < 0.5 * dz,
         "bin 50 should re-emerge gently (got {})", bins[50].norm());
-    assert!(bins[100].norm() > 1.5, "bin 100 should pass mostly through (got {})", bins[100].norm());
+    assert!(bins[100].norm() > 18.0 * dz, "bin 100 should pass mostly through (got {})", bins[100].norm());
 
-    // C¹ check: at mag=0.15, dz=0.1 → expected = (0.05)^2 / 0.15 ≈ 0.0167.
-    let expected_50 = 0.05_f32.powi(2) / 0.15;
-    assert!((bins[50].norm() - expected_50).abs() < 0.05,
+    // C¹ check: at mag=1.5 dz → expected = (0.5 dz)^2 / (1.5 dz) = dz / 6, times the make-up
+    // gain (the frame lost about 20 % of its energy, so the gain is about 1.11).
+    let expected_50 = dz / 6.0;
+    assert!(bins[50].norm() >= expected_50 * 0.999 && bins[50].norm() <= expected_50 * 1.15,
         "bin 50 = {} not within tolerance of {}", bins[50].norm(), expected_50);
+    // The make-up gain keeps the frame's energy close to the input's.
+    let e_in  = (0.5 * dz).powi(2) + (1.5 * dz).powi(2) + (20.0 * dz).powi(2);
+    let e_out: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+    assert!(e_out <= e_in * 1.001 && e_out > e_in * 0.9, "energy out {} vs in {}", e_out, e_in);
 }
 
 #[test]
@@ -439,7 +460,9 @@ fn circuit_vactrol_smooths_flux_input_with_release_envelope() {
     module.set_circuit_mode(CircuitMode::Vactrol);
 
     let num_bins = 1025;
-    let mut bins: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
+    // 3 reference amplitudes: a strong bin that fully charges the cell.
+    let level = 3.0 * UNIT;
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(level, 0.0); num_bins];
 
     let amount  = vec![1.0_f32; num_bins];
     let thresh  = vec![1.0_f32; num_bins];
@@ -455,16 +478,16 @@ fn circuit_vactrol_smooths_flux_input_with_release_envelope() {
     module.process(0, StereoLink::Linked, FxChannelTarget::All,
                    &mut bins, None, &curves, &mut suppression, None, &ctx);
     let first_hop_mag = bins[100].norm();
-    assert!(first_hop_mag < 0.5, "first hop should be attenuated by empty cap (got {})", first_hop_mag);
+    assert!(first_hop_mag < 0.5 * level, "first hop should be attenuated by empty cap (got {})", first_hop_mag);
 
     // 200 hops: caps charge → output approaches input.
     for _ in 0..200 {
-        for b in bins.iter_mut() { *b = Complex::new(1.0, 0.0); }
+        for b in bins.iter_mut() { *b = Complex::new(level, 0.0); }
         module.process(0, StereoLink::Linked, FxChannelTarget::All,
                        &mut bins, None, &curves, &mut suppression, None, &ctx);
     }
     let charged_mag = bins[100].norm();
-    assert!(charged_mag > 0.7, "after charge, output should approach input (got {})", charged_mag);
+    assert!(charged_mag > 0.7 * level, "after charge, output should approach input (got {})", charged_mag);
 
     // Drop input to zero: slow cap should still hold charge.
     for b in bins.iter_mut() { *b = Complex::new(0.0, 0.0); }
@@ -490,8 +513,8 @@ fn circuit_transformer_saturates_high_magnitudes_softly() {
 
     let num_bins = 1025;
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    bins[100] = Complex::new(0.5, 0.0);  // sub-knee
-    bins[200] = Complex::new(3.0, 0.0);  // above knee — should saturate
+    bins[100] = Complex::new(0.5 * UNIT, 0.0);  // sub-knee
+    bins[200] = Complex::new(3.0 * UNIT, 0.0);  // above knee — should saturate
 
     // AMOUNT=2 (max drive), THRESHOLD=1 (knee at unity), SPREAD=0 (test isolation), RELEASE=1, MIX=2 wet.
     let amount  = vec![2.0_f32; num_bins];
@@ -506,16 +529,19 @@ fn circuit_transformer_saturates_high_magnitudes_softly() {
 
     // Several hops to let the magnitude smoother settle.
     for _ in 0..40 {
-        bins[100] = Complex::new(0.5, 0.0);
-        bins[200] = Complex::new(3.0, 0.0);
+        bins[100] = Complex::new(0.5 * UNIT, 0.0);
+        bins[200] = Complex::new(3.0 * UNIT, 0.0);
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
     }
 
-    // Sub-knee bin: ~unchanged.
-    assert!(bins[100].norm() < 0.7 && bins[100].norm() > 0.3, "bin 100 sub-knee got {}", bins[100].norm());
-    // Above-knee bin: bounded well below input.
-    assert!(bins[200].norm() < 2.0, "bin 200 should saturate (got {})", bins[200].norm());
-    assert!(bins[200].norm() > 0.5, "bin 200 should not collapse to 0 (got {})", bins[200].norm());
+    // The saturator squeezes the 6:1 level difference between the two bins (sub-knee 0.5,
+    // above-knee 3.0 reference amplitudes) to under 3:1 ...
+    let ratio = bins[200].norm() / bins[100].norm();
+    assert!(ratio > 1.0 && ratio < 3.0, "above-knee bin should saturate toward the sub-knee one (ratio {})", ratio);
+    // ... and the make-up gain keeps the frame's energy (the two bins carried all of it).
+    let e_in = (0.5 * UNIT).powi(2) + (3.0 * UNIT).powi(2);
+    let e_out: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+    assert!((e_out / e_in - 1.0).abs() < 0.05, "energy should be matched (out/in = {})", e_out / e_in);
 }
 
 #[test]
@@ -531,7 +557,7 @@ fn circuit_transformer_spread_leaks_to_neighbours() {
 
     let num_bins = 1025;
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    bins[200] = Complex::new(3.0, 0.0);
+    bins[200] = Complex::new(3.0 * UNIT, 0.0);
 
     // SPREAD = 2 (full leak), drive on, neighbours start at zero.
     let amount  = vec![2.0_f32; num_bins];
@@ -546,15 +572,15 @@ fn circuit_transformer_spread_leaks_to_neighbours() {
 
     // Settle several hops to let the magnitude smoother + spread reach steady state.
     for _ in 0..20 {
-        bins[200] = Complex::new(3.0, 0.0);
+        bins[200] = Complex::new(3.0 * UNIT, 0.0);
         bins[199] = Complex::new(0.0, 0.0);
         bins[201] = Complex::new(0.0, 0.0);
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
     }
 
     // Neighbours should have *non-zero* magnitude after the leak.
-    assert!(bins[199].norm() > 0.05, "bin 199 should receive leak (got {})", bins[199].norm());
-    assert!(bins[201].norm() > 0.05, "bin 201 should receive leak (got {})", bins[201].norm());
+    assert!(bins[199].norm() > 0.05 * UNIT, "bin 199 should receive leak (got {})", bins[199].norm());
+    assert!(bins[201].norm() > 0.05 * UNIT, "bin 201 should receive leak (got {})", bins[201].norm());
 }
 
 #[test]
@@ -646,7 +672,7 @@ fn circuit_component_drift_modulates_magnitudes_slowly() {
     module.set_circuit_mode(CircuitMode::ComponentDrift);
 
     let num_bins = 1025;
-    let amount  = vec![2.0_f32; num_bins]; // max drift
+    let amount  = vec![1.0_f32; num_bins]; // default drift depth
     let thresh  = vec![0.0_f32; num_bins];
     let spread  = vec![0.0_f32; num_bins];
     let release = vec![1.0_f32; num_bins];
@@ -658,21 +684,25 @@ fn circuit_component_drift_modulates_magnitudes_slowly() {
     let baseline = 1.0_f32;
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(baseline, 0.0); num_bins];
 
+    // With release=1: drift_tau=1.8 s, alpha≈0.006/hop. The per-bin drift is an
+    // Ornstein-Uhlenbeck walk with stationary std 0.25 (DRIFT DEPTH 100 %): after 500 hops
+    // (several time constants) the mean absolute deviation is about 0.8 × 0.25.
     let mut max_dev = 0.0_f32;
-    // With release=1: drift_tau=5 s, alpha≈0.00213/hop. Per-bin drift_env grows as a
-    // random walk: std ≈ alpha * amount_scale * sqrt(N). After 500 hops across 1025 bins
-    // the maximum deviation comfortably exceeds the 0.005 bound (analytical std ≈ 0.0057).
+    let mut mean_dev = 0.0_f32;
     for _ in 0..500 {
         for b in bins.iter_mut() { *b = Complex::new(baseline, 0.0); }
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
+        mean_dev = 0.0;
         for b in &bins {
             let dev = (b.norm() - baseline).abs();
+            mean_dev += dev / num_bins as f32;
             if dev > max_dev { max_dev = dev; }
         }
     }
-    // ±1 dB ≈ 12% magnitude swing. Deviation should reach a few percent within 500 hops.
-    assert!(max_dev > 0.005, "drift should reach measurable deviation (got {})", max_dev);
-    assert!(max_dev < 0.5,   "drift should remain bounded (got {})", max_dev);
+    // ±2 dB wander: audible, but slow and bounded (gain stays within 0..2 whatever the draws).
+    assert!(mean_dev > 0.1 && mean_dev < 0.3, "drift should settle near 0.2 (got {})", mean_dev);
+    assert!(max_dev > 0.3, "some bins should drift well away (got {})", max_dev);
+    assert!(max_dev <= 1.0 + 1e-6, "drift should remain bounded (got {})", max_dev);
 }
 
 #[test]
@@ -814,4 +844,75 @@ fn circuit_vactrol_finite_after_long_run() {
             assert!(b.norm().is_finite() && b.norm() < 100.0);
         }
     }
+}
+
+#[test]
+fn circuit_bbd_dither_makes_no_sound_from_silence() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::circuit::{CircuitMode, CircuitModule};
+    use spectral_forge::dsp::modules::SpectralModule;
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let mut module = CircuitModule::new();
+    module.reset(48_000.0, 2048);
+    module.set_mode(CircuitMode::BbdBins);
+
+    let num_bins = 1025;
+    // Maximum dither, default everything else, full wet.
+    let amount  = vec![1.0_f32; num_bins];
+    let thresh  = vec![2.0_f32; num_bins];
+    let spread  = vec![1.0_f32; num_bins];
+    let release = vec![1.0_f32; num_bins];
+    let mix     = vec![2.0_f32; num_bins];
+    let curves: Vec<&[f32]> = vec![&amount, &thresh, &spread, &release, &mix];
+    let mut suppression = vec![0.0_f32; num_bins];
+    let ctx = circuit_test_ctx(num_bins);
+
+    // A burst of signal, then silence: the delay tail must die away completely (the dither is
+    // a share of the stage's own level, so an empty stage stays empty).
+    let mut bins = vec![Complex::new(3.0 * UNIT, 0.0); num_bins];
+    for _ in 0..10 {
+        for b in bins.iter_mut() { *b = Complex::new(3.0 * UNIT, 0.0); }
+        module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
+    }
+    for _ in 0..400 {
+        for b in bins.iter_mut() { *b = Complex::new(0.0, 0.0); }
+        module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
+    }
+    let peak = bins.iter().map(|b| b.norm()).fold(0.0_f32, f32::max);
+    assert!(peak < 1e-6 * UNIT, "BBD must not make sound from silence (peak {})", peak);
+}
+
+#[test]
+fn circuit_vactrol_passes_loud_bins_when_flux_is_zero() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::bin_physics::BinPhysics;
+    use spectral_forge::dsp::modules::circuit::{CircuitMode, CircuitModule};
+    use spectral_forge::dsp::modules::SpectralModule;
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    // A Circuit slot always gets a BinPhysics slice (it writes physics); with no writer upstream
+    // the flux is zero. The cell must still be driven by the bins' own level, not close down.
+    let mut module = CircuitModule::new();
+    module.reset(48_000.0, 2048);
+    module.set_circuit_mode(CircuitMode::Vactrol);
+
+    let num_bins = 1025;
+    let amount  = vec![1.0_f32; num_bins];
+    let thresh  = vec![1.0_f32; num_bins];
+    let spread  = vec![1.0_f32; num_bins];
+    let release = vec![1.0_f32; num_bins];
+    let mix     = vec![2.0_f32; num_bins];
+    let curves: Vec<&[f32]> = vec![&amount, &thresh, &spread, &release, &mix];
+    let mut suppression = vec![0.0_f32; num_bins];
+    let ctx = circuit_test_ctx(num_bins);
+    let mut physics = BinPhysics::new();
+    physics.reset_active(num_bins, 48_000.0, 2048);
+
+    let mut bins = vec![Complex::new(0.0, 0.0); num_bins];
+    for _ in 0..200 {
+        for b in bins.iter_mut() { *b = Complex::new(3.0 * UNIT, 0.0); }
+        module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, Some(&mut physics), &ctx);
+    }
+    assert!(bins[100].norm() > 0.7 * 3.0 * UNIT, "loud bins must pass (got {})", bins[100].norm());
 }

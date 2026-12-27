@@ -21,6 +21,33 @@ use crate::params::StereoLink;
 
 pub const BBD_STAGES: usize = 4;
 
+/// Bin amplitude that the Circuit kernels treat as "1.0" on their level scales (Knee, Top Rail,
+/// Threshold, Deadzone, Drive): a sine of 0.01 full scale (-40 dBFS). FFT bins are unnormalised, so
+/// the raw magnitude of that sine grows with the FFT size; `unit_mag` converts, which keeps every
+/// level calibration the same at FFT 512 and 16384 (before this the scales were raw bin units and
+/// collapsed or blew up with the FFT size).
+const REF_AMP: f32 = 0.01;
+
+/// Raw bin magnitude of a sine at `REF_AMP` (a Hann-windowed sine of amplitude A peaks at A * N / 4).
+#[inline]
+fn unit_mag(fft_size: usize) -> f32 {
+    REF_AMP * fft_size as f32 * 0.25
+}
+
+/// Largest make-up gain the saturating modes apply (+18 dB).
+const MAKEUP_MAX: f32 = 8.0;
+
+/// Gain that brings the wet frame's energy back up to the input frame's, so a saturating mode
+/// changes colour rather than level. Never attenuates; unity on silence or non-finite energy.
+#[inline]
+fn makeup_gain(e_in: f32, e_out: f32) -> f32 {
+    if e_in > 1e-20 && e_out > 1e-20 {
+        (e_in / e_out).sqrt().clamp(1.0, MAKEUP_MAX)
+    } else {
+        1.0
+    }
+}
+
 // ── BBD helpers ────────────────────────────────────────────────────────────
 
 /// Xorshift32 PRNG step — returns a value in `[-1, 1)`.
@@ -51,7 +78,10 @@ fn apply_bbd(
 
     for k in 0..num_bins {
         let amount = amount_c[k].clamp(0.0, 1.0);
-        let dither_amt = thresh_c[k].clamp(0.0, 2.0) * 0.005; // very small noise
+        // Dither is multiplicative (a fraction of the stage's own magnitude), so an empty
+        // stage stays empty: the chip noise rides on the signal and never invents sound from
+        // silence. 2 % per step at DITHER = 100 %.
+        let dither_amt = thresh_c[k].clamp(0.0, 2.0) * 0.02;
         let lp_alpha = (release_c[k].clamp(0.01, 2.0) * 0.4).clamp(0.05, 0.9);
         let mix = mix_c[k].clamp(0.0, 1.0);
 
@@ -60,8 +90,8 @@ fn apply_bbd(
 
         // Push input into stage 0 (with LP smoothing toward target).
         let target_0 = bbd_mag[0][k] + (in_mag - bbd_mag[0][k]) * lp_alpha;
-        let dither_0 = xorshift32_step(rng_state) * dither_amt;
-        bbd_mag[0][k] = (target_0 + dither_0).max(0.0);
+        let dither_0 = 1.0 + xorshift32_step(rng_state) * dither_amt;
+        bbd_mag[0][k] = (target_0 * dither_0).max(0.0);
 
         // Cascade: each stage LP-smooths toward the previous stage's value.
         // Read s0 from the just-written stage 0 (intentional — see plan §note),
@@ -71,9 +101,12 @@ fn apply_bbd(
         let s2_prev = bbd_mag[2][k];
         let s3_prev = bbd_mag[3][k];
 
-        bbd_mag[3][k] = s3_prev + (s2_prev - s3_prev) * lp_alpha + xorshift32_step(rng_state) * dither_amt;
-        bbd_mag[2][k] = s2_prev + (s1_prev - s2_prev) * lp_alpha + xorshift32_step(rng_state) * dither_amt;
-        bbd_mag[1][k] = s1_prev + (s0_prev - s1_prev) * lp_alpha + xorshift32_step(rng_state) * dither_amt;
+        bbd_mag[3][k] = (s3_prev + (s2_prev - s3_prev) * lp_alpha)
+            * (1.0 + xorshift32_step(rng_state) * dither_amt);
+        bbd_mag[2][k] = (s2_prev + (s1_prev - s2_prev) * lp_alpha)
+            * (1.0 + xorshift32_step(rng_state) * dither_amt);
+        bbd_mag[1][k] = (s1_prev + (s0_prev - s1_prev) * lp_alpha)
+            * (1.0 + xorshift32_step(rng_state) * dither_amt);
 
         // Output: stage 3 (most-delayed) magnitude, scaled by amount.
         // Phase is preserved when there is a live carrier (in_mag > 1e-9); for silent
@@ -131,8 +164,16 @@ fn apply_schmitt(
 /// output follows `(mag - dz)² / mag`, which is continuous and has a
 /// continuous first derivative at the boundary (no audible click).
 /// Phase is preserved by scaling the original complex bin.
+///
+/// The deadzone width is `AMOUNT × DZ_UNITS` reference amplitudes (`unit_mag`): at 100 % every bin
+/// weaker than a -46 dBFS sine drops out and the ones above lose some of their level. A per-hop
+/// make-up gain restores the frame's energy so the effect is colour (the quiet detail is gone,
+/// the loud partials stand forward), not a level drop.
 /// Curves: `[AMOUNT, THRESH(unused), SPREAD(unused), RELEASE(unused), MIX]`.
-fn apply_crossover(bins: &mut [Complex<f32>], curves: &[&[f32]]) {
+fn apply_crossover(bins: &mut [Complex<f32>], curves: &[&[f32]], unit: f32) {
+    /// Deadzone half-width at AMOUNT = 100 %, in reference amplitudes.
+    const DZ_UNITS: f32 = 0.5;
+
     let amount_c = curves[0];
     // curves[1] = THRESH, curves[3] = RELEASE — unused by v1 Crossover kernel.
     // curves[2] = SPREAD — reserved for Phase 5c.8 (PCB Crosstalk).
@@ -140,22 +181,36 @@ fn apply_crossover(bins: &mut [Complex<f32>], curves: &[&[f32]]) {
 
     let num_bins = bins.len();
 
-    for k in 0..num_bins {
-        let dz_width = amount_c[k].clamp(0.0, 2.0) * 0.1; // up to 0.2 deadzone half-width
-        let mix = mix_c[k].clamp(0.0, 1.0);
-
-        let dry = bins[k];
-        let mag = dry.norm();
-
-        let new_mag = if mag <= dz_width {
+    let shaped = |mag: f32, dz_width: f32| -> f32 {
+        if mag <= dz_width {
             0.0
         } else {
             let excess = mag - dz_width;
             (excess * excess) / mag
-        };
+        }
+    };
+
+    // Pass 1: frame energy before and after the deadzone (for the make-up gain).
+    let (mut e_in, mut e_out) = (0.0_f32, 0.0_f32);
+    for k in 0..num_bins {
+        let dz_width = amount_c[k].clamp(0.0, 2.0) * DZ_UNITS * unit;
+        let mag = bins[k].norm();
+        let new_mag = shaped(mag, dz_width);
+        e_in += mag * mag;
+        e_out += new_mag * new_mag;
+    }
+    let gain = makeup_gain(e_in, e_out);
+
+    for k in 0..num_bins {
+        let dz_width = amount_c[k].clamp(0.0, 2.0) * DZ_UNITS * unit;
+        let mix = mix_c[k].clamp(0.0, 1.0);
+
+        let dry = bins[k];
+        let mag = dry.norm();
+        let new_mag = shaped(mag, dz_width);
 
         let scale = if mag > 1e-9 { new_mag / mag } else { 0.0 };
-        let wet = dry * scale;
+        let wet = dry * (scale * gain);
         bins[k] = dry * (1.0 - mix) + wet * mix;
     }
 }
@@ -168,8 +223,14 @@ fn apply_crossover(bins: &mut [Complex<f32>], curves: &[&[f32]]) {
 /// `g = tanh(slow)` soft-saturates into `[0, 1)` — applied as a multiplicative
 /// gain on the bin (passive opto-coupler model: g attenuates, never amplifies).
 ///
-/// `flux` — optional per-bin flux from BinPhysics. When `Some`, each bin's
-/// drive is `flux[k] * amount` instead of `in_mag * amount`.
+/// The drive is the bin's own level in reference amplitudes (`unit_mag`), times `VACTROL_DRIVE`
+/// and AMOUNT: strong bins charge the caps and pass, weak ones stay dark, so the module opens up
+/// the loud partials and closes down the rest, with the opto lag.
+///
+/// `flux` — optional per-bin flux from BinPhysics (raw bin units, written by an upstream
+/// Transformer slot). When `Some` it adds to the bin's own level; it does not replace it (a
+/// Circuit slot always sees a flux slice, zero when nothing upstream writes one, and replacing the
+/// drive with that zero closed the cell and silenced the slot).
 ///
 /// Curves: `[AMOUNT, THRESH(unused), SPREAD(unused), RELEASE, MIX]`.
 fn apply_vactrol(
@@ -181,8 +242,12 @@ fn apply_vactrol(
     flux: Option<&[f32]>,
     tau_fast_s: f32,
     tau_slow_s: f32,
+    unit: f32,
 ) {
     use crate::dsp::circuit_kernels::lp_step;
+
+    /// Cell drive per reference amplitude at AMOUNT = 100 %.
+    const VACTROL_DRIVE: f32 = 1.0;
 
     let amount_c  = curves[0];
     // curves[1] = THRESH — unused by Vactrol v1.
@@ -206,12 +271,9 @@ fn apply_vactrol(
 
         let dry = bins[k];
 
-        // Drive: flux[k] when upstream BinPhysics is present, else magnitude.
-        let raw_drive = match flux {
-            Some(f) => f[k].abs(),
-            None    => dry.norm(),
-        };
-        let drive = raw_drive * amount;
+        // Drive: the bin's level (plus upstream flux, if any) in reference amplitudes.
+        let flux_k = flux.map_or(0.0, |f| f[k].abs());
+        let drive = (dry.norm() + flux_k) / unit * VACTROL_DRIVE * amount;
 
         // Charge fast cap toward drive, then charge slow cap toward fast.
         lp_step(&mut fast[k], drive, alpha_fast);
@@ -253,6 +315,7 @@ fn apply_transformer(
     mut flux: Option<&mut [f32]>,
     curves: &[&[f32]],
     hop_dt: f32,
+    unit: f32,
 ) {
     use crate::dsp::circuit_kernels::{lp_step, tanh_levien_poly};
 
@@ -264,6 +327,8 @@ fn apply_transformer(
 
     let num_bins = bins.len();
 
+    // Level scale: `xfmr_lp` and the knee are in reference amplitudes (`unit_mag`); `workspace`,
+    // the bins and BinPhysics::flux stay in raw bin units.
     // --- Pass 1: per-bin magnitude smoothing + saturation. ---
     // Read-only flux view: `flux_in[k]` biases the smoother target so bins that
     // were recently hot (e.g. driven by an upstream writer slot) saturate faster.
@@ -283,12 +348,12 @@ fn apply_transformer(
 
             let in_mag    = bins[k].norm();
             let flux_bias = flux_in.map_or(0.0, |f| f[k] * 0.25);
-            let target    = in_mag + flux_bias;
+            let target    = (in_mag + flux_bias) / unit;
             lp_step(&mut xfmr_lp[k], target, alpha);
 
             // tanh(drive × xfmr_lp / knee) × knee: soft-clip in magnitude space.
             let x       = drive * xfmr_lp[k] / knee;
-            let sat_mag = tanh_levien_poly(x) * knee;
+            let sat_mag = tanh_levien_poly(x) * knee * unit;
             workspace[k] = sat_mag.max(0.0);
         }
     }
@@ -303,6 +368,24 @@ fn apply_transformer(
     };
     let s = strength_avg;
 
+    // Make-up gain: the frame's input energy over the saturated energy, so the saturator
+    // colours the spectrum (loud partials flattened, quiet detail lifted) without dropping the level.
+    let (mut e_in, mut e_out) = (0.0_f32, 0.0_f32);
+    {
+        let mut prev_w = workspace[0];
+        let mut curr_w = workspace[0];
+        for k in 0..num_bins {
+            let next_w = if k + 1 < num_bins { workspace[k + 1] } else { 0.0 };
+            let new_mag = (1.0 - s) * curr_w + 0.5 * s * (prev_w + next_w);
+            let in_mag = bins[k].norm();
+            e_in += in_mag * in_mag;
+            e_out += new_mag * new_mag;
+            prev_w = curr_w;
+            curr_w = next_w;
+        }
+    }
+    let gain = makeup_gain(e_in, e_out);
+
     // Apply spread and write final wet signal back to bins.
     // For silent input bins, spread energy is emitted as real-positive (phase 0)
     // so that energy leaked from an active neighbour becomes audible.
@@ -310,7 +393,7 @@ fn apply_transformer(
     let mut curr_w = workspace[0];
     for k in 0..num_bins {
         let next_w = if k + 1 < num_bins { workspace[k + 1] } else { 0.0 };
-        let new_mag = (1.0 - s) * curr_w + 0.5 * s * (prev_w + next_w);
+        let new_mag = ((1.0 - s) * curr_w + 0.5 * s * (prev_w + next_w)) * gain;
 
         let dry    = bins[k];
         let in_mag = dry.norm();
@@ -336,8 +419,10 @@ fn apply_transformer(
     // excess collapses to zero. Hard-clamped to ±100 against pathological inputs.
     if let Some(flux_mut) = flux.as_deref_mut() {
         for k in 0..num_bins {
-            let out_mag = bins[k].norm();
-            let excess  = (xfmr_lp[k] - out_mag).max(0.0);
+            // Level before the make-up gain: the flux is how far the saturator pulled the
+            // smoothed input down, which the make-up would otherwise cancel.
+            let out_mag = bins[k].norm() / gain;
+            let excess  = (xfmr_lp[k] * unit - out_mag).max(0.0);
             flux_mut[k] = (flux_mut[k] * 0.95 + excess * 0.1).clamp(-100.0, 100.0);
         }
     }
@@ -381,6 +466,12 @@ fn apply_component_drift(
     // bin indices so neighbouring bins get statistically independent drift targets
     // from the single per-hop LFSR step.
     const KNUTH_GOLDEN: u32 = 2_654_435_761;
+    /// Spread of the per-bin gain wander at DRIFT DEPTH = 100 %: standard deviation of the
+    /// stationary gain offset (0.25 = about ±2 dB). Drawn at 6 % before, which the slow
+    /// smoothing averaged away to about 0.1 % (-66 dB, inaudible).
+    const DRIFT_SIGMA: f32 = 0.25;
+    /// A uniform draw in [-1, 1) has standard deviation 1/√3.
+    const SQRT_3: f32 = 1.732_050_8;
 
     let amount_c  = curves[0];
     let thresh_c  = curves[1];
@@ -394,33 +485,44 @@ fn apply_component_drift(
     // so bins with close-by indices get uncorrelated drift targets.
     let lfsr_step = drift_rng.next_u32();
 
-    // --- Pass 1: compute drift targets and apply gain. ---
+    // --- Pass 1: advance each bin's drift and apply it as a gain. ---
+    // The drift is an Ornstein-Uhlenbeck walk: it relaxes toward zero with time constant
+    // `drift_tau` and is pushed by a fresh random kick every hop, scaled so the stationary
+    // spread is `amount × DRIFT_SIGMA` whatever the hop rate or the drift time. (The earlier
+    // form low-passed one new random target per hop, which averaged to nearly nothing.)
+    // It multiplies the bins, so it can never make sound from silence.
     // Read-only temperature view: hot bins drift further (amplitude scale).
     {
         let temp_in: Option<&[f32]> = temperature.as_deref();
         for k in 0..num_bins {
-            let amount  = amount_c[k].clamp(0.0, 2.0) * 0.06; // 0..0.12 → up to ±12% (~±1 dB)
+            let amount  = amount_c[k].clamp(0.0, 2.0) * DRIFT_SIGMA;
             let temp_gate = thresh_c[k].clamp(0.0, 4.0);
             let release = release_c[k].clamp(0.0, 2.0).max(0.01);
-            let drift_tau = 1.0 + 4.0 * release; // 1..9 s — very slow modulation
+            let drift_tau = 0.2 + 1.6 * release; // 0.2..3.4 s — slow modulation
             let alpha = (hop_dt / drift_tau).min(1.0);
 
-            // Per-bin random target: XOR with KNUTH_GOLDEN-scaled bin index so
-            // adjacent bins get statistically independent pseudo-random targets.
-            // shift-by-7 idiom gives strict [-1, 1) range (see doc-comment above).
-            let mixed = lfsr_step ^ (k as u32).wrapping_mul(KNUTH_GOLDEN);
-            let centered = ((mixed as i32) >> 7) as f32 / ((1u32 << 24) as f32);
+            // Per-bin random kick: hash the hop's LFSR word with the bin index (lowbias32
+            // finaliser) so adjacent bins get independent draws, then take the top 25 bits
+            // as a strict [-1, 1) value.
+            let mut h = lfsr_step ^ (k as u32).wrapping_mul(KNUTH_GOLDEN);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x7feb_352d);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x846c_a68b);
+            h ^= h >> 16;
+            let centered = ((h as i32) >> 7) as f32 / ((1u32 << 24) as f32);
 
             // Hot bins (above temp_gate) drift further — positive feedback from upstream.
             // clamp(0.0, 4.0) sanitizes any NaN from upstream temperature (see guard doc).
             let temp = temp_in.map(|t| t[k].abs().clamp(0.0, 4.0)).unwrap_or(0.0);
             let temp_scale = if temp > temp_gate { 1.0 + (temp - temp_gate) } else { 1.0 };
 
-            let target = centered * amount * temp_scale;
-            lp_step(&mut drift_env[k], target, alpha);
+            let kick = centered * SQRT_3 * amount * temp_scale * (alpha * (2.0 - alpha)).sqrt();
+            lp_step(&mut drift_env[k], 0.0, alpha);
+            drift_env[k] = (drift_env[k] + kick).clamp(-1.0, 1.0);
 
             // Multiplicative gain: drift_env is a signed fractional offset around 1.0.
-            let g = (1.0 + drift_env[k]).max(0.0);
+            let g = 1.0 + drift_env[k];
             let dry = bins[k];
             let wet = dry * g;
             let mix = mix_c[k].clamp(0.0, 1.0);
@@ -433,7 +535,7 @@ fn apply_component_drift(
     // caps runaway in case many active bins all contribute simultaneously.
     if let Some(temp_out) = temperature.as_deref_mut() {
         for k in 0..num_bins {
-            let activity = drift_env[k].abs() * 0.1;
+            let activity = drift_env[k].abs() * 0.02;
             temp_out[k] = (temp_out[k] * 0.99 + activity).clamp(0.0, 10.0);
         }
     }
@@ -455,8 +557,12 @@ fn apply_power_sag(
     temperature: Option<&[f32]>,
     curves: &[&[f32]],
     hop_dt: f32,
+    fft_size: usize,
 ) {
     use crate::dsp::circuit_kernels::lp_step;
+
+    /// Frame level (sine-amplitude equivalent) that THRESHOLD = 100 % stands for.
+    const SAG_REF_AMP: f32 = 0.07;
 
     let amount_c  = curves[0];
     let thresh_c  = curves[1];
@@ -466,12 +572,18 @@ fn apply_power_sag(
 
     let num_bins = bins.len();
 
-    // --- 1. Compute total input energy (sum of magnitudes). Cheap proxy for power. ---
+    // --- 1. Frame level: the RMS-style sum of all bins, as the amplitude of the single sine that
+    // would carry the same energy (a Hann-windowed sine spreads over 1.5 × its peak bin's energy),
+    // in units of SAG_REF_AMP. Independent of FFT size and of how many bins the signal fills (the
+    // earlier mean of magnitudes over every bin was dominated by the empty top of the spectrum and
+    // never reached the threshold at default curves).
     let mut total_energy = 0.0_f32;
     for k in 0..num_bins {
-        total_energy += bins[k].norm();
+        let m = bins[k].norm();
+        total_energy += m * m;
     }
-    let energy_norm = total_energy / num_bins.max(1) as f32; // average per bin
+    let level_amp = (total_energy / 1.5).sqrt() * 4.0 / fft_size.max(1) as f32;
+    let energy_norm = level_amp / SAG_REF_AMP;
 
     // --- 2. Update sag envelope: rises with energy above threshold, decays toward 0 below. ---
     // AMOUNT/THRESHOLD/RELEASE drive a global per-channel envelope, so the bin-0 sample
@@ -648,6 +760,11 @@ fn apply_slew_distortion(
 /// clips top against `1.0 - bias` via tanh, with optional SPREAD bleed across
 /// neighbouring bins. Reads and writes `BinPhysics::bias`.
 ///
+/// Levels are in reference amplitudes (`unit_mag`): the top rail, the bias envelope and the
+/// BinPhysics bias are in those units, independent of the FFT size. The clipper flattens the
+/// loud bins toward the rail; a per-hop make-up gain brings the frame's energy back to the
+/// input's, so the fuzz changes the colour of the spectrum rather than dropping its level.
+///
 /// **Single `Option<&mut [f32]>` for both read and write:** both passes target
 /// the same `physics.bias` vec — splitting into `bias_in` + `bias_out` would
 /// require two mutable borrows of the same slice. We use `as_deref()` inside
@@ -663,8 +780,14 @@ fn apply_bias_fuzz(
     mut bias: Option<&mut [f32]>,
     curves: &[&[f32]],
     hop_dt: f32,
+    unit: f32,
 ) {
     use crate::dsp::circuit_kernels::{lp_step, tanh_levien_poly};
+
+    /// How far a unit of bias envelope pulls the top rail down.
+    const BIAS_PULL: f32 = 0.15;
+    /// Clip drive added per unit of AMOUNT (drive = 1 + AMOUNT × this, over the rail).
+    const FUZZ_DRIVE: f32 = 1.0;
 
     let amount_c  = curves[0];
     let thresh_c  = curves[1];
@@ -674,39 +797,54 @@ fn apply_bias_fuzz(
 
     let num_bins = bins.len();
 
-    // --- Pass 1: per-bin bias envelope update + asymmetric clip. ---
+    // Clipped magnitude (reference amplitudes) of a bin of level `in_n` at bin `k`.
+    let clip = |k: usize, in_n: f32, bias_lp: &[f32]| -> f32 {
+        let amount   = amount_c[k].clamp(0.0, 1.0);
+        let top_rail = thresh_c[k].clamp(0.05, 4.0);
+        // Effective top rail shrinks with bias buildup.
+        let effective_top = (top_rail - bias_lp[k] * BIAS_PULL).max(0.1);
+        // Asymmetric clip: tanh against effective_top × scaled drive.
+        let drive = (1.0 + amount * FUZZ_DRIVE) / effective_top;
+        tanh_levien_poly(in_n * drive) * effective_top
+    };
+
+    // --- Pass 1: per-bin bias envelope update. ---
     // Read-only bias view: seed each bin's LP from upstream bias if available.
+    let (mut e_in, mut e_out) = (0.0_f32, 0.0_f32);
     {
         let bias_in: Option<&[f32]> = bias.as_deref();
         for k in 0..num_bins {
-            let amount   = amount_c[k].clamp(0.0, 1.0);
-            let top_rail = thresh_c[k].clamp(0.05, 4.0);
             let release  = release_c[k].clamp(0.0, 2.0).max(0.01);
             // Bias envelope tau: 0.05..1.05 sec for release in [0.01, 2].
             let tau   = 0.05 + 0.5 * release;
             let alpha = (hop_dt / tau).min(1.0);
 
             let in_mag = bins[k].norm();
+            let in_n   = in_mag / unit;
             // Seed LP from incoming bias (clamped first to sanitize NaN; then max).
             let prev = match bias_in {
                 Some(b) => bias_lp[k].max(b[k].clamp(0.0, 10.0)),
                 None    => bias_lp[k],
             };
             bias_lp[k] = prev;
-            lp_step(&mut bias_lp[k], in_mag, alpha);
+            lp_step(&mut bias_lp[k], in_n, alpha);
 
-            // Effective top rail shrinks with bias buildup.
-            let effective_top = (top_rail - bias_lp[k] * 0.5).max(0.05);
-            // Asymmetric clip: tanh against effective_top × scaled drive.
-            let drive   = (1.0 + amount * 4.0) / effective_top;
-            let new_mag = tanh_levien_poly(in_mag * drive) * effective_top;
-
-            let dry   = bins[k];
-            let scale = if in_mag > 1e-9 { new_mag / in_mag } else { 0.0 };
-            let wet   = dry * scale;
-            let mix   = mix_c[k].clamp(0.0, 1.0);
-            bins[k]   = dry * (1.0 - mix) + wet * mix;
+            let out_mag = clip(k, in_n, bias_lp) * unit;
+            e_in  += in_mag * in_mag;
+            e_out += out_mag * out_mag;
         }
+    }
+    let gain = makeup_gain(e_in, e_out);
+
+    // --- Pass 1b: write the clipped, level-matched wet signal. ---
+    for k in 0..num_bins {
+        let dry    = bins[k];
+        let in_mag = dry.norm();
+        let new_mag = clip(k, in_mag / unit, bias_lp) * unit * gain;
+        let scale = if in_mag > 1e-9 { new_mag / in_mag } else { 0.0 };
+        let wet   = dry * scale;
+        let mix   = mix_c[k].clamp(0.0, 1.0);
+        bins[k]   = dry * (1.0 - mix) + wet * mix;
     }
 
     // --- Pass 2: optional SPREAD — bleed bias to neighbours (single-pass rolling). ---
@@ -949,7 +1087,7 @@ impl SpectralModule for CircuitModule {
                 apply_schmitt(bins, latched, curves);
             }
             CircuitMode::CrossoverDistortion => {
-                apply_crossover(bins, curves);
+                apply_crossover(bins, curves, unit_mag(ctx.fft_size));
             }
             CircuitMode::Vactrol => {
                 // Read upstream flux via the writer-slot's mixed `physics`, not
@@ -965,7 +1103,7 @@ impl SpectralModule for CircuitModule {
                 let slow = &mut self.vactrol_slow[channel];
                 let tau_fast_s = self.scalars.vactrol_fast_ms * 1e-3;
                 let tau_slow_s = self.scalars.vactrol_slow_ms * 1e-3;
-                apply_vactrol(bins, fast, slow, curves, hop_dt, flux, tau_fast_s, tau_slow_s);
+                apply_vactrol(bins, fast, slow, curves, hop_dt, flux, tau_fast_s, tau_slow_s, unit_mag(ctx.fft_size));
             }
             CircuitMode::TransformerSaturation => {
                 // As a writer slot, `physics = Some(&mut mix_phys)` from FxMatrix;
@@ -980,7 +1118,7 @@ impl SpectralModule for CircuitModule {
                 };
                 let lp  = &mut self.xfmr_lp[channel][..nb];
                 let ws  = &mut self.xfmr_workspace[channel][..nb];
-                apply_transformer(&mut bins[..nb], lp, ws, flux, curves, hop_dt);
+                apply_transformer(&mut bins[..nb], lp, ws, flux, curves, hop_dt, unit_mag(ctx.fft_size));
             }
             CircuitMode::PowerSag => {
                 // Read upstream temperature via the writer-slot's mixed `physics`,
@@ -1000,6 +1138,7 @@ impl SpectralModule for CircuitModule {
                     temp,
                     curves,
                     hop_dt,
+                    ctx.fft_size,
                 );
             }
             CircuitMode::ComponentDrift => {
@@ -1073,6 +1212,7 @@ impl SpectralModule for CircuitModule {
                     bias,
                     curves,
                     hop_dt,
+                    unit_mag(ctx.fft_size),
                 );
             }
         }

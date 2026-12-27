@@ -264,6 +264,10 @@ fn phase_test_ctx<'a>(
 
 // ── Circuit BinPhysics integration tests ─────────────────────────────────────
 
+/// Raw bin magnitude of one reference amplitude at FFT 2048 (Circuit's level unit, see
+/// `unit_mag` in circuit.rs).
+const CIRCUIT_UNIT: f32 = 0.01 * 2048.0 / 4.0;
+
 #[test]
 fn circuit_transformer_writes_flux_visible_to_next_slot() {
     use spectral_forge::dsp::modules::circuit::{CircuitModule, CircuitMode};
@@ -276,7 +280,7 @@ fn circuit_transformer_writes_flux_visible_to_next_slot() {
     module.set_circuit_mode(CircuitMode::TransformerSaturation);
 
     let num_bins = 1025;
-    let mut bins: Vec<Complex<f32>> = vec![Complex::new(3.0, 0.0); num_bins];
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(3.0 * CIRCUIT_UNIT, 0.0); num_bins];
 
     let amount  = vec![2.0_f32; num_bins];
     let thresh  = vec![1.0_f32; num_bins];
@@ -293,14 +297,14 @@ fn circuit_transformer_writes_flux_visible_to_next_slot() {
 
     // Several hops to let xfmr_lp settle and accumulate flux.
     for _ in 0..40 {
-        for b in bins.iter_mut() { *b = Complex::new(3.0, 0.0); }
+        for b in bins.iter_mut() { *b = Complex::new(3.0 * CIRCUIT_UNIT, 0.0); }
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, Some(&mut physics), &ctx);
     }
 
     // Flux should have built up where the magnitude was saturating. With constant
-    // input mag=3.0, knee=1.0, and 40 hops to settle, every bin's flux contribution
-    // (≈ 2 × (lp - sat_mag) ≈ 2 × 2.1 ≈ 4.2) sums to ~4300 across 1025 bins. Use a
-    // threshold an order of magnitude below the analytical mean to catch any
+    // input mag=3 reference amplitudes, knee=1.0, and 40 hops to settle, every bin's flux
+    // contribution (≈ 2 × (lp - sat_mag) ≈ 2 × 2 × 5.12 ≈ 20) sums to ~21000 across 1025 bins.
+    // Use a threshold well below the analytical mean to catch any
     // regression that drops most of the write energy without flaking on numeric
     // jitter.
     let total_flux: f32 = physics.flux[..num_bins].iter().sum();
@@ -358,16 +362,17 @@ fn circuit_vactrol_reads_incoming_flux() {
         probe.vactrol_slow_avg
     }
 
-    let avg_flux_set  = run(num_bins, &curves, 4.0);
+    let avg_flux_set  = run(num_bins, &curves, 4.0 * CIRCUIT_UNIT);
     let avg_zero_flux = run(num_bins, &curves, 0.0);
 
-    // Drive in flux-set run is `flux.abs() * amount = 4.0`; in zero-flux run drive is
-    // 0.0, so slow cap settles to 0. Gap should be substantial — well above any
-    // numeric jitter — confirming Vactrol reads `physics.flux`, not the fallback
-    // (`dry.norm()`) or `ctx.bin_physics`.
+    // Drive in the flux-set run is `(bin level + flux) / unit * amount` ≈ 4.1; in the
+    // zero-flux run only the bin's own level drives the cell (≈ 0.1), so the slow cap
+    // settles near 0.1. The gap should be substantial — well above any numeric jitter —
+    // confirming Vactrol adds `physics.flux` (read through the writer-slot argument,
+    // not `ctx.bin_physics`) to the bin's own level.
     assert!(
         avg_flux_set > avg_zero_flux + 1.0,
-        "Vactrol must charge from physics.flux: flux=4.0 → slow_avg={}, flux=0.0 → slow_avg={}",
+        "Vactrol must charge from physics.flux: flux=4 units → slow_avg={}, flux=0 → slow_avg={}",
         avg_flux_set, avg_zero_flux,
     );
 }
