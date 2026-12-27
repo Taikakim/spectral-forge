@@ -240,6 +240,25 @@ fn harmony_level_holds_across_input_levels() {
             let (f2, x2) = measure_flat(T::Harmony, &*f, 2.0, DEFAULT_FFT);
             eprintln!("{mode:<18} extremes flat 0: finite {f0} level {x0:.1} | flat 2: finite {f2} level {x2:.1} | silence {:.1} dBFS", silence_peak_dbfs(T::Harmony, &*f));
             if !matches!(mode.as_str(), "FormantRotation" | "Lifter" | "Companding") { continue; }
+            // Flat 0 zeroes AMOUNT too, so the low end of the Formant Rotation shift (0.5x) is only
+            // reached here: Shift Ratio 0 with the other curves at their defaults.
+            if mode == "FormantRotation" {
+                let (_, l) = measure_with_curve(T::Harmony, &*f, 4, 0.0, DEFAULT_FFT);
+                eprintln!("{mode:<18} Shift Ratio 0 (0.5x): level {l:.1}");
+                if !(l >= LEVEL_MIN_DB && l <= LEVEL_MAX_DB) {
+                    fails.push(format!("{mode} at Shift Ratio 0 (0.5x): level {l:.1} dB"));
+                }
+            }
+            // Pitch Gain (curve 4) moved off its default must still change the sound on the rich
+            // signal (the three-tone chord of harmony_modes_effect has no fine structure to lift).
+            if mode == "Lifter" {
+                for g in [0.0f32, 2.0] {
+                    let (c, l) = measure_with_curve(T::Harmony, &*f, 4, g, DEFAULT_FFT);
+                    eprintln!("{mode:<18} Pitch Gain {g}: change {c:.1} level {l:.1}");
+                    if !(c >= CHANGE_MIN_DB) { fails.push(format!("{mode} Pitch Gain {g}: change {c:.1} dB")); }
+                    if !(l >= LEVEL_MIN_DB && l <= LEVEL_MAX_DB) { fails.push(format!("{mode} Pitch Gain {g}: level {l:.1} dB")); }
+                }
+            }
             for (db, level) in [(-20.0f32, lq), (10.0, lh)] {
                 if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
                     fails.push(format!("{mode} at {db:+} dB: level {level:.1} dB"));

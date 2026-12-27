@@ -45,6 +45,8 @@ enum Curves {
     Defaults,
     /// Every one of the 7 curves flat at this gain.
     Flat(f32),
+    /// The defaults, with one curve (index) flat at this gain.
+    DefaultsWith(usize, f32),
 }
 
 fn make_rig(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), fft: usize, curves: Curves) -> Rig {
@@ -80,6 +82,11 @@ fn make_rig_linked(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), fft: usize, c
                 spectral_forge::editor::curve::compute_curve_response(&nodes, MAX_NUM_BINS, SR, fft)
             }
             Curves::Flat(g) => vec![g; MAX_NUM_BINS],
+            Curves::DefaultsWith(ci, g) if ci == c => vec![g; MAX_NUM_BINS],
+            Curves::DefaultsWith(..) => {
+                let nodes = spectral_forge::editor::curve::default_nodes_for_module_curve(ty, c);
+                spectral_forge::editor::curve::compute_curve_response(&nodes, MAX_NUM_BINS, SR, fft)
+            }
         };
         let mut tx = shared.curve_tx[SLOT][c].lock();
         tx.input_buffer_mut().copy_from_slice(&gains);
@@ -275,6 +282,12 @@ pub fn measure_channels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), link: St
 pub fn measure_flat(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), gain: f32, fft: usize) -> (bool, f32) {
     let (_, level, finite) = run(ty, set_mode, false, fft, Curves::Flat(gain), 1.0);
     (finite, level)
+}
+
+/// (change dB, level dB) with the default curves except curve `curve`, flat at `gain`.
+pub fn measure_with_curve(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), curve: usize, gain: f32, fft: usize) -> (f32, f32) {
+    let (change, level, _) = run(ty, set_mode, false, fft, Curves::DefaultsWith(curve, gain), 1.0);
+    (change, level)
 }
 
 /// Peak output (dBFS) of `ty` + mode fed 120 blocks of silence, over blocks 40..120. Zero output

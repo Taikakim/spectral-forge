@@ -537,7 +537,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Harmony, 3, 5) => "Formant Rotation · Mix — wet/dry.",
         // 4=Lifter  active = [0=AMOUNT, 3=SPREAD, 4=COEFFICIENT, 5=MIX]
         (ModuleType::Harmony, 4, 0) => "Lifter · Depth — overall blend depth of cepstrum-shaped vs original.",
-        (ModuleType::Harmony, 4, 3) => "Lifter · Envelope Gain — scales the cepstrum's envelope (formant) region. 0 % flattens the envelope, 75 % = unchanged, 100 % exaggerates it by 40 %, 200 % by 80 %.",
+        (ModuleType::Harmony, 4, 3) => "Lifter · Envelope Gain — scales the cepstrum's envelope (formant) region. 0 % flattens the envelope, 75 % = unchanged, 100 % (default) exaggerates it by 40 %.",
         (ModuleType::Harmony, 4, 4) => "Lifter · Pitch Gain — scales the cepstrum's pitch (fine-structure) region. 0 % smooths the harmonics away, 75 % = unchanged, 100 % exaggerates them by 40 %, 200 % by 80 %.",
         (ModuleType::Harmony, 4, 5) => "Lifter · Mix — wet/dry.",
         // 5=Inharmonic  active = [0=AMOUNT, 1=THRESHOLD, 4=COEFFICIENT, 5=MIX]
