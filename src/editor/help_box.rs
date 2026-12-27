@@ -480,38 +480,38 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
 
         // ── Kinetics (SC: yes — Gravity Well and Inertial Mass read sidechain) ──
         // 0=Hooke  curves: STRENGTH(0), REACH(2), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 0, 0) => "Hooke · Stiffness — spring constant. Higher = stiffer springs pulling adjacent bins toward each other; lower = looser coupling.",
+        (ModuleType::Kinetics, 0, 0) => "Hooke · Stiffness — how far each bin is pulled toward the average of its neighbours. 100 % closes about half the gap (peaks soften, gaps fill); 0 leaves the spectrum alone.",
         (ModuleType::Kinetics, 0, 1) => "Hooke · Mass — per-bin mass of the spring system. Heavier bins respond more slowly and ring longer.",
-        (ModuleType::Kinetics, 0, 2) => "Hooke · Harmonic Reach — sympathetic-spring radius in harmonics. 0 = neighbour-only diffusion; >0 adds harmonic resonators that vibrate when the fundamental rings.",
+        (ModuleType::Kinetics, 0, 2) => "Hooke · Harmonic Reach — sympathetic springs to a bin's harmonic multiples. 0 = neighbour-only; 100 % = 4 harmonics, which pull bins toward the partials above them.",
         (ModuleType::Kinetics, 0, 3) => "Hooke · Damping — friction on the spring system. Low = oscillates forever; high = quick settling.",
         (ModuleType::Kinetics, 0, 4) => "Hooke · Mix — wet/dry of the spring-coupled vs raw spectrum.",
         // 1=GravityWell  curves: STRENGTH(0), MASS(1), REACH(2), DAMPING(3), MIX(4)  SC option
-        (ModuleType::Kinetics, 1, 0) => "Gravity Well · Pull Strength — Newtonian gravitational constant. Higher = bins fall toward the well harder. Well centre source picked in the popup (Static / Sidechain / MIDI).",
+        (ModuleType::Kinetics, 1, 0) => "Gravity Well · Pull Strength — how hard bins are pulled into the wells. 100 % can double a well's centre; total energy is held. Wells: peaks drawn above 100 %, else the loudest input peaks.",
         (ModuleType::Kinetics, 1, 1) => "Gravity Well · Mass — per-bin mass. Heavier bins resist being pulled; lighter ones snap into the well faster.",
         (ModuleType::Kinetics, 1, 2) => "Gravity Well · Well Width — well width in bins. Wide wells pull a chord into a single tone; narrow wells pick a single peak.",
         (ModuleType::Kinetics, 1, 3) => "Gravity Well · Damping — friction on infall. Low = bins overshoot and oscillate; high = bins settle into the well.",
         (ModuleType::Kinetics, 1, 4) => "Gravity Well · Mix — wet/dry between the gravitationally-bent spectrum and the original.",
         // 2=InertialMass  curves: MASS(1), MIX(4) — writes physics.mass; sidechain steers (with mass-source popup)
-        (ModuleType::Kinetics, 2, 1) => "Inertial Mass · Mass — per-bin mass written to BinPhysics for downstream Kinetics slots. Mass source picked in the popup (Static curve / Sidechain rate).",
-        (ModuleType::Kinetics, 2, 4) => "Inertial Mass · Mix — wet/dry. This mode primarily writes mass into BinPhysics; MIX scales that contribution.",
+        (ModuleType::Kinetics, 2, 1) => "Inertial Mass · Mass — per-bin inertia. Heavier bins rise and fall slowly (100 % = 80 ms smoothing); the mass also goes to BinPhysics for later slots. Source in the popup (Static / Sidechain).",
+        (ModuleType::Kinetics, 2, 4) => "Inertial Mass · Mix — wet/dry between the inertia-smoothed and the raw magnitudes; also scales the mass written to BinPhysics.",
         // 3=OrbitalPhase  curves: STRENGTH(0), MIX(4)
-        (ModuleType::Kinetics, 3, 0) => "Orbital Phase · Rotation — per-hop alpha rotation magnitude on satellite bins around detected spectral peaks (planets). Satellites rotate opposite to planets.",
+        (ModuleType::Kinetics, 3, 0) => "Orbital Phase · Rotation — angle the bins around spectral peaks are turned. 100 % = 1.2 rad beside the strongest peak, falling as 1/distance²; the two sides turn opposite ways.",
         (ModuleType::Kinetics, 3, 4) => "Orbital Phase · Mix — wet/dry of the orbital-rotated vs original phase.",
         // 4=Ferromagnetism  curves: STRENGTH(0), REACH(2), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 4, 0) => "Ferromagnetism · Align Strength — alignment force pulling neighbour bin phases toward the nearest spectral peak's phase.",
+        (ModuleType::Kinetics, 4, 0) => "Ferromagnetism · Align Strength — how far bins near a spectral peak are pulled toward that peak's phase. 100 % at 100 % Damping moves the closest bins about 28 % of the way.",
         (ModuleType::Kinetics, 4, 2) => "Ferromagnetism · Width — alignment-window radius around each peak. Wider = more bins phase-lock to the peak.",
         (ModuleType::Kinetics, 4, 3) => "Ferromagnetism · Damping — phase resistance. Low = neighbours snap; high = neighbours drift slowly.",
         (ModuleType::Kinetics, 4, 4) => "Ferromagnetism · Mix — wet/dry of aligned vs raw phase.",
         // 5=ThermalExpansion  curves: STRENGTH(0), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 5, 0) => "Thermal Expansion · Heating — heat-input rate from signal energy. Loud bins heat up faster.",
+        (ModuleType::Kinetics, 5, 0) => "Thermal Expansion · Heating — how fast loud bins heat up. Heat detunes a bin: the loudest partial of a default slot settles about 1 Hz off pitch. 0 = no heating.",
         (ModuleType::Kinetics, 5, 3) => "Thermal Expansion · Cooling — cooling rate. Low = heat lingers and bins stay detuned; high = quick cool-down.",
         (ModuleType::Kinetics, 5, 4) => "Thermal Expansion · Mix — wet/dry of the heat-driven detune vs original.",
         // 6=TuningFork  curves: STRENGTH(0), REACH(2), MIX(4)
-        (ModuleType::Kinetics, 6, 0) => "Tuning Fork · Resonance — peak-detection threshold and sympathetic-modulation depth on bins near the fork.",
+        (ModuleType::Kinetics, 6, 0) => "Tuning Fork · Resonance — depth of the sympathetic phase wobble around the loudest peaks (the forks). 100 % swings the nearest bins about 0.8 rad; 0 switches the forks off.",
         (ModuleType::Kinetics, 6, 2) => "Tuning Fork · Width — radius around the fork peak that picks up sympathetic resonance.",
         (ModuleType::Kinetics, 6, 4) => "Tuning Fork · Mix — wet/dry of the resonance-driven vs original.",
         // 7=Diamagnet  curves: STRENGTH(0), REACH(2), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 7, 0) => "Diamagnet · Carve Depth — carving depth at expelled-energy bins. Energy is conserved by redistributing 1/d into neighbours.",
+        (ModuleType::Kinetics, 7, 0) => "Diamagnet · Carve Depth — share of each spectral peak pushed out to its neighbours. 100 % moves 60 % of a peak's magnitude; 0 leaves it alone. Total magnitude is conserved.",
         (ModuleType::Kinetics, 7, 2) => "Diamagnet · Reach — redistribution radius. Wider = energy spreads into more neighbour bins.",
         (ModuleType::Kinetics, 7, 4) => "Diamagnet · Mix — wet/dry of the diamagnetic vs original spectrum.",
 

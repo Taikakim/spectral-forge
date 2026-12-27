@@ -9,6 +9,8 @@
 // struct shape; until then they read as dead code.
 #![allow(dead_code)]
 
+use std::cell::Cell;
+
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -20,6 +22,7 @@ use crate::dsp::physics_helpers::{
     clamp_damping_floor,
     clamp_for_cfl,
     smooth_curve_one_pole,
+    wrap_phase,
 };
 use crate::params::{FxChannelTarget, StereoLink};
 
@@ -103,20 +106,62 @@ const MAX_TUNING_FORKS: usize = 16;
 const MAX_HARMONIC_SPRINGS: usize = 8;
 const MAX_PEAKS: usize = 16;
 
+// ── Calibration: what a freshly loaded slot (every curve at 100 %) sounds like ──────────────
+//
+// Every mode must change a rich signal audibly and moderately at curve value 1.0 (audible-defaults
+// spec, 2026-12-27). The constants below map curve 1.0 to each mode's parameters; they are tuned
+// by `tests/module_default_effect.rs` (`defaults_kinetics`). Bin magnitudes scale with the FFT
+// size, so every threshold below is relative to the hop's loudest bin, never absolute.
+
+/// Hooke / Gravity Well spring natural frequency (rad/s) at mass 1. Curve-independent: the
+/// Stiffness / Pull Strength curve scales how far the spring pulls, not how fast it responds, so
+/// a curve at 0 lets the displacement relax back to nothing.
+const SPRING_OMEGA: f32 = 50.0;
+/// Damping ratio per unit DAMPING curve for the spring modes (`damping = 2 * ZETA * DAMPING * omega`).
+/// At 100 % the spring is under-damped (a visible overshoot); 200 % is near critical.
+const SPRING_ZETA_PER_UNIT: f32 = 0.3;
+
+/// Hooke: fraction of the gap to the neighbour average a bin is pulled across at Stiffness 100 %.
+const HOOKE_COUPLING: f32 = 0.5;
+/// Hooke: weight of the sympathetic harmonic springs relative to the neighbour spring.
+const HOOKE_HARMONIC_SCALE: f32 = 0.3;
+
+/// Gravity Well: relative magnitude boost at the centre of a unit-amplitude well at Pull 100 %.
+const GRAVITY_GAIN: f32 = 1.0;
+/// Gravity Well: well half-width in bins per unit Well Width curve (Lorentzian profile).
+const GRAVITY_WIDTH_BINS: f32 = 6.0;
+/// Gravity Well, Static source with no peak drawn in the Pull curve: the loudest input peaks above
+/// this fraction of the hop's loudest bin act as the wells (the spectrum pulls on itself).
+const GRAVITY_SELF_WELL_FRAC: f32 = 0.3;
+
+/// Inertial Mass: smoothing time constant of a bin's magnitude per unit of mass, in seconds.
+const INERTIA_TAU_SECS: f32 = 0.08;
+/// Inertial Mass: heaviest mass the output smoothing honours (BinPhysics may hold up to 1000).
+const INERTIA_MASS_MAX: f32 = 20.0;
+
+/// Peaks quieter than this fraction of the hop's loudest bin are not peaks (Orbital, Ferromagnetism,
+/// Tuning Fork, Diamagnet).
+const PEAK_MIN_REL_MAX: f32 = 0.1;
+/// Widest local-median window half-width (bins) the peak finder uses.
+const PEAK_WINDOW_MAX_HALF: usize = 32;
+
+/// Orbital Phase: satellite rotation (rad) at distance 1 from the strongest peak at Rotation 100 %.
+const ORBITAL_ANGLE: f32 = 1.2;
+
 // ── Ferromagnetism kernel constants ──────────────────────────────────────────
 
 /// Peak detection threshold multiplier for Ferromagnetism mode.
 /// A bin qualifies as a master peak only if its magnitude exceeds this factor
-/// times the local-window mean over `FERRO_PEAK_WINDOW_HALF` bins on each side.
+/// times the local-window median over `FERRO_PEAK_WINDOW_HALF` bins on each side.
 /// Independent of `orbital_peak_threshold_factor` (OrbitalPhase-only scalar) per spec §2.
 const FERRO_PEAK_THRESHOLD_FACTOR: f32 = 2.0;
 /// Peak detection window half-width for Ferromagnetism mode.
 /// A bin counts as a peak only if its magnitude exceeds `FERRO_PEAK_THRESHOLD_FACTOR`
-/// times the local-window mean over this many bins on each side.
+/// times the local-window median over this many bins on each side.
 const FERRO_PEAK_WINDOW_HALF: usize = 8;
 /// Per-hop alpha multiplier on STRENGTH: `alpha = STRENGTH * FERRO_ALPHA_SCALE`.
-/// Keeps per-hop phase pull in the range [0, 0.6] for STRENGTH in [0, 2].
-const FERRO_ALPHA_SCALE: f32 = 0.3;
+/// At 100 % and damping 100 % a satellite one bin from a peak moves 0.28 of the way to its phase.
+const FERRO_ALPHA_SCALE: f32 = 0.6;
 /// Maximum per-hop pull fraction — clamps `alpha * weight / (1 + resistance)`.
 const FERRO_PULL_CAP: f32 = 0.95;
 /// REACH curve → bin distance multiplier: `reach_bins = REACH * FERRO_REACH_SCALE`.
@@ -125,43 +170,44 @@ const FERRO_REACH_SCALE: f32 = 16.0;
 // ── ThermalExpansion kernel constants ─────────────────────────────────────────
 
 /// STRENGTH curve clamp upper bound for heat input.
-/// `heat_in = STRENGTH.clamp(0, THERMAL_HEAT_STRENGTH_CLAMP_HI) * mag² * dt`.
+/// `heat_in = STRENGTH.clamp(0, THERMAL_HEAT_STRENGTH_CLAMP_HI) * (mag / loudest)² * HEAT_RATE * dt`.
 const THERMAL_HEAT_STRENGTH_CLAMP_HI: f32 = 4.0;
 /// DAMPING curve clamp upper bound for cooling rate.
 /// `cool_rate = DAMPING.clamp(0, THERMAL_DAMPING_CLAMP_HI) * THERMAL_COOL_RATE_SCALE`.
 const THERMAL_DAMPING_CLAMP_HI: f32 = 4.0;
-/// Multiplier from DAMPING to cool_rate: `cool_rate = DAMPING * THERMAL_COOL_RATE_SCALE`.
+/// Multiplier from DAMPING to cool_rate (1/s): `cool_rate = DAMPING * THERMAL_COOL_RATE_SCALE`.
 const THERMAL_COOL_RATE_SCALE: f32 = 2.0;
+/// Heat input (temperature units per second) of the loudest bin at Heating 100 %:
+/// `heat_in = HEATING * (mag / loudest)^2 * THERMAL_HEAT_RATE * dt`. At Cooling 100 % the loudest
+/// bin settles at `THERMAL_HEAT_RATE / THERMAL_COOL_RATE_SCALE` = 3.
+const THERMAL_HEAT_RATE: f32 = 6.0;
 /// Maximum temperature per bin. Prevents unbounded accumulation on loud sustained signals.
 const THERMAL_TEMP_CEILING: f32 = 10.0;
 /// Frequency detune per unit temperature: `detune_hz = THERMAL_DETUNE_HZ_PER_TEMP * temp`.
-/// At temp=1.0 and default fft (2048/48k), produces ~5 Hz of phase-rotation detune per hop.
-const THERMAL_DETUNE_HZ_PER_TEMP: f32 = 5.0;
+/// The hottest bin of a default slot (temp 3) detunes by 1.5 Hz.
+const THERMAL_DETUNE_HZ_PER_TEMP: f32 = 0.3;
 /// 50/50 blend weight when mirroring local temperature into `BinPhysics.temperature`.
 /// `p.temperature[k] = (1 - BLEND) * p.temperature[k] + BLEND * temp[k]`.
 const THERMAL_PHYSICS_BLEND: f32 = 0.5;
 
 // ── TuningFork kernel constants ───────────────────────────────────────────────
 
-/// Minimum bin magnitude for a peak candidate to register as a tuning fork.
-/// Bins below this threshold are too quiet to act as resonance drivers.
-const TUNING_FORK_MIN_MAG: f32 = 0.5;
-/// STRENGTH curve must exceed this value at a peak bin for it to register as a fork.
-/// At neutral STRENGTH=1.0 forks are suppressed; user must raise STRENGTH above 1.5
-/// to activate sympathetic modulation at a given frequency region.
-const TUNING_FORK_STRENGTH_THRESHOLD: f32 = 1.5;
+/// Peaks quieter than this fraction of the hop's loudest bin are too quiet to be forks.
+const TUNING_FORK_MIN_REL: f32 = 0.2;
+/// STRENGTH (Resonance) curve must exceed this value at a peak bin for it to register as a fork.
+/// 0 switches the fork off; the curve value then sets the modulation depth.
+const TUNING_FORK_STRENGTH_THRESHOLD: f32 = 0.05;
 /// STRENGTH curve upper clamp for modulation depth computation.
-/// `modulation_depth = (STRENGTH.clamp(0, STRENGTH_MAX) - 1.0).max(0) * DEPTH_SCALE`.
+/// `modulation_depth = STRENGTH.clamp(0, STRENGTH_MAX) * DEPTH_SCALE`.
 const TUNING_FORK_STRENGTH_MAX: f32 = 2.0;
 /// REACH curve upper clamp. Maps REACH (neutral=1.0) to a maximum of 4.0 bin-radius-units.
 const TUNING_FORK_REACH_CLAMP_HI: f32 = 4.0;
 /// Scale from REACH value to reach in bins: `reach_bins = (REACH * REACH_BIN_SCALE).round()`.
 /// At neutral REACH=1.0 → 8 bins radius; at max REACH=4.0 → 32 bins radius.
 const TUNING_FORK_REACH_BIN_SCALE: f32 = 8.0;
-/// Converts (STRENGTH − 1.0) excess to phase modulation depth per unit carrier.
-/// `modulation_depth = (strength - 1.0) * DEPTH_SCALE`. Tuned so that at STRENGTH=2.0
-/// (maximum) the per-neighbour phase excursion stays within ±0.4 rad per hop.
-const TUNING_FORK_DEPTH_SCALE: f32 = 0.4;
+/// Converts STRENGTH to phase modulation depth per unit carrier: `modulation_depth = strength *
+/// DEPTH_SCALE`. At 100 % the bin next to a fork swings ±0.3 rad; at 200 % ±0.6 rad.
+const TUNING_FORK_DEPTH_SCALE: f32 = 0.8;
 /// Minimum fractional phase advance per hop for the fork carrier.
 /// When `phase_advance rem_euclid(2π)` is exactly zero (bin at an integer-overlap-multiple
 /// frequency), the carrier stalls. Adding this tiny nudge — one quarter of the golden
@@ -223,6 +269,9 @@ pub struct KineticsModule {
     /// Pre-allocated per-channel scratch for input bin magnitudes (avoids audio-thread alloc).
     dry_mag_scratch: [Vec<f32>; 2],
 
+    /// Per-channel smoothed magnitude per bin (InertialMass output smoothing).
+    mag_smooth: [Vec<f32>; 2],
+
     /// Per-channel new-magnitude scratch for Diamagnet pass A (avoids polluting `displacement`).
     diamagnet_new_mag: [Vec<f32>; 2],
 
@@ -270,6 +319,100 @@ fn hop_dt(sample_rate: f32, fft_size: usize) -> f32 {
     (fft_size as f32 / 4.0) / sample_rate
 }
 
+
+/// Phase of bin `k` as the pipeline will see it. With PLPV on, the pipeline rebuilds every bin
+/// from its magnitude and `ctx.unwrapped_phase`, so that is where the phase lives; without it the
+/// bin itself is the truth. See `docs/superpowers/specs/2026-05-06-phase-handling.md`.
+#[inline]
+fn bin_phase(bins: &[Complex<f32>], unwrapped: Option<&[Cell<f32>]>, k: usize) -> f32 {
+    match unwrapped.and_then(|u| u.get(k)) {
+        Some(c) => wrap_phase(c.get()),
+        None => bins[k].arg(),
+    }
+}
+
+/// Rotates bin `k` by `dphi` radians (an offset on this hop's phase, not an accumulator). With PLPV
+/// on the offset goes onto the unwrapped trajectory (writing `bins` would be discarded when the
+/// pipeline re-wraps); otherwise the bin is rotated in the complex plane. Silent bins are left
+/// alone: the trajectory is shared with every other slot's signal.
+#[inline]
+fn rotate_bin(bins: &mut [Complex<f32>], unwrapped: Option<&[Cell<f32>]>, k: usize, dphi: f32) {
+    // DC and Nyquist must stay real for the inverse FFT, so they are never rotated.
+    if dphi == 0.0 || k == 0 || k + 1 >= bins.len() || bins[k].norm_sqr() <= 1e-20 {
+        return;
+    }
+    match unwrapped.and_then(|u| u.get(k)) {
+        Some(c) => c.set(c.get() + dphi),
+        None => {
+            let (s, c) = dphi.sin_cos();
+            let b = bins[k];
+            bins[k] = Complex::new(b.re * c - b.im * s, b.re * s + b.im * c);
+        }
+    }
+}
+
+/// Median of `mags[lo..=hi]` using the stack scratch (no allocation). Window length <= 2 * PEAK_WINDOW_MAX_HALF + 1.
+#[inline]
+fn local_median(mags: &[f32], lo: usize, hi: usize, scratch: &mut [f32; 2 * PEAK_WINDOW_MAX_HALF + 1]) -> f32 {
+    let n = hi - lo + 1;
+    scratch[..n].copy_from_slice(&mags[lo..=hi]);
+    let (_, m, _) = scratch[..n].select_nth_unstable_by(n / 2, |a, b| a.total_cmp(b));
+    *m
+}
+
+/// Finds up to `MAX_PEAKS` spectral peaks in `mags[..num_bins]`, strongest kept, returned in bin
+/// order as (bin, magnitude). A peak is a strict local maximum above `PEAK_MIN_REL_MAX` of the
+/// loudest bin that also exceeds `factor` times the median magnitude of the `half_window` bins
+/// either side. The median (not the mean) because in a dense harmonic spectrum the peaks themselves
+/// lift the mean above half of every peak, and nothing would ever qualify. `factor <= 0` skips it.
+fn find_peaks(
+    mags: &[f32],
+    num_bins: usize,
+    half_window: usize,
+    factor: f32,
+    out: &mut SmallVec<[(usize, f32); MAX_PEAKS]>,
+) {
+    out.clear();
+    if num_bins < 3 {
+        return;
+    }
+    let max_mag = mags[..num_bins].iter().fold(0.0_f32, |a, &b| a.max(b));
+    if max_mag <= 1e-9 {
+        return;
+    }
+    let floor = (PEAK_MIN_REL_MAX * max_mag).max(1e-9);
+    let half = half_window.clamp(1, PEAK_WINDOW_MAX_HALF);
+    let mut scratch = [0.0_f32; 2 * PEAK_WINDOW_MAX_HALF + 1];
+    for k in 1..(num_bins - 1) {
+        let m = mags[k];
+        if m < floor || m <= mags[k - 1] || m <= mags[k + 1] {
+            continue;
+        }
+        if factor > 0.0 {
+            let lo = k.saturating_sub(half);
+            let hi = (k + half).min(num_bins - 1);
+            if m <= factor * local_median(mags, lo, hi, &mut scratch) {
+                continue;
+            }
+        }
+        if out.len() < MAX_PEAKS {
+            out.push((k, m));
+        } else {
+            // Full: replace the weakest if this one is louder.
+            let mut weakest = 0;
+            for i in 1..out.len() {
+                if out[i].1 < out[weakest].1 {
+                    weakest = i;
+                }
+            }
+            if m > out[weakest].1 {
+                out[weakest] = (k, m);
+            }
+        }
+    }
+    out.sort_unstable_by_key(|p| p.0);
+}
+
 // ── impl KineticsModule ────────────────────────────────────────────────────
 
 impl KineticsModule {
@@ -294,6 +437,7 @@ impl KineticsModule {
             sc_env_smoothed: [0.0, 0.0],
             sc_env_prev:     [0.0, 0.0],
             dry_mag_scratch:    [Vec::new(), Vec::new()],
+            mag_smooth:         [Vec::new(), Vec::new()],
             diamagnet_new_mag:  [Vec::new(), Vec::new()],
             rng_state:          [0xC0FF_EE01, 0xBADD_CAFE],
             last_well_count: [0; 2],
@@ -324,16 +468,19 @@ impl KineticsModule {
         _physics: Option<&BinPhysics>,
     ) {
         // Curves (smoothed): 0=STRENGTH, 1=MASS, 2=REACH, 3=DAMPING, 4=MIX.
-        //   STRENGTH (omega in rad/s) : neutral=1 → 50 rad/s; range 0..max-CFL.
-        //   MASS                       : neutral=1 → 1.0; clamp to [0.1, 1000].
-        //   REACH (harmonic count)     : neutral=1 → 0 harmonic springs; up to 8 harmonics.
-        //   DAMPING                    : neutral=1 → 0.2; floored at 0.05.
-        //   MIX (wet/dry blend)        : neutral=1 → 0.5; range [0, 1].
-
-        // -- 1. Neighbour spring forces + sympathetic harmonic springs.
-        //    Two-pass approach to satisfy the borrow checker:
-        //      Pass A: read smoothed_curves + dry_mag_scratch, write displacement + velocity.
-        //      Pass B: read displacement + dry_mag_scratch, write bins.
+        //   STRENGTH : neutral=1 -> HOOKE_COUPLING of the gap to the neighbour average.
+        //   MASS     : neutral=1 -> 1.0; clamp to [0.1, 1000]. Heavier = slower response.
+        //   REACH    : neutral=1 -> 4 sympathetic harmonic springs; up to 8.
+        //   DAMPING  : neutral=1 -> damping ratio SPRING_ZETA_PER_UNIT (under-damped).
+        //   MIX      : wet/dry blend, [0, 1].
+        //
+        // Each bin's magnitude hangs on a spring whose rest length is the neighbour average
+        // (plus a weaker pull toward its own harmonic multiples). `displacement[k]` is the
+        // stretch of the spring from the dry magnitude: it is driven to
+        //   target = -c * (gap to the neighbour average + weighted gaps to the harmonics)
+        // through a damped Velocity-Verlet oscillator, so it always settles on `target`. (The
+        // earlier form had no restoring term on the displacement, so a constant gap pushed it
+        // without limit and a bin ended at the 4x cap: +26 dB at default.)
 
         // Bind disjoint-field borrows so the inner loop sees flat slice references,
         // not three-level indexes through self.
@@ -344,13 +491,14 @@ impl KineticsModule {
         let s_dry      = &self.dry_mag_scratch[channel][..num_bins];
         let velocity     = &mut self.velocity[channel][..num_bins];
         let displacement = &mut self.displacement[channel][..num_bins];
+        let omega = clamp_for_cfl(SPRING_OMEGA, dt);
 
         // Pass A: Verlet integration — iterate bins, read curves by slice ref, mutate velocity
         // and displacement.
         for k in 1..(num_bins - 1) {
-            let omega   = clamp_for_cfl(50.0 * s_strength[k].max(0.0), dt);
+            let coupling = (HOOKE_COUPLING * s_strength[k].clamp(0.0, 2.0)).min(1.0);
             let mass    = s_mass[k].clamp(0.1, 1000.0);
-            let damping = clamp_damping_floor(0.2 * s_damping[k]);
+            let damping = clamp_damping_floor(2.0 * SPRING_ZETA_PER_UNIT * s_damping[k].max(0.0) * omega);
             let reach_val = s_reach[k];
 
             let dry_k   = s_dry[k];
@@ -358,7 +506,7 @@ impl KineticsModule {
             let dry_kp1 = s_dry[k + 1];
 
             let neighbour_avg = 0.5 * (dry_km1 + dry_kp1);
-            let mut f = -omega * omega * (dry_k - neighbour_avg);
+            let mut gap = dry_k - neighbour_avg;
 
             // Sympathetic harmonic springs (cap = MAX_HARMONIC_SPRINGS).
             let h_count = (reach_val.clamp(0.0, 2.0) * 4.0).round() as usize;
@@ -366,10 +514,12 @@ impl KineticsModule {
             for h in 2..(2 + h_count) {
                 let kh = k.saturating_mul(h);
                 if kh >= num_bins - 1 { break; }
-                let weight = 1.0 / h as f32;
-                f += -omega * omega * weight * (dry_k - s_dry[kh]);
+                let weight = HOOKE_HARMONIC_SCALE / h as f32;
+                gap += weight * (dry_k - s_dry[kh]);
             }
 
+            let target = -coupling * gap;
+            let f = omega * omega * (target - displacement[k]);
             let accel = (f - damping * velocity[k]) / mass;
             velocity[k]     += accel * dt;
             displacement[k] += velocity[k] * dt;
@@ -422,8 +572,11 @@ impl KineticsModule {
     /// - `Sidechain`: peaks ≥ `SC_WELL_THRESHOLD_FRAC` of max sidechain amplitude become wells.
     /// - `MIDI`:     harmonic series per held note; no-op when `ctx.midi_notes` is `None`.
     ///
-    /// Per-bin force is Newtonian (`sign(d) * w_amp / d²` summed over wells) driven through
-    /// the Velocity-Verlet integrator. MIX curve blends wet/dry.
+    /// Each bin's magnitude is boosted by the summed Lorentzian pull of the wells (strength =
+    /// Pull Strength curve, width = Well Width curve), driven through a damped Velocity-Verlet
+    /// oscillator; the boosted spectrum is scaled back to the dry energy. With the Static source
+    /// and no peak drawn above 100 % in the Pull curve, the loudest input peaks are the wells.
+    /// MIX curve blends wet/dry.
     #[allow(clippy::too_many_arguments)]
     fn apply_gravity_well(
         &mut self,
@@ -443,21 +596,34 @@ impl KineticsModule {
         let s_damping  = &self.smoothed_curves[channel][3][..num_bins];
         let s_mix      = &self.smoothed_curves[channel][4][..num_bins];
 
-        // -- 1. Determine well positions (bin_index, well_amplitude). --
+        // -- 1. Determine well positions (bin_index, well_amplitude in 0..=1). --
         //    SmallVec stays stack-allocated up to MAX_PEAKS = 16 entries; no heap allocation.
         let mut wells: SmallVec<[(usize, f32); MAX_PEAKS]> = SmallVec::new();
         match self.well_source {
             WellSource::Static => {
-                // Local maxima of the STRENGTH curve above the baseline become wells.
+                // Local maxima of the STRENGTH curve above the baseline are the drawn wells.
                 let static_well_baseline = self.scalars.static_well_baseline;
                 for k in 1..(num_bins - 1) {
                     if s_strength[k] > static_well_baseline
                         && s_strength[k] > s_strength[k - 1]
                         && s_strength[k] > s_strength[k + 1]
                     {
-                        let amp = s_strength[k] - 1.0; // excess above neutral
+                        let amp = (s_strength[k] - 1.0).clamp(0.0, 1.0); // excess above neutral
                         if wells.len() < MAX_PEAKS {
                             wells.push((k, amp));
+                        }
+                    }
+                }
+                if wells.is_empty() {
+                    // Nothing drawn (a fresh slot has a flat curve): the loudest peaks of the
+                    // input itself act as the wells, so bins gravitate toward the partials.
+                    let dry = &self.dry_mag_scratch[channel][..num_bins];
+                    let mut peaks: SmallVec<[(usize, f32); MAX_PEAKS]> = SmallVec::new();
+                    find_peaks(dry, num_bins, 0, 0.0, &mut peaks);
+                    let max_mag = peaks.iter().fold(0.0_f32, |a, p| a.max(p.1));
+                    for &(k, m) in peaks.iter() {
+                        if m >= GRAVITY_SELF_WELL_FRAC * max_mag {
+                            wells.push((k, m / max_mag));
                         }
                     }
                 }
@@ -471,7 +637,7 @@ impl KineticsModule {
                         for k in 1..(sc_len.saturating_sub(1)) {
                             if sc[k] >= thresh && sc[k] > sc[k - 1] && sc[k] > sc[k + 1] {
                                 if wells.len() < MAX_PEAKS {
-                                    wells.push((k, sc[k]));
+                                    wells.push((k, sc[k] / sc_max));
                                 }
                             }
                         }
@@ -500,85 +666,70 @@ impl KineticsModule {
                         }
                     }
                 }
-                // If ctx.midi_notes is None, wells stays empty → true passthrough.
+                // If ctx.midi_notes is None, wells stays empty: the displacement relaxes to nothing.
             }
         }
 
-        // Record well count for the probe block in process() before possible early return.
+        // Record well count for the probe block in process().
         self.last_well_count[channel] = wells.len() as u16;
 
-        if wells.is_empty() {
-            return; // No wells → no force → passthrough.
-        }
-
-        // -- 2. Per-bin force + Verlet integration. --
-        //    Read dry mags from the pre-allocated scratch (captured before the kernel call).
-        //    The velocity and displacement vecs are mutated in place.
+        // -- 2. Per-bin target + damped Verlet integration. --
+        //    `displacement[k]` is the *relative* magnitude boost of bin k (0 = none). It is driven
+        //    to `target` (the summed Lorentzian pull of every well, scaled by Pull Strength)
+        //    through a damped oscillator, so it settles there instead of running away. With no
+        //    wells the target is 0 and any boost relaxes back out.
         {
             let velocity     = &mut self.velocity[channel][..num_bins];
             let displacement = &mut self.displacement[channel][..num_bins];
+            let omega = clamp_for_cfl(SPRING_OMEGA, dt);
 
             for k in 0..num_bins {
                 let mass    = s_mass[k].clamp(0.1, 1000.0);
-                let damping = clamp_damping_floor(0.2 * s_damping[k]);
-                let reach   = s_reach[k].clamp(0.1, 4.0);
+                let damping = clamp_damping_floor(2.0 * SPRING_ZETA_PER_UNIT * s_damping[k].max(0.0) * omega);
+                let width   = s_reach[k].clamp(0.1, 4.0) * GRAVITY_WIDTH_BINS;
 
-                let mut force_signed = 0.0_f32;
+                let mut pull = 0.0_f32;
                 for &(wk, w_amp) in wells.iter() {
-                    let d = wk as isize - k as isize;
-                    if d == 0 {
-                        // Well bin itself: inject positive force so energy accumulates at the well.
-                        force_signed += w_amp;
-                        continue;
-                    }
-                    // Normalise bin distance by REACH-scaled window (20 bins at reach=1).
-                    let d_norm = d as f32 / (reach * 20.0);
-                    let denom  = (d_norm * d_norm).max(1e-3);
-                    // Pull toward well: sign(d) * w_amp / d^2  (Newtonian-ish).
-                    force_signed += (d.signum() as f32) * w_amp / denom;
+                    let d = (wk as f32 - k as f32) / width;
+                    pull += w_amp / (1.0 + d * d);
                 }
-                // Scale force by STRENGTH² at this bin; 0.001 is empirical to keep displacements small.
-                let omega = clamp_for_cfl(50.0 * s_strength[k].max(0.0), dt);
-                let f     = omega * omega * force_signed * 0.001;
+                let target = GRAVITY_GAIN * s_strength[k].clamp(0.0, 2.0) * pull;
 
-                let accel     = (f - damping * velocity[k]) / mass;
+                let f     = omega * omega * (target - displacement[k]);
+                let accel = (f - damping * velocity[k]) / mass;
                 velocity[k]     += accel * dt;
                 displacement[k] += velocity[k] * dt;
-
-                // Floor: clamp in step 3 via .clamp(0, cap); no velocity zeroing here
-                // (gravity well is a weaker pull than Hooke; cap handles it).
+                if displacement[k] < 0.0 {
+                    displacement[k] = 0.0;
+                    if velocity[k] < 0.0 { velocity[k] = 0.0; }
+                }
             }
         }
 
-        // -- 3. Translate displacement → magnitude bend; blend with dry via MIX. --
-        //
-        // Cap uses max_dry_smoothed (a slow-attack envelope of the per-hop max dry mag)
-        // rather than the current-hop max.  Without this, GravityWell's own amplified output
-        // feeds back as the next hop's input, raising max_dry each hop and growing the cap
-        // in a runaway positive-feedback loop.  The slow attack (τ ≈ 100 hops) prevents the
-        // cap from instantly tracking rapid upstream amplification.
-        let cap = 4.0 * self.max_dry_smoothed[channel].max(1e-6);
+        // -- 3. Boost bins toward the wells, hold the total energy, blend with dry via MIX. --
+        //    Gravity moves energy, it does not create it: the boosted spectrum is scaled so its
+        //    energy equals the dry energy (only ever down), which also bounds the effect.
         let dry_mag_scratch = &self.dry_mag_scratch[channel][..num_bins];
         let displacement    = &self.displacement[channel][..num_bins];
+        let cap = 4.0 * self.max_dry_smoothed[channel].max(1e-6);
+        let (mut e_dry, mut e_wet) = (0.0_f32, 0.0_f32);
         for k in 0..num_bins {
-            let mix    = s_mix[k].clamp(0.0, 1.0);
-            let dry_k  = dry_mag_scratch[k];
-            let new_mag = (dry_k + displacement[k]).clamp(0.0, cap);
-            if dry_k > 1e-9 {
-                let scale  = new_mag / dry_k;
-                let wet_re = bins[k].re * scale;
-                let wet_im = bins[k].im * scale;
-                bins[k].re = bins[k].re * (1.0 - mix) + wet_re * mix;
-                bins[k].im = bins[k].im * (1.0 - mix) + wet_im * mix;
-            } else if new_mag > 1e-9 {
-                // Inject displaced energy into a previously-silent bin as a real-valued tone.
-                bins[k].re = bins[k].re * (1.0 - mix) + new_mag * mix;
-                bins[k].im = bins[k].im * (1.0 - mix);
-            }
+            let dry_k = dry_mag_scratch[k];
+            let boosted = (dry_k * (1.0 + displacement[k])).min(cap);
+            e_dry += dry_k * dry_k;
+            e_wet += boosted * boosted;
+        }
+        let norm = if e_wet > 1e-20 { (e_dry / e_wet).sqrt().min(1.0) } else { 1.0 };
+        for k in 0..num_bins {
+            let mix  = s_mix[k].clamp(0.0, 1.0);
+            let gain = (1.0 + displacement[k]).min(cap / dry_mag_scratch[k].max(1e-9)) * norm;
+            let g = 1.0 + (gain - 1.0) * mix;
+            bins[k].re *= g;
+            bins[k].im *= g;
         }
     }
 
-    /// Inertial mass — writes `physics.mass` per bin; `bins` are **not** modified.
+    /// Inertial mass — writes `physics.mass` per bin and smooths each bin's magnitude by it.
     ///
     /// Two sources (selected by `self.mass_source`):
     /// - `Static`:   `physics.mass[k]` = MASS_curve[k], MIX-blended with current value.
@@ -586,107 +737,116 @@ impl KineticsModule {
     ///   sidechain is changing fast and DOWN when steady. Formula:
     ///   `mass = clamp((1 + 5 * rate) * MASS_curve[k], 0.01, 1000)`.
     ///
-    /// Returns immediately (no-op) when `physics` is `None`.
+    /// The slot's own output carries the mass too: each bin's magnitude follows the input through
+    /// a one-pole smoother with time constant `INERTIA_TAU_SECS * mass` (phase untouched), so a
+    /// heavy bin is slow to rise and slow to fall, a light one follows at once. MIX blends the
+    /// smoothed magnitude with the dry one. Without a physics writer the curve's own mass is used.
     #[allow(clippy::too_many_arguments)]
     fn apply_inertial_mass(
         &mut self,
         channel: usize,
-        _bins: &mut [Complex<f32>],
+        bins: &mut [Complex<f32>],
         dt: f32,
         num_bins: usize,
         sidechain: Option<&[f32]>,
         _ctx: &ModuleContext<'_>,
-        physics: Option<&mut BinPhysics>,
+        mut physics: Option<&mut BinPhysics>,
     ) {
         // Bind local slice refs — avoids triple-indexing through self inside the inner
         // loop and keeps borrows disjoint from the physics write below.
         let mass_curve = &self.smoothed_curves[channel][1][..num_bins];
         let mix_curve  = &self.smoothed_curves[channel][4][..num_bins];
 
-        // No physics writer → nothing to do.
-        let physics = match physics {
-            Some(p) => p,
-            None => return,
-        };
-
-        match self.mass_source {
-            MassSource::Static => {
-                // Direct write: physics.mass[k] = MASS_curve[k] (clamped), MIX-blended.
-                for k in 0..num_bins {
-                    let target = mass_curve[k].clamp(0.01, 1000.0);
-                    let mix    = mix_curve[k].clamp(0.0, 1.0);
-                    let cur    = physics.mass[k];
-                    physics.mass[k] = cur * (1.0 - mix) + target * mix;
-                }
-            }
-            MassSource::Sidechain => {
-                // -- Compute broadband SC magnitude for this hop. --
-                let sc_now = if let Some(sc) = sidechain {
-                    let n = sc.len().min(num_bins);
-                    if n == 0 {
-                        0.0
-                    } else {
-                        sc[..n].iter().map(|x| x.abs()).sum::<f32>() / n as f32
-                    }
-                } else {
+        // Per-bin mass target for this hop.
+        let mut sc_rate = 0.0_f32;
+        if let MassSource::Sidechain = self.mass_source {
+            // -- Compute broadband SC magnitude for this hop. --
+            let sc_now = if let Some(sc) = sidechain {
+                let n = sc.len().min(num_bins);
+                if n == 0 {
                     0.0
-                };
-
-                // -- 1-pole envelope smoother (tau = SC_ENVELOPE_TAU_HOPS hops). --
-                // alpha = 1 - exp(-1 / tau_hops). Read → compute → write, so the
-                // immutable borrow of mass_curve/mix_curve and the mutable physics write
-                // below use only local scalars, not self-borrows.
-                let alpha_env = 1.0 - (-(1.0 / self.scalars.sc_envelope_tau_hops)).exp();
-                let env_prev  = self.sc_env_smoothed[channel];
-                let env       = env_prev + alpha_env * (sc_now - env_prev);
-                self.sc_env_smoothed[channel] = env;
-
-                // -- Rate of change (absolute delta per second). --
-                let prev = self.sc_env_prev[channel];
-                let rate = (env - prev).abs() / dt.max(1e-6);
-                self.sc_env_prev[channel] = env;
-
-                // -- Per-bin mass write: high rate → heavier mass. --
-                for k in 0..num_bins {
-                    // Inner MASS clamp is 100 (not 1000 like Static) so that the rate-multiplied
-                    // product can hit the outer 1000 ceiling without immediately saturating: we
-                    // reserve dynamic range for the rate term.
-                    // `1.0 +` baseline: at zero rate, target = MASS_curve (mass never drops below
-                    // MASS_curve); rate × scale lifts it higher when SC is changing fast.
-                    let target = ((1.0 + self.scalars.sc_mass_rate_scale * rate) * mass_curve[k].clamp(0.01, 100.0))
-                        .clamp(0.01, 1000.0);
-                    let mix    = mix_curve[k].clamp(0.0, 1.0);
-                    let cur    = physics.mass[k];
-                    physics.mass[k] = cur * (1.0 - mix) + target * mix;
+                } else {
+                    sc[..n].iter().map(|x| x.abs()).sum::<f32>() / n as f32
                 }
+            } else {
+                0.0
+            };
+
+            // -- 1-pole envelope smoother (tau = SC_ENVELOPE_TAU_HOPS hops). --
+            // alpha = 1 - exp(-1 / tau_hops).
+            let alpha_env = 1.0 - (-(1.0 / self.scalars.sc_envelope_tau_hops)).exp();
+            let env_prev  = self.sc_env_smoothed[channel];
+            let env       = env_prev + alpha_env * (sc_now - env_prev);
+            self.sc_env_smoothed[channel] = env;
+
+            // -- Rate of change (absolute delta per second). --
+            let prev = self.sc_env_prev[channel];
+            sc_rate = (env - prev).abs() / dt.max(1e-6);
+            self.sc_env_prev[channel] = env;
+        }
+        let sc_mass = matches!(self.mass_source, MassSource::Sidechain);
+        let rate_scale = self.scalars.sc_mass_rate_scale;
+
+        let smooth = &mut self.mag_smooth[channel][..num_bins];
+        let dry    = &self.dry_mag_scratch[channel][..num_bins];
+        for k in 0..num_bins {
+            let target = if sc_mass {
+                // Inner MASS clamp is 100 (not 1000 like Static) so that the rate-multiplied
+                // product can hit the outer 1000 ceiling without immediately saturating.
+                // `1.0 +` baseline: at zero rate, target = MASS_curve (mass never drops below
+                // MASS_curve); rate × scale lifts it higher when SC is changing fast.
+                ((1.0 + rate_scale * sc_rate) * mass_curve[k].clamp(0.01, 100.0)).clamp(0.01, 1000.0)
+            } else {
+                mass_curve[k].clamp(0.01, 1000.0)
+            };
+            let mix = mix_curve[k].clamp(0.0, 1.0);
+
+            // BinPhysics: blend the target into the upstream mass (unchanged behaviour).
+            let mass = match physics.as_deref_mut() {
+                Some(p) => {
+                    let cur = p.mass[k];
+                    p.mass[k] = cur * (1.0 - mix) + target * mix;
+                    p.mass[k]
+                }
+                None => target,
+            };
+
+            // Own output: magnitude inertia. alpha = 1 - exp(-dt / (tau * mass)).
+            let tau   = INERTIA_TAU_SECS * mass.clamp(0.01, INERTIA_MASS_MAX);
+            let alpha = 1.0 - (-dt / tau).exp();
+            let s_k   = smooth[k] + alpha * (dry[k] - smooth[k]);
+            smooth[k] = s_k;
+            if dry[k] > 1e-9 {
+                let g = 1.0 + (s_k / dry[k] - 1.0) * mix;
+                bins[k].re *= g;
+                bins[k].im *= g;
             }
         }
-        // bins are not modified — InertialMass only writes physics.mass.
     }
 
     /// Orbital phase rotation — peak-driven, paired-bin linear phase shift.
     ///
-    /// Detects up to `MAX_PEAKS` spectral peaks (local maxima that exceed both neighbours
-    /// AND exceed 2× the local-window mean over `ORBITAL_SAT_HALF_WINDOW` bins).
+    /// Detects up to `MAX_PEAKS` spectral peaks (strict local maxima above a tenth of the loudest
+    /// bin that also exceed `orbital_peak_threshold_factor` x the local median over
+    /// `orbital_sat_half_window` bins either side).
     ///
-    /// For each peak at bin `km` with amplitude `m_amp` and each satellite distance
-    /// `d ∈ 1..=ORBITAL_SAT_HALF_WINDOW`:
+    /// For each peak at bin `km` (magnitude `m_amp`, strongest peak `m_max`) and each satellite
+    /// distance `d ∈ 1..=orbital_sat_half_window`:
     ///
-    /// - **+d satellite** (`kp = km + d`): `Δφ = +α * m_amp / d²`
-    /// - **-d satellite** (`kn = km - d`): `Δφ = -α * m_amp / d²`  (opposite sign)
+    /// - **+d satellite** (`kp = km + d`): `Δφ = +α * (m_amp / m_max) / d²`
+    /// - **-d satellite** (`kn = km - d`): `Δφ = -α * (m_amp / m_max) / d²`  (opposite sign)
     ///
-    /// where `α = 0.5 * STRENGTH[km] * dt`. The master peak bin itself is NOT rotated.
-    /// MIX curve blends the rotation amount before applying the complex rotation.
+    /// where `α = ORBITAL_ANGLE * ROTATION[km]` radians. The master peak bin itself is NOT rotated.
+    /// MIX curve scales the rotation. The rotation is an offset on this hop's phase (no
+    /// accumulator), applied through `rotate_bin` (PLPV trajectory or complex plane).
     fn apply_orbital_phase(
         &mut self,
         channel: usize,
         bins: &mut [Complex<f32>],
-        dt: f32,
         num_bins: usize,
-        _physics: Option<&BinPhysics>,
+        ctx: &ModuleContext<'_>,
     ) {
-        // Bind local slice refs — avoids triple-indexing through self inside inner loops
-        // and keeps borrows disjoint from the bins mutation in Pass B.
+        // Bind local slice refs — avoids triple-indexing through self inside inner loops.
         let strength_curve = &self.smoothed_curves[channel][0][..num_bins];
         let mix_curve      = &self.smoothed_curves[channel][4][..num_bins];
 
@@ -694,67 +854,34 @@ impl KineticsModule {
         let orbital_peak_threshold_factor = self.scalars.orbital_peak_threshold_factor;
 
         // -- Pass A: Find peaks. --
-        // A bin qualifies as a master peak if:
-        //   1. magnitude > both immediate neighbours (local maximum)
-        //   2. magnitude > orbital_peak_threshold_factor× the mean over the local window
         // SmallVec stays stack-allocated up to MAX_PEAKS = 16 entries; no heap allocation.
         let mut peaks: SmallVec<[(usize, f32); MAX_PEAKS]> = SmallVec::new();
-        for k in 1..(num_bins - 1) {
-            let m = bins[k].norm();
-            if m < 1e-6 { continue; }
-            let left  = bins[k - 1].norm();
-            let right = bins[k + 1].norm();
-            if m > left && m > right {
-                // Window-mean check: allocation-free iterator sum, compiles to a plain loop.
-                let lo   = k.saturating_sub(orbital_sat_half_window);
-                let hi   = (k + orbital_sat_half_window).min(num_bins - 1);
-                let mean = (lo..=hi).map(|i| bins[i].norm()).sum::<f32>() / (hi - lo + 1) as f32;
-                if m > orbital_peak_threshold_factor * mean {
-                    if peaks.len() < MAX_PEAKS {
-                        peaks.push((k, m));
-                    }
-                }
-            }
-        }
+        find_peaks(
+            &self.dry_mag_scratch[channel][..num_bins], num_bins,
+            orbital_sat_half_window, orbital_peak_threshold_factor, &mut peaks,
+        );
         if peaks.is_empty() { return; }
+        let m_max = peaks.iter().fold(0.0_f32, |a, p| a.max(p.1)).max(1e-9);
 
         // -- Pass B: Apply phase rotation to satellites around each peak. --
-        // Bins are read+mutated here; the peak list (Pass A) is complete so there is
-        // no conflict between the read of bins[k].norm() above and the write below.
         for &(km, m_amp) in peaks.iter() {
-            let alpha = 0.5 * strength_curve[km] * dt;
+            let alpha = ORBITAL_ANGLE * strength_curve[km].clamp(0.0, 4.0) * (m_amp / m_max);
             // Upper bound for d: stay within the array AND respect orbital_sat_half_window.
-            // d_max derivation guarantees kp = km + d ≤ num_bins - 1, so no bounds guard is
-            // needed on the +d satellite block.
             let d_max = orbital_sat_half_window.min(
                 num_bins.saturating_sub(km).max(1) - 1
             );
             for d in 1..=d_max {
                 // d ≥ 1 in this loop, so d² ≥ 1 — no defensive .max(1.0) needed.
-                let denom = (d as f32) * (d as f32);
+                let dphi = alpha / ((d as f32) * (d as f32));
 
                 // +d satellite: rotate by +Δφ
                 let kp = km + d;
-                let dphi_pos = alpha * m_amp / denom;
-                let mix      = mix_curve[kp].clamp(0.0, 1.0);
-                let dphi     = dphi_pos * mix;
-                let (c, s)   = (dphi.cos(), dphi.sin());
-                let re = bins[kp].re * c - bins[kp].im * s;
-                let im = bins[kp].re * s + bins[kp].im * c;
-                bins[kp].re = re;
-                bins[kp].im = im;
+                rotate_bin(bins, ctx.unwrapped_phase, kp, dphi * mix_curve[kp].clamp(0.0, 1.0));
 
                 // -d satellite: rotate by -Δφ (opposite sign)
                 if km >= d {
-                    let kn       = km - d;
-                    let dphi_neg = -alpha * m_amp / denom;
-                    let mix      = mix_curve[kn].clamp(0.0, 1.0);
-                    let dphi     = dphi_neg * mix;
-                    let (c, s)   = (dphi.cos(), dphi.sin());
-                    let re = bins[kn].re * c - bins[kn].im * s;
-                    let im = bins[kn].re * s + bins[kn].im * c;
-                    bins[kn].re = re;
-                    bins[kn].im = im;
+                    let kn = km - d;
+                    rotate_bin(bins, ctx.unwrapped_phase, kn, -dphi * mix_curve[kn].clamp(0.0, 1.0));
                 }
             }
         }
@@ -762,9 +889,9 @@ impl KineticsModule {
 
     /// Ferromagnetism — peak-attracted phase alignment.
     ///
-    /// **Pass A** detects up to `MAX_PEAKS` spectral peaks (local maxima that exceed both
-    /// immediate neighbours AND exceed `ORBITAL_PEAK_THRESHOLD_FACTOR` × the local-window
-    /// mean over `FERRO_PEAK_WINDOW_HALF` bins on each side).
+    /// **Pass A** detects up to `MAX_PEAKS` spectral peaks (strict local maxima above a tenth of
+    /// the loudest bin that also exceed `FERRO_PEAK_THRESHOLD_FACTOR` x the local median over
+    /// `FERRO_PEAK_WINDOW_HALF` bins either side).
     ///
     /// **Pass B** pulls satellite bins' phases toward the master peak's phase.  For each
     /// peak at bin `km` with phase `target_phase` and each distance `d ∈ 1..=reach_bins`:
@@ -776,63 +903,38 @@ impl KineticsModule {
     /// ```
     ///
     /// where `α = STRENGTH[km] * FERRO_ALPHA_SCALE`.  Magnitudes are preserved; only
-    /// phase is rotated.  MIX curve blends the pull amount (0 = dry phase, 1 = full pull).
+    /// phase is rotated (through `rotate_bin`: PLPV trajectory, or the complex plane without
+    /// PLPV).  MIX curve blends the pull amount (0 = dry phase, 1 = full pull).
     ///
     /// **Limitation**: When two peaks' satellite spheres overlap, pulls are applied
-    /// sequentially in peak-detection order — the second peak reads the magnitudes/
-    /// phases the first peak already wrote, so its pull is non-linear and order-
-    /// dependent. A proper blend would require a scratch accumulator buffer; deferred
-    /// to v2 since dense overlapping peaks are uncommon in practice.
+    /// sequentially in bin order — the second peak reads the phase the first peak already
+    /// wrote, so its pull is non-linear. A proper blend would require a scratch accumulator
+    /// buffer; deferred to v2 since dense overlapping peaks are uncommon in practice.
     fn apply_ferromagnetism(
         &mut self,
         channel: usize,
         bins: &mut [Complex<f32>],
-        _dt: f32,
         num_bins: usize,
-        _physics: Option<&BinPhysics>,
+        ctx: &ModuleContext<'_>,
     ) {
-        use std::f32::consts::PI;
-
-        // Bind local slice refs — avoids triple-indexing through self inside inner loops
-        // and keeps borrows disjoint from the bins mutation in Pass B.
+        // Bind local slice refs — avoids triple-indexing through self inside inner loops.
         let strength_curve = &self.smoothed_curves[channel][0][..num_bins];
         let reach_curve    = &self.smoothed_curves[channel][2][..num_bins];
         let damping_curve  = &self.smoothed_curves[channel][3][..num_bins];
         let mix_curve      = &self.smoothed_curves[channel][4][..num_bins];
 
-        let ferro_peak_threshold_factor = FERRO_PEAK_THRESHOLD_FACTOR;
-
         // -- Pass A: Find peaks. --
-        // A bin qualifies as a master peak if:
-        //   1. magnitude > both immediate neighbours (local maximum)
-        //   2. magnitude > FERRO_PEAK_THRESHOLD_FACTOR × the mean over the local
-        //      FERRO_PEAK_WINDOW_HALF window
         // SmallVec stays stack-allocated up to MAX_PEAKS = 16 entries; no heap allocation.
-        // Tuple: (bin_index, magnitude, phase)
-        let mut peaks: SmallVec<[(usize, f32, f32); MAX_PEAKS]> = SmallVec::new();
-        for k in 1..(num_bins - 1) {
-            let m = bins[k].norm();
-            if m < 1e-6 { continue; }
-            let left  = bins[k - 1].norm();
-            let right = bins[k + 1].norm();
-            if m > left && m > right {
-                // Window-mean check: allocation-free iterator sum over the local window.
-                let lo   = k.saturating_sub(FERRO_PEAK_WINDOW_HALF);
-                let hi   = (k + FERRO_PEAK_WINDOW_HALF).min(num_bins - 1);
-                let mean = (lo..=hi).map(|i| bins[i].norm()).sum::<f32>() / (hi - lo + 1) as f32;
-                if m > ferro_peak_threshold_factor * mean {
-                    if peaks.len() < MAX_PEAKS {
-                        peaks.push((k, m, bins[k].arg()));
-                    }
-                }
-            }
-        }
+        let mut peaks: SmallVec<[(usize, f32); MAX_PEAKS]> = SmallVec::new();
+        find_peaks(
+            &self.dry_mag_scratch[channel][..num_bins], num_bins,
+            FERRO_PEAK_WINDOW_HALF, FERRO_PEAK_THRESHOLD_FACTOR, &mut peaks,
+        );
         if peaks.is_empty() { return; }
 
         // -- Pass B: Pull satellite phases toward each peak's phase. --
-        // Bins are read+mutated here; the peak list (Pass A) is complete so there is
-        // no conflict between the norm/arg reads above and the writes below.
-        for &(km, _m_amp, target_phase) in peaks.iter() {
+        for &(km, _m_amp) in peaks.iter() {
+            let target_phase = bin_phase(bins, ctx.unwrapped_phase, km);
             let reach_bins = (reach_curve[km].clamp(0.1, 4.0) * FERRO_REACH_SCALE).round() as usize;
             let alpha      = strength_curve[km].clamp(0.0, 2.0) * FERRO_ALPHA_SCALE;
             let resistance = damping_curve[km].clamp(0.0, 2.0);
@@ -843,43 +945,24 @@ impl KineticsModule {
                 let weight = (-(d as f32) / reach_bins.max(1) as f32).exp();
                 let pull   = (alpha * weight / (1.0 + resistance)).min(FERRO_PULL_CAP);
 
-                // +d satellite
-                let kp = km + d;
-                if kp < num_bins {
-                    let cur_mag = bins[kp].norm();
-                    let cur_ph  = bins[kp].arg();
-                    let mix     = mix_curve[kp].clamp(0.0, 1.0);
+                for k in [km + d, km.wrapping_sub(d)] {
+                    if k >= num_bins { continue; } // also catches the wrapped km < d case
+                    let mix  = mix_curve[k].clamp(0.0, 1.0);
                     // Shortest-arc phase difference, wrapped to (-π, π].
-                    // .arg() returns phase in (-π, π], so diff ∈ (-2π, 2π]; each while loop runs at most once.
-                    let mut diff = target_phase - cur_ph;
-                    while diff >  PI { diff -= 2.0 * PI; }
-                    while diff < -PI { diff += 2.0 * PI; }
-                    let new_ph  = cur_ph + diff * pull * mix;
-                    bins[kp].re = cur_mag * new_ph.cos();
-                    bins[kp].im = cur_mag * new_ph.sin();
-                }
-
-                // -d satellite
-                if km >= d {
-                    let kn      = km - d;
-                    let cur_mag = bins[kn].norm();
-                    let cur_ph  = bins[kn].arg();
-                    let mix     = mix_curve[kn].clamp(0.0, 1.0);
-                    let mut diff = target_phase - cur_ph;
-                    while diff >  PI { diff -= 2.0 * PI; }
-                    while diff < -PI { diff += 2.0 * PI; }
-                    let new_ph  = cur_ph + diff * pull * mix;
-                    bins[kn].re = cur_mag * new_ph.cos();
-                    bins[kn].im = cur_mag * new_ph.sin();
+                    let diff = wrap_phase(target_phase - bin_phase(bins, ctx.unwrapped_phase, k));
+                    rotate_bin(bins, ctx.unwrapped_phase, k, diff * pull * mix);
                 }
             }
         }
     }
 
-    /// Thermal expansion — temperature accumulation drives a frequency-detune phase rotation.
+    /// Thermal expansion — temperature accumulation drives a frequency detune.
     ///
-    /// Heat: `temp[k] = ((temp[k] + STRENGTH·|mag|²·dt) · (1 − DAMPING·2·dt).max(0)).min(CEILING)`.
-    /// Detune: `Δφ = 2π · DETUNE_HZ_PER_TEMP · temp[k] · dt`, scaled by `MIX.clamp(0,1)`.
+    /// Heat: `temp[k] = ((temp[k] + HEATING·(|mag|/loudest)²·HEAT_RATE·dt) · (1 − COOLING·2·dt).max(0)).min(CEILING)`.
+    /// Detune: the bin's phase offset accumulates `2π · DETUNE_HZ_PER_TEMP · temp[k] · dt` per hop
+    /// (scaled by `MIX.clamp(0,1)`), wrapped to (-π, π] after every update, so a hot bin sounds
+    /// a fraction of a hertz sharp and a cooled one holds the offset it reached. The offset goes
+    /// onto the bin's phase through `rotate_bin` (PLPV trajectory, or the complex plane).
     /// If `physics` is `Some`, `p.temperature[k]` gets a 50/50 blend with `temp[k]`.
     #[allow(clippy::too_many_arguments)]
     fn apply_thermal_expansion(
@@ -888,6 +971,7 @@ impl KineticsModule {
         bins: &mut [Complex<f32>],
         dt: f32,
         num_bins: usize,
+        ctx: &ModuleContext<'_>,
         physics: Option<&mut BinPhysics>,
     ) {
         use std::f32::consts::PI;
@@ -896,27 +980,29 @@ impl KineticsModule {
         let damping_curve  = &self.smoothed_curves[channel][3][..num_bins];
         let mix_curve      = &self.smoothed_curves[channel][4][..num_bins];
         let dry_mag        = &self.dry_mag_scratch[channel][..num_bins];
+        // Heat is measured against the loudest bin so it does not depend on FFT size or level.
+        let inv_loudest    = 1.0 / self.max_dry_smoothed[channel].max(1e-6);
 
         // 1. Heat update. cool_factor is applied AFTER adding heat_in (plan §10.3).
         let temp = &mut self.temperature_local[channel][..num_bins];
         for k in 0..num_bins {
+            let r         = dry_mag[k] * inv_loudest;
             let heat_in   = strength_curve[k].clamp(0.0, THERMAL_HEAT_STRENGTH_CLAMP_HI)
-                            * dry_mag[k] * dry_mag[k] * dt;
+                            * r * r * THERMAL_HEAT_RATE * dt;
             let cool_rate = damping_curve[k].clamp(0.0, THERMAL_DAMPING_CLAMP_HI)
                             * THERMAL_COOL_RATE_SCALE;
             let cool_factor = (1.0 - cool_rate * dt).max(0.0);
             temp[k] = ((temp[k] + heat_in) * cool_factor).min(THERMAL_TEMP_CEILING);
         }
 
-        // 2. Phase rotation. Hoist the per-hop invariant: dphi = dphi_per_unit · temp[k].
+        // 2. Detune: accumulate each bin's phase offset (wrapped every hop) and apply it.
+        //    Hoist the per-hop invariant: dphi = dphi_per_unit · temp[k].
         let dphi_per_unit = 2.0 * PI * THERMAL_DETUNE_HZ_PER_TEMP * dt;
+        let offset = &mut self.prev_phase[channel][..num_bins];
         for k in 0..num_bins {
-            let dphi_mixed = dphi_per_unit * temp[k] * mix_curve[k].clamp(0.0, 1.0);
-            let (c, s)     = (dphi_mixed.cos(), dphi_mixed.sin());
-            let re = bins[k].re * c - bins[k].im * s;
-            let im = bins[k].re * s + bins[k].im * c;
-            bins[k].re = re;
-            bins[k].im = im;
+            let dphi = dphi_per_unit * temp[k] * mix_curve[k].clamp(0.0, 1.0);
+            offset[k] = wrap_phase(offset[k] + dphi);
+            rotate_bin(bins, ctx.unwrapped_phase, k, offset[k]);
         }
 
         // 3. Mirror local temperature into BinPhysics (50/50 blend with upstream).
@@ -931,13 +1017,14 @@ impl KineticsModule {
     /// Tuning fork resonance — sympathetic frequency clusters.
     ///
     /// Each hop:
-    /// 1. Re-detect local-magnitude peaks that exceed `TUNING_FORK_MIN_MAG` and have
-    ///    STRENGTH-curve value > `TUNING_FORK_STRENGTH_THRESHOLD`, spaced at least
-    ///    `TUNING_FORK_MIN_SEP` bins apart, up to `MAX_TUNING_FORKS` (16) total.
+    /// 1. Re-detect the loudest local-magnitude peaks (above `TUNING_FORK_MIN_REL` of the
+    ///    loudest bin) whose STRENGTH-curve value is above `TUNING_FORK_STRENGTH_THRESHOLD`,
+    ///    spaced at least `tuning_fork_min_sep` bins apart, up to `MAX_TUNING_FORKS` (16) total.
     /// 2. For each detected fork at bin `kf` with frequency `freq`, advance a per-bin
     ///    phase carrier in `displacement[side]` by `2π·freq·dt` for every neighbour bin
     ///    `side` within `reach_bins` radius, then apply `sin(carrier)` phase rotation
-    ///    scaled by `modulation_depth · (1/distance) · mix`.
+    ///    scaled by `modulation_depth · (1/distance) · mix` (through `rotate_bin`: PLPV
+    ///    trajectory, or the complex plane).
     ///
     /// No allocation, no probe write (probe gathered in `process()` Step 6).
     fn apply_tuning_fork(
@@ -946,7 +1033,7 @@ impl KineticsModule {
         bins: &mut [Complex<f32>],
         dt: f32,
         num_bins: usize,
-        _physics: Option<&BinPhysics>,
+        ctx: &ModuleContext<'_>,
     ) {
         use std::f32::consts::PI;
 
@@ -961,15 +1048,15 @@ impl KineticsModule {
 
         // -- 1. Re-detect forks each hop: loud peaks above threshold, with min separation. --
         self.tuning_forks[channel].clear();
+        let mut peaks: SmallVec<[(usize, f32); MAX_PEAKS]> = SmallVec::new();
+        find_peaks(&self.dry_mag_scratch[channel][..num_bins], num_bins, 0, 0.0, &mut peaks);
+        let max_mag = peaks.iter().fold(0.0_f32, |a, p| a.max(p.1));
         let mut last_pick: isize = -(tuning_fork_min_sep as isize) - 1;
-        for k in 1..(num_bins - 1) {
-            let m = bins[k].norm();
-            if m < TUNING_FORK_MIN_MAG { continue; }
-            // STRENGTH-curve gating: only bins where STRENGTH is elevated register as forks.
+        for &(k, m) in peaks.iter() {
+            if m < TUNING_FORK_MIN_REL * max_mag { continue; }
+            // STRENGTH-curve gating: only bins where Resonance is up register as forks.
             if strength_curve[k] < TUNING_FORK_STRENGTH_THRESHOLD { continue; }
-            if m > bins[k - 1].norm() && m > bins[k + 1].norm()
-                && (k as isize - last_pick) >= tuning_fork_min_sep as isize
-            {
+            if (k as isize - last_pick) >= tuning_fork_min_sep as isize {
                 // Convert bin index to Hz using actual sample rate / fft size.
                 let freq = (k as f32) * (self.sample_rate / self.fft_size as f32);
                 if self.tuning_forks[channel].len() < MAX_TUNING_FORKS {
@@ -998,9 +1085,9 @@ impl KineticsModule {
             let reach_bins = (reach_curve[kf].clamp(0.1, TUNING_FORK_REACH_CLAMP_HI)
                               * TUNING_FORK_REACH_BIN_SCALE)
                              .round() as usize;
-            let modulation_depth = (strength_curve[kf]
-                                        .clamp(0.0, TUNING_FORK_STRENGTH_MAX) - 1.0)
-                                   .max(0.0) * TUNING_FORK_DEPTH_SCALE;
+            let modulation_depth = strength_curve[kf]
+                                       .clamp(0.0, TUNING_FORK_STRENGTH_MAX)
+                                   * TUNING_FORK_DEPTH_SCALE;
             // Carrier phase advance: fractional-cycle part of 2π·freq·dt, plus nudge to
             // prevent stall when freq·dt is an integer (bin at integer-overlap-multiple).
             let raw_advance = (2.0 * PI * freq * dt).rem_euclid(2.0 * PI);
@@ -1019,20 +1106,14 @@ impl KineticsModule {
                     if side >= num_bins { continue; }
                     let mix = mix_curve[side].clamp(0.0, 1.0);
                     let dphi = modulation_depth * weight * carrier_sin * mix;
-                    let (c, s) = (dphi.cos(), dphi.sin());
-                    let re = bins[side].re * c - bins[side].im * s;
-                    let im = bins[side].re * s + bins[side].im * c;
-                    bins[side].re = re;
-                    bins[side].im = im;
+                    rotate_bin(bins, ctx.unwrapped_phase, side, dphi);
                 }
             }
         }
     }
 
-    /// Minimum STRENGTH surplus before a bin is considered a carve source.
-    const DIAMAGNET_STRENGTH_BASELINE: f32 = 1.05;
-    /// Denominator mapping surplus above baseline into [0, DIAMAGNET_MAX_CARVE_FRAC].
-    const DIAMAGNET_STRENGTH_SCALE: f32 = 0.95;
+    /// Fraction of a peak's magnitude carved per unit STRENGTH (Carve Depth 100 % = 30 %).
+    const DIAMAGNET_CARVE_PER_STRENGTH: f32 = 0.6;
     /// Maximum fraction of a bin's magnitude that may be carved per hop.
     const DIAMAGNET_MAX_CARVE_FRAC: f32 = 0.95;
     /// Bins-per-unit-reach factor: reach_curve value of 1.0 → 16 neighbour bins.
@@ -1050,8 +1131,11 @@ impl KineticsModule {
 
     /// Diamagnet — energy-conserving spectral carving.
     ///
-    /// High-STRENGTH bins donate a fraction of their magnitude to nearby bins
-    /// (weighted by 1/distance), conserving total spectral energy.
+    /// Every spectral peak (a local maximum above a tenth of the loudest bin) expels a fraction
+    /// `STRENGTH · 0.3` of its magnitude into its neighbours, weighted by 1/distance within the
+    /// REACH window, conserving total spectral magnitude: peaks are hollowed out and the space
+    /// around them fills. A STRENGTH of 0 leaves a region untouched. (The earlier form carved only
+    /// where the curve was above 105 %, so a fresh slot with every curve at 100 % did nothing.)
     /// Reads dry magnitudes from `self.dry_mag_scratch[channel]` (pre-filled by
     /// `process()` before kernel dispatch).
     #[allow(clippy::too_many_arguments)]
@@ -1070,19 +1154,19 @@ impl KineticsModule {
         let strength_curve = &self.smoothed_curves[channel][0][..num_bins];
         let mix_curve      = &self.smoothed_curves[channel][4][..num_bins];
 
-        // -- 1. Compute carve fraction per bin from STRENGTH curve. --
+        // -- 1. Compute carve fraction per bin: peaks only, scaled by the STRENGTH curve. --
         //    Stored in mag_prev[channel] used as scratch (process() immediately
         //    overwrites mag_prev with KE+PE after this kernel returns).
         {
+            let dry   = &self.dry_mag_scratch[channel][..num_bins];
             let carve = &mut self.mag_prev[channel][..num_bins];
-            for k in 0..num_bins {
-                let s = strength_curve[k];
-                carve[k] = if s > Self::DIAMAGNET_STRENGTH_BASELINE {
-                    ((s - Self::DIAMAGNET_STRENGTH_BASELINE) / Self::DIAMAGNET_STRENGTH_SCALE)
-                        .clamp(0.0, Self::DIAMAGNET_MAX_CARVE_FRAC)
-                } else {
-                    0.0
-                };
+            let floor = PEAK_MIN_REL_MAX * dry.iter().fold(0.0_f32, |a, &b| a.max(b));
+            carve.fill(0.0);
+            for k in 1..(num_bins - 1) {
+                if dry[k] > floor && dry[k] > dry[k - 1] && dry[k] > dry[k + 1] {
+                    carve[k] = (strength_curve[k].clamp(0.0, 2.0) * Self::DIAMAGNET_CARVE_PER_STRENGTH)
+                        .min(Self::DIAMAGNET_MAX_CARVE_FRAC);
+                }
             }
         }
 
@@ -1227,16 +1311,16 @@ impl SpectralModule for KineticsModule {
                 self.apply_inertial_mass(channel, bins, dt, num_bins, sidechain, ctx, physics.as_deref_mut());
             }
             KineticsMode::OrbitalPhase => {
-                self.apply_orbital_phase(channel, bins, dt, num_bins, physics.as_deref());
+                self.apply_orbital_phase(channel, bins, num_bins, ctx);
             }
             KineticsMode::Ferromagnetism => {
-                self.apply_ferromagnetism(channel, bins, dt, num_bins, physics.as_deref());
+                self.apply_ferromagnetism(channel, bins, num_bins, ctx);
             }
             KineticsMode::ThermalExpansion => {
-                self.apply_thermal_expansion(channel, bins, dt, num_bins, physics.as_deref_mut());
+                self.apply_thermal_expansion(channel, bins, dt, num_bins, ctx, physics.as_deref_mut());
             }
             KineticsMode::TuningFork => {
-                self.apply_tuning_fork(channel, bins, dt, num_bins, physics.as_deref());
+                self.apply_tuning_fork(channel, bins, dt, num_bins, ctx);
             }
             KineticsMode::Diamagnet => {
                 self.apply_diamagnet(channel, bins, dt, num_bins, physics.as_deref());
@@ -1328,6 +1412,8 @@ impl SpectralModule for KineticsModule {
             self.sc_env_prev[ch] = 0.0;
             self.dry_mag_scratch[ch].clear();
             self.dry_mag_scratch[ch].resize(num_bins, 0.0);
+            self.mag_smooth[ch].clear();
+            self.mag_smooth[ch].resize(num_bins, 0.0);
             self.diamagnet_new_mag[ch].clear();
             self.diamagnet_new_mag[ch].resize(num_bins, 0.0);
         }
@@ -1393,11 +1479,11 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
     match mode_byte {
         0 => super::CurveLayout {
             // Hooke: spring restoring force toward neighbour average + harmonic springs.
-            // All 5 curves used: STRENGTH=omega, MASS, REACH=harmonic count, DAMPING, MIX.
+            // All 5 curves used: STRENGTH=spring pull, MASS, REACH=harmonic count, DAMPING, MIX.
             active:          &[0, 1, 2, 3, 4],
             label_overrides: &[(0, "Stiffness"), (1, "Mass"), (2, "Harmonic Reach"), (3, "Damping"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Hooke: per-bin spring restoring force toward neighbour magnitudes; REACH adds sympathetic harmonic springs."),
+            mode_overview:   Some("Hooke: each bin's magnitude is sprung toward its neighbours' average (peaks soften, gaps fill); REACH adds sympathetic harmonic springs."),
         },
         1 => super::CurveLayout {
             // GravityWell: attraction toward frequency targets (STRENGTH curve local maxima,
@@ -1405,7 +1491,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[0, 1, 2, 3, 4],
             label_overrides: &[(0, "Pull Strength"), (1, "Mass"), (2, "Well Width"), (3, "Damping"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Gravity Well: Newtonian attraction toward frequency wells; wells come from STRENGTH peaks, sidechain, or MIDI."),
+            mode_overview:   Some("Gravity Well: bins near a well are boosted and the rest give way (energy held); wells come from Pull peaks drawn above 100 % (else the loudest input peaks), sidechain, or MIDI."),
         },
         2 => super::CurveLayout {
             // InertialMass: writes physics.mass per bin; does not modify bins.
@@ -1413,7 +1499,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[1, 4],
             label_overrides: &[(1, "Mass"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Inertial Mass: writes per-bin mass into BinPhysics for downstream Kinetics slots; MASS sets the target, MIX blends."),
+            mode_overview:   Some("Inertial Mass: heavy bins follow the input slowly (magnitude inertia); the mass is also written into BinPhysics for downstream Kinetics slots. MIX blends."),
         },
         3 => super::CurveLayout {
             // OrbitalPhase: peak-driven paired-bin linear phase shift.
@@ -1421,7 +1507,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[0, 4],
             label_overrides: &[(0, "Rotation"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Orbital Phase: satellite bins around spectral peaks receive opposite-sign phase rotation; STRENGTH sets the per-hop alpha."),
+            mode_overview:   Some("Orbital Phase: satellite bins around spectral peaks are rotated in opposite directions; ROTATION sets the angle."),
         },
         4 => super::CurveLayout {
             // Ferromagnetism: pulls satellite phases toward peak phase.
@@ -1439,7 +1525,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[0, 3, 4],
             label_overrides: &[(0, "Heating"), (3, "Cooling"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Thermal Expansion: per-bin temperature accumulates from signal energy; heat drives a frequency-detune phase rotation."),
+            mode_overview:   Some("Thermal Expansion: per-bin temperature accumulates from signal energy; heat detunes the bin (its phase offset accumulates every hop)."),
         },
         6 => super::CurveLayout {
             // TuningFork: sympathetic resonance clusters around detected fork peaks.
@@ -1448,7 +1534,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[0, 2, 4],
             label_overrides: &[(0, "Resonance"), (2, "Width"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Tuning Fork: loud peaks above STRENGTH threshold act as resonators; neighbours within REACH receive sympathetic phase modulation."),
+            mode_overview:   Some("Tuning Fork: the loudest peaks act as resonators; neighbours within REACH receive sympathetic phase modulation scaled by RESONANCE."),
         },
         _ => super::CurveLayout {
             // Diamagnet: energy-conserving spectral carving toward neighbours.
@@ -1457,7 +1543,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active:          &[0, 2, 4],
             label_overrides: &[(0, "Carve Depth"), (2, "Reach"), (4, "Mix")],
             help_for:        |_| "",
-            mode_overview:   Some("Diamagnet: bins above STRENGTH baseline donate magnitude to neighbours weighted by 1/distance; conserves total spectral energy."),
+            mode_overview:   Some("Diamagnet: every spectral peak donates a share of its magnitude to its neighbours, weighted by 1/distance; conserves total magnitude."),
         },
     }
 }

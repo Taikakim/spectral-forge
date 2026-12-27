@@ -1844,11 +1844,11 @@ fn kinetics_inertial_mass_static_writes_bin_physics_mass() {
         );
     }
 
-    // Bins must NOT be modified by InertialMass.
+    // InertialMass smooths magnitudes (never above the 0.5 input) and leaves phase alone.
     for k in 0..num_bins {
         assert!(
-            (bins[k].re - 0.5).abs() < 1e-4 && bins[k].im.abs() < 1e-4,
-            "InertialMass (Static) must not modify bins (bin {} re={} im={})",
+            bins[k].re >= 0.0 && bins[k].re <= 0.5 + 1e-4 && bins[k].im.abs() < 1e-4,
+            "InertialMass (Static) must only smooth magnitude (bin {} re={} im={})",
             k, bins[k].re, bins[k].im
         );
     }
@@ -1926,11 +1926,11 @@ fn kinetics_inertial_mass_sidechain_high_when_sc_changing_fast() {
         burst_mass, recovered_mass
     );
 
-    // Bins must NOT be modified by InertialMass.
+    // InertialMass smooths magnitudes (never above the 0.5 input) and leaves phase alone.
     for k in 0..num_bins {
         assert!(
-            (bins[k].re - 0.5).abs() < 1e-4 && bins[k].im.abs() < 1e-4,
-            "InertialMass (Sidechain) must not modify bins (bin {} re={} im={})",
+            bins[k].re >= 0.0 && bins[k].re <= 0.5 + 1e-4 && bins[k].im.abs() < 1e-4,
+            "InertialMass (Sidechain) must only smooth magnitude (bin {} re={} im={})",
             k, bins[k].re, bins[k].im
         );
     }
@@ -2032,8 +2032,8 @@ fn kinetics_ferromagnetism_aligns_neighbour_phases_to_peak() {
     // Master peak with phase pi/2 at bin 300.
     bins[300] = Complex::new(0.0, 5.0);
     // Neighbour bins with initial phases away from pi/2.
-    bins[298] = Complex::from_polar(0.5, -1.5);
-    bins[302] = Complex::from_polar(0.5, 1.5);
+    bins[298] = Complex::from_polar(0.3, -1.5);
+    bins[302] = Complex::from_polar(0.3, 1.5);
 
     let strength = vec![2.0_f32; num_bins]; // strong magnetic pull
     let neutral  = vec![1.0_f32; num_bins];
@@ -2081,9 +2081,9 @@ fn kinetics_ferromagnetism_aligns_neighbour_phases_to_peak() {
     // Magnitudes must be preserved (kernel rotates phase only, not amplitude).
     let mag_298 = bins[298].norm();
     let mag_302 = bins[302].norm();
-    assert!((mag_298 - 0.5).abs() < 1e-3,
+    assert!((mag_298 - 0.3).abs() < 1e-3,
         "Ferro must preserve magnitude at bin 298: got {}", mag_298);
-    assert!((mag_302 - 0.5).abs() < 1e-3,
+    assert!((mag_302 - 0.3).abs() < 1e-3,
         "Ferro must preserve magnitude at bin 302: got {}", mag_302);
 }
 
@@ -2201,61 +2201,58 @@ fn kinetics_diamagnet_carves_and_redistributes_energy() {
     use spectral_forge::params::{StereoLink, FxChannelTarget};
     use realfft::num_complex::Complex;
 
-    let mut module = KineticsModule::new();
-    module.reset(48_000.0, 2048);
-    module.set_mode(KineticsMode::Diamagnet);
-
     let num_bins = 1025;
-    // Flat-ish dense spectrum.
-    let mut bins: Vec<Complex<f32>> = (0..num_bins)
+    // Dense spectrum with a broad peak every ~126 bins (the first full one at bin 126).
+    let dry: Vec<Complex<f32>> = (0..num_bins)
         .map(|k| Complex::new(((k as f32 * 0.05).cos() + 1.5) * 0.5, 0.0))
         .collect();
-    let dry_total: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+    let peak = (100..150).max_by(|&a, &b| dry[a].re.total_cmp(&dry[b].re)).unwrap();
+    let dry_total: f32 = dry.iter().map(|b| b.norm()).sum();
 
-    // STRENGTH curve creates a "carve zone" centred on bin 400 (Gaussian, sigma = 8 bins,
-    // peaks at strength 2.0 — well above the kernel's STRENGTH_BASELINE = 1.0 onset).
-    let strength: Vec<f32> = (0..num_bins).map(|k| {
-        let d = (k as f32 - 400.0) / 8.0;
-        1.0 + (-d * d).exp() // ranges 1.0 -> 2.0
-    }).collect();
     let neutral = vec![1.0_f32; num_bins];
-    // mix=2.0 gets clamped to 1.0 inside the kernel — full wet.
-    let mix = vec![2.0_f32; num_bins];
-    let curves: Vec<&[f32]> = vec![&strength, &neutral, &neutral, &neutral, &mix];
-
-    let mut suppression = vec![0.0_f32; num_bins];
+    let zero    = vec![0.0_f32; num_bins];
+    let mix = vec![2.0_f32; num_bins]; // clamped to 1.0 inside the kernel — full wet.
     let ctx = ModuleContext::new(
         48_000.0, 2048, num_bins,
         10.0, 100.0, 1.0, 0.0, false, false,
     );
+    let mut suppression = vec![0.0_f32; num_bins];
 
-    let dry_at_carve_centre = bins[400].norm();
-    let dry_at_far_left  = bins[380].norm();
-    let dry_at_far_right = bins[420].norm();
-
-    // 15 hops gives the curve smoother (tau = 4·dt) ~3 time-constants to settle so the
-    // carve fraction reaches steady-state before we measure.
+    // Carve Depth 100 %: peaks are hollowed out, their neighbours gain, total magnitude holds.
+    let mut module = KineticsModule::new();
+    module.reset(48_000.0, 2048);
+    module.set_mode(KineticsMode::Diamagnet);
+    let curves: Vec<&[f32]> = vec![&neutral, &neutral, &neutral, &neutral, &mix];
+    let mut bins = dry.clone();
+    // 15 hops gives the curve smoother (tau = 4·dt) ~3 time-constants to settle.
     for _ in 0..15 {
+        bins = dry.clone();
         module.process(
             0, StereoLink::Linked, FxChannelTarget::All,
             &mut bins, None, &curves, &mut suppression, None, &ctx,
         );
     }
-
-    // Carve zone should have less energy now.
-    let wet_at_carve_centre = bins[400].norm();
-    assert!(wet_at_carve_centre < dry_at_carve_centre * 0.7,
-        "Diamagnet did not carve: wet[400]={} dry[400]={}", wet_at_carve_centre, dry_at_carve_centre);
-    // Energy on the wings should have *increased*.
-    let wet_at_far_left  = bins[380].norm();
-    let wet_at_far_right = bins[420].norm();
-    assert!(wet_at_far_left > dry_at_far_left || wet_at_far_right > dry_at_far_right,
-        "Diamagnet did not redistribute carve energy outward: wet[380]={} dry[380]={} wet[420]={} dry[420]={}",
-        wet_at_far_left, dry_at_far_left, wet_at_far_right, dry_at_far_right);
-    // Conservation: total power within +/-10% (allow small loss to numerical roundoff).
-    let wet_total: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+    assert!(bins[peak].norm() < dry[peak].norm() * 0.7,
+        "Diamagnet did not carve: wet[{peak}]={} dry={}", bins[peak].norm(), dry[peak].norm());
+    assert!(bins[peak + 12].norm() > dry[peak + 12].norm() || bins[peak - 12].norm() > dry[peak - 12].norm(),
+        "Diamagnet did not redistribute carve energy outward");
+    let wet_total: f32 = bins.iter().map(|b| b.norm()).sum();
     let loss = (dry_total - wet_total).abs() / dry_total;
-    assert!(loss < 0.10, "Diamagnet violated energy conservation by {}%", loss * 100.0);
+    assert!(loss < 0.10, "Diamagnet violated magnitude conservation by {}%", loss * 100.0);
+
+    // Carve Depth 0: nothing is carved.
+    let mut module = KineticsModule::new();
+    module.reset(48_000.0, 2048);
+    module.set_mode(KineticsMode::Diamagnet);
+    let curves: Vec<&[f32]> = vec![&zero, &neutral, &neutral, &neutral, &mix];
+    for _ in 0..15 {
+        bins = dry.clone();
+        module.process(
+            0, StereoLink::Linked, FxChannelTarget::All,
+            &mut bins, None, &curves, &mut suppression, None, &ctx,
+        );
+    }
+    assert!((bins[peak].norm() - dry[peak].norm()).abs() < 0.03, "Carve Depth 0 still carved");
 }
 
 #[test]

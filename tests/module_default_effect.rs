@@ -122,7 +122,6 @@ fn defaults_past() {
 }
 
 #[test]
-#[ignore = "pending: Task 2: Kinetics"]
 fn defaults_kinetics() {
     big_stack(|| check_module(T::Kinetics));
 }
