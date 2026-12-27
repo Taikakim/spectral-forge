@@ -130,3 +130,28 @@ fn defaults_kinetics() {
 fn defaults_harmony() {
     big_stack(|| check_module(T::Harmony));
 }
+
+/// Circuit's default level must not depend on how loud the input is (the survey signal peaks at
+/// -10 dBFS; here -30 dBFS and 0 dBFS): the saturating modes and Power Sag stay within -6..+3 dB of
+/// the dry output, Vactrol (a level-dependent expander by nature) within -9..+3 dB when quiet.
+#[test]
+fn circuit_level_holds_across_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Circuit) {
+            let checks: &[(f32, f32)] = match mode.as_str() {
+                "TransformerSaturation" | "BiasFuzz" | "CrossoverDistortion" | "PowerSag" =>
+                    &[(-20.0, -6.0), (10.0, -6.0)],
+                "Vactrol" => &[(-20.0, -9.0)],
+                _ => &[],
+            };
+            for &(db, lo) in checks {
+                let (_, level) = measure_scaled(T::Circuit, &*f, db, DEFAULT_FFT);
+                if !(level >= lo && level <= 3.0) {
+                    fails.push(format!("{mode} at {db:+} dB: level {level:.1} dB (want {lo}..3)"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}

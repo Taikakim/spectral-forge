@@ -129,7 +129,8 @@ fn circuit_bias_fuzz_clips_against_top_rail() {
         }
     };
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    for _ in 0..100 {
+    // 400 hops: the make-up gain follows the energy ratio with a 0.5 s time constant.
+    for _ in 0..400 {
         fill(&mut bins);
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
     }
@@ -338,12 +339,26 @@ fn circuit_crossover_smooth_deadzone() {
     module.set_mode(CircuitMode::CrossoverDistortion);
 
     let num_bins = 1025;
+    // The deadzone is 6 % of the frame level at AMOUNT = 100 % (level = sqrt(E / 1.5), the sine
+    // peak the frame's energy corresponds to). First hop: the level follower starts at the
+    // frame's own level and the make-up gain at unity.
+    let loud = 100.0 * UNIT;
+    let frame = |bins: &mut Vec<Complex<f32>>, dz: f32| {
+        bins[10]  = Complex::new(0.5 * dz, 0.0);  // well below the deadzone
+        bins[50]  = Complex::new(1.5 * dz, 0.0);  // just above dz (50% above)
+        bins[100] = Complex::new(loud, 0.0);      // well above dz
+    };
+    // Solve dz = 0.06 * sqrt(E / 1.5) for the frame above (E depends on dz through the two small bins).
+    let mut dz = 0.06 * (loud * loud / 1.5).sqrt();
+    for _ in 0..5 {
+        let e = loud * loud + (0.5 * dz).powi(2) + (1.5 * dz).powi(2);
+        dz = 0.06 * (e / 1.5).sqrt();
+    }
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    // AMOUNT=1 → dz_width = 0.5 reference amplitudes, MIX=2 → full wet. THRESH/SPREAD/RELEASE unused.
-    let dz = 0.5 * UNIT;
-    bins[10]  = Complex::new(0.5 * dz, 0.0);  // well below the deadzone
-    bins[50]  = Complex::new(1.5 * dz, 0.0);  // just above dz (50% above)
-    bins[100] = Complex::new(20.0 * dz, 0.0); // well above dz
+    frame(&mut bins, dz);
+    let e_in: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+
+    // AMOUNT=1, MIX=2 → full wet. THRESH/SPREAD/RELEASE unused.
     let amount = vec![1.0_f32; num_bins];
     let thresh = vec![1.0_f32; num_bins];
     let spread = vec![1.0_f32; num_bins];
@@ -360,20 +375,24 @@ fn circuit_crossover_smooth_deadzone() {
 
     module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
 
-    assert!(bins[10].norm() < 0.005 * UNIT, "bin 10 should be deadzoned (got {})", bins[10].norm());
+    assert!(bins[10].norm() < 0.005 * dz, "bin 10 should be deadzoned (got {})", bins[10].norm());
     assert!(bins[50].norm() > 0.0 && bins[50].norm() < 0.5 * dz,
         "bin 50 should re-emerge gently (got {})", bins[50].norm());
-    assert!(bins[100].norm() > 18.0 * dz, "bin 100 should pass mostly through (got {})", bins[100].norm());
+    assert!(bins[100].norm() > 0.9 * loud, "bin 100 should pass mostly through (got {})", bins[100].norm());
 
-    // C¹ check: at mag=1.5 dz → expected = (0.5 dz)^2 / (1.5 dz) = dz / 6, times the make-up
-    // gain (the frame lost about 20 % of its energy, so the gain is about 1.11).
+    // C¹ check: at mag=1.5 dz → expected = (0.5 dz)^2 / (1.5 dz) = dz / 6 (unity gain on the first hop).
     let expected_50 = dz / 6.0;
-    assert!(bins[50].norm() >= expected_50 * 0.999 && bins[50].norm() <= expected_50 * 1.15,
+    assert!((bins[50].norm() - expected_50).abs() < 0.01 * expected_50,
         "bin 50 = {} not within tolerance of {}", bins[50].norm(), expected_50);
-    // The make-up gain keeps the frame's energy close to the input's.
-    let e_in  = (0.5 * dz).powi(2) + (1.5 * dz).powi(2) + (20.0 * dz).powi(2);
+
+    // After the energy envelopes have settled (tau 0.5 s) the make-up gain keeps the frame's energy.
+    for _ in 0..400 {
+        frame(&mut bins, dz);
+        bins[100] = Complex::new(loud, 0.0);
+        module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
+    }
     let e_out: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
-    assert!(e_out <= e_in * 1.001 && e_out > e_in * 0.9, "energy out {} vs in {}", e_out, e_in);
+    assert!((e_out / e_in - 1.0).abs() < 0.05, "energy out {} vs in {}", e_out, e_in);
 }
 
 #[test]
@@ -527,8 +546,9 @@ fn circuit_transformer_saturates_high_magnitudes_softly() {
     let mut suppression = vec![0.0_f32; num_bins];
     let ctx = circuit_test_ctx(num_bins);
 
-    // Several hops to let the magnitude smoother settle.
-    for _ in 0..40 {
+    // Several hops to let the magnitude smoother settle, then the make-up gain (0.5 s time
+    // constant, about 47 hops).
+    for _ in 0..400 {
         bins[100] = Complex::new(0.5 * UNIT, 0.0);
         bins[200] = Complex::new(3.0 * UNIT, 0.0);
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
@@ -915,4 +935,57 @@ fn circuit_vactrol_passes_loud_bins_when_flux_is_zero() {
         module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, Some(&mut physics), &ctx);
     }
     assert!(bins[100].norm() > 0.7 * 3.0 * UNIT, "loud bins must pass (got {})", bins[100].norm());
+}
+
+/// A chord (harmonic peaks plus a faint floor) with a loud low-band kick on 3 hops of every 47
+/// (0.5 s at FFT 2048): the saturating modes must not lift or duck the chord on the kick hops.
+/// Returns the background level (bins 20 and up, dB) on the kick hops minus the level on the
+/// settled hops between kicks.
+fn kick_background_swing_db(mode: spectral_forge::dsp::modules::circuit::CircuitMode) -> f32 {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::circuit::CircuitModule;
+    use spectral_forge::dsp::modules::SpectralModule;
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let mut module = CircuitModule::new();
+    module.reset(48_000.0, 2048);
+    module.set_mode(mode);
+
+    let num_bins = 1025;
+    // Defaults: every curve 1.0 except SPREAD 0 (test isolation) and MIX 2.0 (full wet).
+    let one    = vec![1.0_f32; num_bins];
+    let spread = vec![0.0_f32; num_bins];
+    let mix    = vec![2.0_f32; num_bins];
+    let curves: Vec<&[f32]> = vec![&one, &one, &spread, &one, &mix];
+    let mut suppression = vec![0.0_f32; num_bins];
+    let ctx = circuit_test_ctx(num_bins);
+
+    let (mut kick_db, mut kick_n, mut calm_db, mut calm_n) = (0.0_f32, 0, 0.0_f32, 0);
+    let mut bins = vec![Complex::new(0.0, 0.0); num_bins];
+    for hop in 0..600 {
+        let kick = hop % 47 < 3;
+        for (k, b) in bins.iter_mut().enumerate() {
+            let mut m = 0.05 * UNIT; // floor
+            if k >= 20 && k % 20 == 0 && k <= 400 { m += 1.5 * UNIT / (k / 20) as f32; } // chord
+            if (1..10).contains(&k) && kick { m = 40.0 * UNIT; }
+            *b = Complex::new(m, 0.0);
+        }
+        module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
+        if hop >= 300 {
+            let e: f32 = bins[20..].iter().map(|b| b.norm_sqr()).sum();
+            let db = 10.0 * e.log10();
+            if kick { kick_db += db; kick_n += 1; }
+            else if hop % 47 >= 10 { calm_db += db; calm_n += 1; }
+        }
+    }
+    kick_db / kick_n as f32 - calm_db / calm_n as f32
+}
+
+#[test]
+fn circuit_saturators_do_not_pump_the_background_on_a_kick() {
+    use spectral_forge::dsp::modules::circuit::CircuitMode;
+    for mode in [CircuitMode::TransformerSaturation, CircuitMode::BiasFuzz, CircuitMode::CrossoverDistortion] {
+        let swing = kick_background_swing_db(mode);
+        assert!(swing.abs() <= 3.0, "{:?}: background moves {:.1} dB on kick hops", mode, swing);
+    }
 }

@@ -34,15 +34,42 @@ fn unit_mag(fft_size: usize) -> f32 {
     REF_AMP * fft_size as f32 * 0.25
 }
 
-/// Largest make-up gain the saturating modes apply (+18 dB).
-const MAKEUP_MAX: f32 = 8.0;
+/// Range of the make-up gain the saturating modes apply (-12 dB .. +12 dB).
+const MAKEUP_MIN: f32 = 0.25;
+const MAKEUP_MAX: f32 = 4.0;
 
-/// Gain that brings the wet frame's energy back up to the input frame's, so a saturating mode
-/// changes colour rather than level. Never attenuates; unity on silence or non-finite energy.
+/// Time constant (s) of the energy envelopes the make-up gain and the Crossover deadzone follow.
+/// Long on purpose: the gain is a long-term level match, so a kick (a few bins saturating hard,
+/// the frame's energy ratio jumping) must not lift the background for that hop. Hop-rate aware, so
+/// the FFT size does not change the timing.
+const LEVEL_TAU_S: f32 = 0.5;
+
+/// One-pole coefficient for time constant `tau_s` at a hop of `hop_dt` seconds.
 #[inline]
-fn makeup_gain(e_in: f32, e_out: f32) -> f32 {
-    if e_in > 1e-20 && e_out > 1e-20 {
-        (e_in / e_out).sqrt().clamp(1.0, MAKEUP_MAX)
+fn hop_alpha(hop_dt: f32, tau_s: f32) -> f32 {
+    1.0 - (-hop_dt / tau_s).exp()
+}
+
+/// Gain that brings the wet signal's energy to the input's, so a saturating mode changes colour
+/// rather than level. `env` holds the running `[E_in, E_out]` of the frame energies (per channel,
+/// runtime state): both follow this hop's energies with `LEVEL_TAU_S`, and the gain is the square
+/// root of their ratio, so one loud hop cannot move it. A cold envelope starts at ratio 1.
+/// Unity on silence or non-finite energy.
+#[inline]
+fn smoothed_makeup(env: &mut [f32; 2], e_in: f32, e_out: f32, hop_dt: f32) -> f32 {
+    if !(e_in.is_finite() && e_out.is_finite()) {
+        return 1.0;
+    }
+    if env[0] <= 1e-20 {
+        // Cold start (or silence so far): the first frame says nothing about the long-term ratio.
+        *env = [e_in, e_in];
+    } else {
+        let alpha = hop_alpha(hop_dt, LEVEL_TAU_S);
+        env[0] += (e_in - env[0]) * alpha;
+        env[1] += (e_out - env[1]) * alpha;
+    }
+    if env[0] > 1e-20 && env[1] > 1e-20 {
+        (env[0] / env[1]).sqrt().clamp(MAKEUP_MIN, MAKEUP_MAX)
     } else {
         1.0
     }
@@ -165,14 +192,23 @@ fn apply_schmitt(
 /// continuous first derivative at the boundary (no audible click).
 /// Phase is preserved by scaling the original complex bin.
 ///
-/// The deadzone width is `AMOUNT × DZ_UNITS` reference amplitudes (`unit_mag`): at 100 % every bin
-/// weaker than a -46 dBFS sine drops out and the ones above lose some of their level. A per-hop
-/// make-up gain restores the frame's energy so the effect is colour (the quiet detail is gone,
-/// the loud partials stand forward), not a level drop.
+/// The deadzone width is `AMOUNT × DZ_FRAC` of the running frame level (the whole-frame level,
+/// followed with `LEVEL_TAU_S`): at 100 % every bin more than about 24 dB under the frame level
+/// drops out and the ones above lose some of their level. Relative to the level, so the effect
+/// has the same character at -30 dB and at 0 dBFS (an absolute deadzone deleted a quiet signal
+/// outright). A make-up gain restores the frame's energy so the effect is colour (the quiet
+/// detail is gone, the loud partials stand forward), not a level drop.
 /// Curves: `[AMOUNT, THRESH(unused), SPREAD(unused), RELEASE(unused), MIX]`.
-fn apply_crossover(bins: &mut [Complex<f32>], curves: &[&[f32]], unit: f32) {
-    /// Deadzone half-width at AMOUNT = 100 %, in reference amplitudes.
-    const DZ_UNITS: f32 = 0.5;
+fn apply_crossover(
+    bins: &mut [Complex<f32>],
+    workspace: &mut [f32],
+    makeup_env: &mut [f32; 2],
+    level_env: &mut f32,
+    curves: &[&[f32]],
+    hop_dt: f32,
+) {
+    /// Deadzone half-width at AMOUNT = 100 %, as a share of the running frame level.
+    const DZ_FRAC: f32 = 0.06;
 
     let amount_c = curves[0];
     // curves[1] = THRESH, curves[3] = RELEASE — unused by v1 Crossover kernel.
@@ -181,35 +217,45 @@ fn apply_crossover(bins: &mut [Complex<f32>], curves: &[&[f32]], unit: f32) {
 
     let num_bins = bins.len();
 
-    let shaped = |mag: f32, dz_width: f32| -> f32 {
-        if mag <= dz_width {
+    // Frame level (sine-peak equivalent: a Hann-windowed sine spreads over 1.5 × its peak bin's
+    // energy), followed slowly.
+    let mut e_in = 0.0_f32;
+    for k in 0..num_bins {
+        e_in += bins[k].norm_sqr();
+    }
+    let level = (e_in / 1.5).sqrt();
+    if !level.is_finite() {
+        return;
+    }
+    if *level_env <= 1e-20 {
+        *level_env = level;
+    } else {
+        *level_env += (level - *level_env) * hop_alpha(hop_dt, LEVEL_TAU_S);
+    }
+    let dz_ref = *level_env * DZ_FRAC;
+
+    // Pass 1: the deadzone curve per bin (cached) and the wet energy.
+    let mut e_out = 0.0_f32;
+    for k in 0..num_bins {
+        let dz_width = amount_c[k].clamp(0.0, 2.0) * dz_ref;
+        let mag = bins[k].norm();
+        let new_mag = if mag <= dz_width {
             0.0
         } else {
             let excess = mag - dz_width;
             (excess * excess) / mag
-        }
-    };
-
-    // Pass 1: frame energy before and after the deadzone (for the make-up gain).
-    let (mut e_in, mut e_out) = (0.0_f32, 0.0_f32);
-    for k in 0..num_bins {
-        let dz_width = amount_c[k].clamp(0.0, 2.0) * DZ_UNITS * unit;
-        let mag = bins[k].norm();
-        let new_mag = shaped(mag, dz_width);
-        e_in += mag * mag;
+        };
+        workspace[k] = new_mag;
         e_out += new_mag * new_mag;
     }
-    let gain = makeup_gain(e_in, e_out);
+    let gain = smoothed_makeup(makeup_env, e_in, e_out, hop_dt);
 
+    // Pass 2: write the level-matched wet signal.
     for k in 0..num_bins {
-        let dz_width = amount_c[k].clamp(0.0, 2.0) * DZ_UNITS * unit;
         let mix = mix_c[k].clamp(0.0, 1.0);
-
         let dry = bins[k];
         let mag = dry.norm();
-        let new_mag = shaped(mag, dz_width);
-
-        let scale = if mag > 1e-9 { new_mag / mag } else { 0.0 };
+        let scale = if mag > 1e-9 { workspace[k] / mag } else { 0.0 };
         let wet = dry * (scale * gain);
         bins[k] = dry * (1.0 - mix) + wet * mix;
     }
@@ -247,7 +293,9 @@ fn apply_vactrol(
     use crate::dsp::circuit_kernels::lp_step;
 
     /// Cell drive per reference amplitude at AMOUNT = 100 %.
-    const VACTROL_DRIVE: f32 = 1.0;
+    const VACTROL_DRIVE: f32 = 2.0;
+    /// Gain of a dark cell (a photocell never closes completely): -20 dB.
+    const VACTROL_FLOOR: f32 = 0.2;
 
     let amount_c  = curves[0];
     // curves[1] = THRESH — unused by Vactrol v1.
@@ -282,7 +330,8 @@ fn apply_vactrol(
         // Soft-saturating cell gain via tanh: `g ∈ [0, 1)` for non-negative slow cap.
         // tanh(1.0) ≈ 0.762, so a fully-charged cap on a unit-amplitude bin yields
         // ~0.76× passthrough — the photocell is a passive divider, never gains above 1.
-        let g = crate::dsp::circuit_kernels::tanh_levien_poly(slow[k]).max(0.0);
+        let g = VACTROL_FLOOR
+            + (1.0 - VACTROL_FLOOR) * crate::dsp::circuit_kernels::tanh_levien_poly(slow[k]).max(0.0);
         let wet = dry * g;
 
         bins[k] = dry * (1.0 - mix) + wet * mix;
@@ -313,6 +362,7 @@ fn apply_transformer(
     xfmr_lp: &mut [f32],
     workspace: &mut [f32],
     mut flux: Option<&mut [f32]>,
+    makeup_env: &mut [f32; 2],
     curves: &[&[f32]],
     hop_dt: f32,
     unit: f32,
@@ -368,8 +418,9 @@ fn apply_transformer(
     };
     let s = strength_avg;
 
-    // Make-up gain: the frame's input energy over the saturated energy, so the saturator
-    // colours the spectrum (loud partials flattened, quiet detail lifted) without dropping the level.
+    // Spread the saturated magnitudes in place (the rolling `prev_w` / `curr_w` copies keep the
+    // neighbours' pre-spread values; entry `k` is written after `k + 1` has been read) and sum the
+    // frame's energy before and after, for the make-up gain.
     let (mut e_in, mut e_out) = (0.0_f32, 0.0_f32);
     {
         let mut prev_w = workspace[0];
@@ -377,6 +428,7 @@ fn apply_transformer(
         for k in 0..num_bins {
             let next_w = if k + 1 < num_bins { workspace[k + 1] } else { 0.0 };
             let new_mag = (1.0 - s) * curr_w + 0.5 * s * (prev_w + next_w);
+            workspace[k] = new_mag;
             let in_mag = bins[k].norm();
             e_in += in_mag * in_mag;
             e_out += new_mag * new_mag;
@@ -384,16 +436,16 @@ fn apply_transformer(
             curr_w = next_w;
         }
     }
-    let gain = makeup_gain(e_in, e_out);
+    // Make-up gain: the saturator colours the spectrum (loud partials flattened, quiet detail
+    // lifted) without dropping the level. Follows the long-term energy ratio, so a kick that
+    // saturates hard does not lift the background for that hop.
+    let gain = smoothed_makeup(makeup_env, e_in, e_out, hop_dt);
 
-    // Apply spread and write final wet signal back to bins.
+    // Write the final wet signal back to bins.
     // For silent input bins, spread energy is emitted as real-positive (phase 0)
     // so that energy leaked from an active neighbour becomes audible.
-    let mut prev_w = workspace[0];
-    let mut curr_w = workspace[0];
     for k in 0..num_bins {
-        let next_w = if k + 1 < num_bins { workspace[k + 1] } else { 0.0 };
-        let new_mag = ((1.0 - s) * curr_w + 0.5 * s * (prev_w + next_w)) * gain;
+        let new_mag = workspace[k] * gain;
 
         let dry    = bins[k];
         let in_mag = dry.norm();
@@ -406,23 +458,18 @@ fn apply_transformer(
         };
         let mix    = mix_c[k].clamp(0.0, 1.0);
         bins[k]    = dry * (1.0 - mix) + wet * mix;
-
-        prev_w = curr_w;
-        curr_w = next_w;
     }
 
     // --- Pass 3: write flux back. ---
-    // Excess energy above the smoothed envelope (xfmr_lp >> bins[k].norm() after
-    // output) is stored as positive flux for downstream reader slots (e.g. Vactrol).
+    // Excess of the smoothed input over the saturated wet level (before make-up gain and mix:
+    // the flux is how far the saturator pulled the signal down, which the make-up would
+    // otherwise cancel) is stored as positive flux for downstream reader slots (e.g. Vactrol).
     // Per-hop blend: `f' = 0.95 f + 0.1 e`. With constant excess the steady state is
     // `e * 0.1 / 0.05 = 2 e`, so flux tracks ~2× excess and decays by 5%/hop when
     // excess collapses to zero. Hard-clamped to ±100 against pathological inputs.
     if let Some(flux_mut) = flux.as_deref_mut() {
         for k in 0..num_bins {
-            // Level before the make-up gain: the flux is how far the saturator pulled the
-            // smoothed input down, which the make-up would otherwise cancel.
-            let out_mag = bins[k].norm() / gain;
-            let excess  = (xfmr_lp[k] * unit - out_mag).max(0.0);
+            let excess = (xfmr_lp[k] * unit - workspace[k]).max(0.0);
             flux_mut[k] = (flux_mut[k] * 0.95 + excess * 0.1).clamp(-100.0, 100.0);
         }
     }
@@ -562,7 +609,10 @@ fn apply_power_sag(
     use crate::dsp::circuit_kernels::lp_step;
 
     /// Frame level (sine-amplitude equivalent) that THRESHOLD = 100 % stands for.
-    const SAG_REF_AMP: f32 = 0.07;
+    const SAG_REF_AMP: f32 = 0.02;
+    /// Gain reduction in nepers per neper of frame level over the threshold at SAG DEPTH = 100 %
+    /// (0.3: a frame 10 dB over the threshold sags 3 dB, 20 dB over sags 6 dB; about 1.4:1).
+    const SAG_SLOPE: f32 = 0.22;
 
     let amount_c  = curves[0];
     let thresh_c  = curves[1];
@@ -593,14 +643,17 @@ fn apply_power_sag(
     // pipeline always supplies full-length curves, but an empty slice from a future call
     // site shouldn't panic mid-audio-thread.
     let amount  = amount_c.get(0).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-    let thresh  = thresh_c.get(0).copied().unwrap_or(0.0).clamp(0.0, 4.0);
+    let thresh  = thresh_c.get(0).copied().unwrap_or(0.0).clamp(0.01, 4.0);
     let release = release_c.get(0).copied().unwrap_or(0.0).clamp(0.0, 2.0).max(0.01);
     let attack_tau  = 0.05;                        // 50 ms attack (sag onset)
     let release_tau = 0.5 * (0.1 + release);       // 50..1050 ms recovery
     let alpha_attack  = (hop_dt / attack_tau).min(1.0);
     let alpha_release = (hop_dt / release_tau).min(1.0);
 
-    let drive = (energy_norm - thresh).max(0.0) * amount;
+    // Drive: how far the frame level is over the threshold, in nepers (the log of the level
+    // ratio), so the sag grows with the level in dB instead of as 1/level (a linear excess made
+    // the module an infinity-to-one leveller above the threshold).
+    let drive = (energy_norm.max(1e-6) / thresh).ln().max(0.0) * amount;
     let alpha = if drive > *sag_env { alpha_attack } else { alpha_release };
     lp_step(sag_env, drive, alpha);
     *sag_env = sag_env.clamp(0.0, 4.0);
@@ -611,8 +664,8 @@ fn apply_power_sag(
     // the smoothed gain and stick there forever (`f32::min` returns NaN against NaN).
     for k in 0..num_bins {
         let temp = temperature.map(|t| t[k].abs().clamp(0.0, 4.0)).unwrap_or(0.0_f32);
-        // Hot bins absorb more sag. Reduction factor = 1 / (1 + sag * (1 + temp)).
-        let target = 1.0 / (1.0 + *sag_env * (1.0 + temp));
+        // Hot bins absorb more sag. Reduction factor = exp(-SAG_SLOPE * sag * (1 + temp)).
+        let target = (-SAG_SLOPE * *sag_env * (1.0 + temp)).exp();
         // Smooth the per-bin reduction to avoid hop-rate clicks.
         lp_step(&mut gain_red[k], target, alpha_attack);
 
@@ -762,7 +815,7 @@ fn apply_slew_distortion(
 ///
 /// Levels are in reference amplitudes (`unit_mag`): the top rail, the bias envelope and the
 /// BinPhysics bias are in those units, independent of the FFT size. The clipper flattens the
-/// loud bins toward the rail; a per-hop make-up gain brings the frame's energy back to the
+/// loud bins toward the rail; a make-up gain (long-term energy ratio) brings the frame's energy back to the
 /// input's, so the fuzz changes the colour of the spectrum rather than dropping its level.
 ///
 /// **Single `Option<&mut [f32]>` for both read and write:** both passes target
@@ -777,7 +830,9 @@ fn apply_slew_distortion(
 fn apply_bias_fuzz(
     bins: &mut [Complex<f32>],
     bias_lp: &mut [f32],
+    workspace: &mut [f32],
     mut bias: Option<&mut [f32]>,
+    makeup_env: &mut [f32; 2],
     curves: &[&[f32]],
     hop_dt: f32,
     unit: f32,
@@ -830,17 +885,21 @@ fn apply_bias_fuzz(
             lp_step(&mut bias_lp[k], in_n, alpha);
 
             let out_mag = clip(k, in_n, bias_lp) * unit;
+            workspace[k] = out_mag;
             e_in  += in_mag * in_mag;
             e_out += out_mag * out_mag;
         }
     }
-    let gain = makeup_gain(e_in, e_out);
+    // Make-up gain, both ways: below the rail the clipper's small-signal gain is 1 + AMOUNT, which
+    // the level match takes back out; above it the clipped peaks are lifted. Follows the
+    // long-term energy ratio so a hard-clipped kick does not lift the background.
+    let gain = smoothed_makeup(makeup_env, e_in, e_out, hop_dt);
 
     // --- Pass 1b: write the clipped, level-matched wet signal. ---
     for k in 0..num_bins {
         let dry    = bins[k];
         let in_mag = dry.norm();
-        let new_mag = clip(k, in_mag / unit, bias_lp) * unit * gain;
+        let new_mag = workspace[k] * gain;
         let scale = if in_mag > 1e-9 { new_mag / in_mag } else { 0.0 };
         let wet   = dry * scale;
         let mix   = mix_c[k].clamp(0.0, 1.0);
@@ -936,7 +995,12 @@ pub struct CircuitModule {
     vactrol_slow: [Vec<f32>; 2],
     // Transformer state: magnitude one-pole smoother + SPREAD scratch.
     xfmr_lp:        [Vec<f32>; 2],
+    // Also the per-hop wet-magnitude scratch of Crossover and Bias Fuzz (only one mode runs).
     xfmr_workspace:  [Vec<f32>; 2],
+    // Make-up gain state of the saturating modes (Crossover, Transformer, Bias Fuzz): running
+    // [E_in, E_out] frame energies per channel, and Crossover's running frame level. Runtime only.
+    makeup_env: [[f32; 2]; 2],
+    level_env: [f32; 2],
     // Power Sag state: per-channel scalar sag depth + per-bin smoothed gain reduction.
     sag_envelope:     [f32; 2],
     sag_gain_reduction: [Vec<f32>; 2],
@@ -977,6 +1041,8 @@ impl CircuitModule {
             vactrol_slow: [Vec::new(), Vec::new()],
             xfmr_lp:       [Vec::new(), Vec::new()],
             xfmr_workspace: [Vec::new(), Vec::new()],
+            makeup_env: [[0.0; 2]; 2],
+            level_env: [0.0; 2],
             sag_envelope:      [0.0, 0.0],
             sag_gain_reduction: [Vec::new(), Vec::new()],
             drift_env: [Vec::new(), Vec::new()],
@@ -1025,6 +1091,8 @@ impl CircuitModule {
                 for v in self.xfmr_workspace[ch].iter_mut() {
                     *v = 0.0;
                 }
+                self.makeup_env[ch] = [0.0; 2];
+                self.level_env[ch] = 0.0;
                 self.sag_envelope[ch] = 0.0;
                 for v in self.sag_gain_reduction[ch].iter_mut() {
                     *v = 1.0;
@@ -1087,7 +1155,15 @@ impl SpectralModule for CircuitModule {
                 apply_schmitt(bins, latched, curves);
             }
             CircuitMode::CrossoverDistortion => {
-                apply_crossover(bins, curves, unit_mag(ctx.fft_size));
+                let nb = ctx.num_bins;
+                apply_crossover(
+                    &mut bins[..nb],
+                    &mut self.xfmr_workspace[channel][..nb],
+                    &mut self.makeup_env[channel],
+                    &mut self.level_env[channel],
+                    curves,
+                    hop_dt,
+                );
             }
             CircuitMode::Vactrol => {
                 // Read upstream flux via the writer-slot's mixed `physics`, not
@@ -1118,7 +1194,7 @@ impl SpectralModule for CircuitModule {
                 };
                 let lp  = &mut self.xfmr_lp[channel][..nb];
                 let ws  = &mut self.xfmr_workspace[channel][..nb];
-                apply_transformer(&mut bins[..nb], lp, ws, flux, curves, hop_dt, unit_mag(ctx.fft_size));
+                apply_transformer(&mut bins[..nb], lp, ws, flux, &mut self.makeup_env[channel], curves, hop_dt, unit_mag(ctx.fft_size));
             }
             CircuitMode::PowerSag => {
                 // Read upstream temperature via the writer-slot's mixed `physics`,
@@ -1209,7 +1285,9 @@ impl SpectralModule for CircuitModule {
                 apply_bias_fuzz(
                     &mut bins[..nb],
                     &mut self.bias_lp[channel][..nb],
+                    &mut self.xfmr_workspace[channel][..nb],
                     bias,
+                    &mut self.makeup_env[channel],
                     curves,
                     hop_dt,
                     unit_mag(ctx.fft_size),
@@ -1250,6 +1328,8 @@ impl SpectralModule for CircuitModule {
             self.xfmr_lp[ch].resize(num_bins, 0.0);
             self.xfmr_workspace[ch].clear();
             self.xfmr_workspace[ch].resize(num_bins, 0.0);
+            self.makeup_env[ch] = [0.0; 2];
+            self.level_env[ch] = 0.0;
             self.sag_envelope[ch] = 0.0;
             self.sag_gain_reduction[ch].clear();
             self.sag_gain_reduction[ch].resize(num_bins, 1.0); // 1.0 = no reduction

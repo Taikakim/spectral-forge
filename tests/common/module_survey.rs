@@ -112,13 +112,14 @@ pub fn rich(from: usize, n: usize, seed: u32) -> [Vec<f32>; 2] {
 
 /// Runs `ty` + mode and an empty slot side by side on the rich signal; returns
 /// (change dB, level dB, all output finite).
-fn run(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, curves: Curves) -> (f32, f32, bool) {
+fn run(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, curves: Curves, input_gain: f32) -> (f32, f32, bool) {
     let mut wet = make_rig(ty, set_mode, fft, curves);
     let mut dry = make_rig(T::Empty, &|_| {}, fft, Curves::Defaults);
     let (mut e_ref, mut e_diff, mut e_wet) = (0.0f64, 0.0f64, 0.0f64);
     let mut finite = true;
     for b in 0..BLOCKS {
-        let x = rich(b * BLOCK, BLOCK, 1);
+        let mut x = rich(b * BLOCK, BLOCK, 1);
+        for v in x.iter_mut().flatten() { *v *= input_gain; }
         let mut a = x.clone();
         let mut c = x;
         if sc {
@@ -149,13 +150,21 @@ fn run(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, cur
 /// (change dB, output level relative to the empty-slot output in dB) with the module's default
 /// curves at `fft`. `sc`: feed a sidechain (a different signal) as aux input 1.
 pub fn measure(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize) -> (f32, f32) {
-    let (change, level, _) = run(ty, set_mode, sc, fft, Curves::Defaults);
+    let (change, level, _) = run(ty, set_mode, sc, fft, Curves::Defaults, 1.0);
+    (change, level)
+}
+
+/// Like `measure` (no sidechain) with the rich signal scaled by `input_db` dB (-20: quiet, +10: peaks
+/// at 0 dBFS). The empty-slot reference is scaled the same, so `level` is the module's own gain.
+pub fn measure_scaled(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), input_db: f32, fft: usize) -> (f32, f32) {
+    let g = 10f32.powf(input_db / 20.0);
+    let (change, level, _) = run(ty, set_mode, false, fft, Curves::Defaults, g);
     (change, level)
 }
 
 /// Every curve of slot 0 flat at `gain`: (all output finite, level dB against the empty slot).
 pub fn measure_flat(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), gain: f32, fft: usize) -> (bool, f32) {
-    let (_, level, finite) = run(ty, set_mode, false, fft, Curves::Flat(gain));
+    let (_, level, finite) = run(ty, set_mode, false, fft, Curves::Flat(gain), 1.0);
     (finite, level)
 }
 
