@@ -562,7 +562,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Life, 0, 0) => "Viscosity · Diffusion — diffusion coefficient. Higher = more spectral smoothing (energy bleeds across adjacent bins like fluid resistance).",
         (ModuleType::Life, 0, 4) => "Viscosity · Mix — wet/dry.",
         // 1=SurfaceTension  active = [0=AMOUNT, 1=THRESHOLD, 3=REACH, 4=MIX]
-        (ModuleType::Life, 1, 0) => "Surface Tension · Pull Strength — coalescence strength. Higher = stronger peaks pull energy from weaker neighbours within reach.",
+        (ModuleType::Life, 1, 0) => "Surface Tension · Pull Strength — how much of a weaker neighbour a peak takes per hop. 100 % = 30 % of the adjacent bin (less further out), 200 % = 50 %. Needs a peak above Threshold.",
         (ModuleType::Life, 1, 1) => "Surface Tension · Threshold — peak detection floor. Only bins above this can pull from neighbours.",
         (ModuleType::Life, 1, 3) => "Surface Tension · Reach — pull radius in bins. Larger = peaks consume more of the surrounding spectrum.",
         (ModuleType::Life, 1, 4) => "Surface Tension · Mix — wet/dry.",
@@ -572,25 +572,25 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Life, 2, 2) => "Crystallization · Melt Rate — LP decay rate of the crystallization envelope. Low = crystals persist; high = they melt quickly.",
         (ModuleType::Life, 2, 4) => "Crystallization · Mix — wet/dry of crystallized vs original phase.",
         // 3=Archimedes  active = [0=AMOUNT, 1=THRESHOLD, 4=MIX]
-        (ModuleType::Life, 3, 0) => "Archimedes · Duck Depth — global ducking strength. When total spectral magnitude exceeds capacity, all bins are scaled down by AMOUNT × overflow.",
-        (ModuleType::Life, 3, 1) => "Archimedes · Capacity — capacity ceiling. Total-magnitude exceeding this triggers proportional ducking.",
+        (ModuleType::Life, 3, 0) => "Archimedes · Duck Depth — how much of the overflow is ducked. 100 % = a signal 8 dB over Capacity loses 2 dB, 200 % = 4 dB. Gain follows each frame.",
+        (ModuleType::Life, 3, 1) => "Archimedes · Capacity — overall level (RMS) where ducking starts. 100 % = -32 dBFS RMS; 200 % = -26. Under it nothing is ducked.",
         (ModuleType::Life, 3, 4) => "Archimedes · Mix — wet/dry of ducked vs raw.",
         // 4=NonNewtonian  active = [0=AMOUNT, 1=THRESHOLD, 4=MIX]
-        (ModuleType::Life, 4, 0) => "Non-Newtonian · Limit Depth — rate-limit aggression. Higher = fast-changing magnitudes are clamped harder; slow signals always pass.",
-        (ModuleType::Life, 4, 1) => "Non-Newtonian · Rate Limit — velocity threshold above which the oobleck solidifies.",
+        (ModuleType::Life, 4, 0) => "Non-Newtonian · Limit Depth — how hard fast-changing bins are turned down. 100 % = a bin changing 10 % of its size per hop faster than the Rate Limit loses about 45 % of its level. Slow bins pass.",
+        (ModuleType::Life, 4, 1) => "Non-Newtonian · Rate Limit — share of its own size a bin may change per hop before it solidifies. 100 % = 10 % per hop. Independent of level and FFT size.",
         (ModuleType::Life, 4, 4) => "Non-Newtonian · Mix — wet/dry.",
         // 5=Stiction  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 4=MIX]
-        (ModuleType::Life, 5, 0) => "Stiction · Friction — friction strength. Higher = static friction more aggressively holds slow-moving bins.",
-        (ModuleType::Life, 5, 1) => "Stiction · Slip Point — velocity threshold separating static (held) and kinetic (free) regimes.",
+        (ModuleType::Life, 5, 0) => "Stiction · Friction — how much a stuck bin loses. 100 % = half its level (-6 dB), 200 % = silent. Bins that slip (change faster than the Slip Point) pass untouched.",
+        (ModuleType::Life, 5, 1) => "Stiction · Slip Point — share of its own size a bin must change per hop to slip free. 100 % = 10 % per hop; steady tones stay stuck, noise and attacks slip.",
         (ModuleType::Life, 5, 2) => "Stiction · Decay — decay rate for held-static bins. Slow speeds let bins ring out; fast pulls them to silence.",
         (ModuleType::Life, 5, 4) => "Stiction · Mix — wet/dry.",
         // 6=Yield  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 4=MIX]
-        (ModuleType::Life, 6, 0) => "Yield · Tear Depth — tear strength. Bins exceeding threshold get phase scrambled and magnitude clamped — louder content tears more violently.",
-        (ModuleType::Life, 6, 1) => "Yield · Tear Point — tear-point magnitude. Above this, the fabric rips.",
+        (ModuleType::Life, 6, 0) => "Yield · Tear Depth — how much of a torn bin is replaced by a clamped, phase-scrambled copy. 100 % = 30 % of it, 200 % = 60 %. Bins under Tear Point are untouched.",
+        (ModuleType::Life, 6, 1) => "Yield · Tear Point — level above which a bin tears. 100 % = 1 reference amplitude (a -40 dBFS sine); loud partials tear first. Torn bins heal at Heal Rate.",
         (ModuleType::Life, 6, 2) => "Yield · Heal Rate — heal rate. Torn bins gradually restore over this time.",
         (ModuleType::Life, 6, 4) => "Yield · Mix — wet/dry.",
         // 7=Capillary  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 3=REACH, 4=MIX]
-        (ModuleType::Life, 7, 0) => "Capillary · Wick Strength — wicking strength. Energy drains upward through the spectrum from source bins to harmonic destinations.",
+        (ModuleType::Life, 7, 0) => "Capillary · Wick Strength — share of a sustained bin that wicks upward per hop. 100 % = 25 % moves to the bin Harmonic Count above it, 200 % = 50 %.",
         (ModuleType::Life, 7, 1) => "Capillary · Threshold — wicking gate. Bins below this don't act as donors.",
         (ModuleType::Life, 7, 2) => "Capillary · Wick Rate — wicking rate. Sets how fast donors drain into receivers.",
         (ModuleType::Life, 7, 3) => "Capillary · Harmonic Count — number of harmonic destinations above each source bin.",
@@ -601,7 +601,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Life, 8, 3) => "Sandpaper · Spark Reach — spark spread radius into upper bins.",
         (ModuleType::Life, 8, 4) => "Sandpaper · Mix — wet/dry.",
         // 9=Brownian  active = [0=AMOUNT, 4=MIX]
-        (ModuleType::Life, 9, 0) => "Brownian · Temperature — temperature scaling on the per-bin random-walk. Hotter = wilder magnitude jitter.",
+        (ModuleType::Life, 9, 0) => "Brownian · Temperature — how far each bin's level and phase wander. 100 % = about 2 dB and 0.25 rad of random walk over ~100 ms; upstream heat (Circuit, Kinetics) adds. Silence stays silent.",
         (ModuleType::Life, 9, 4) => "Brownian · Mix — wet/dry.",
 
         // ── Circuit (SC: no) ── modes in CircuitMode order: BbdBins(0), SpectralSchmitt(1),

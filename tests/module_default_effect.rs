@@ -109,7 +109,6 @@ fn defaults_circuit() {
 }
 
 #[test]
-#[ignore = "pending: Task 4: Life"]
 fn defaults_life() {
     big_stack(|| check_module(T::Life));
 }
@@ -238,6 +237,71 @@ fn circuit_quiet_entry_after_silence_is_not_boosted() {
             eprintln!("{mode}: entry {entry:.1} dB, settled {settled:.1} dB");
             if !((entry - settled).abs() <= 3.0) {
                 fails.push(format!("{mode}: entry {entry:.1} dB vs settled {settled:.1} dB"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// The Life modes that were recalibrated for audible defaults (Viscosity, Crystallization and
+/// Sandpaper were already audible and are untouched).
+const LIFE_RECALIBRATED: [&str; 7] =
+    ["SurfaceTension", "Archimedes", "NonNewtonian", "Stiction", "Yield", "Capillary", "Brownian"];
+
+/// Life's default level must not depend on how loud the input is: the survey signal scaled -20 dB
+/// (quiet) and +10 dB (peaks at 0 dBFS) stays within -6..+3 dB of the dry output in every
+/// recalibrated mode (Archimedes ducks over its capacity, but softly; the velocity modes work on
+/// the share of a bin's magnitude that changes, not on raw levels).
+#[test]
+fn life_level_holds_across_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Life) {
+            if !LIFE_RECALIBRATED.contains(&mode.as_str()) { continue; }
+            for db in [-20.0f32, 10.0] {
+                let (change, level) = measure_scaled(T::Life, &*f, db, DEFAULT_FFT);
+                eprintln!("{mode} at {db:+} dB: change {change:.1}, level {level:.1}");
+                if !(level >= -6.0 && level <= 3.0) {
+                    fails.push(format!("{mode} at {db:+} dB: level {level:.1} dB (want -6..3)"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// After a drop from loud (+10 dB) to quiet (-20 dB) the level within the first 0.3 s and when
+/// settled stays in -6..+3 dB: no mode holds on to the loud passage (the ducking in Archimedes and
+/// the is-moving flags in Stiction follow the frame, they carry no gain state).
+#[test]
+fn life_level_recovers_after_a_loud_to_quiet_step() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Life) {
+            if !LIFE_RECALIBRATED.contains(&mode.as_str()) { continue; }
+            let (early, settled) = measure_step(T::Life, &*f, 10.0, -20.0);
+            eprintln!("{mode}: early {early:.2}, settled {settled:.2}");
+            if !(early >= -6.0 && early <= 3.0 && settled >= -6.0 && settled <= 3.0) {
+                fails.push(format!("{mode}: first 0.3 s after the drop {early:.1} dB, settled {settled:.1} dB (want -6..3)"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// No Life mode pumps on the kick or the beating of the survey signal: the level of every single
+/// block (not just the mean) stays in -6..+3 dB of the dry output.
+#[test]
+fn life_level_does_not_pump_per_block() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Life) {
+            let lv = block_levels(T::Life, &*f, 240, &|_| 1.0);
+            for (i, v) in lv.iter().enumerate().skip(80) {
+                if v.is_finite() && !(*v >= -6.0 && *v <= 3.0) {
+                    fails.push(format!("{mode}: block {i} level {v:.1} dB (want -6..3)"));
+                    break;
+                }
             }
         }
         assert!(fails.is_empty(), "{}", fails.join("\n"));

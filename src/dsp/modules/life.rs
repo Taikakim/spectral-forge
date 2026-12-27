@@ -15,6 +15,8 @@
 //! Task 3 (Viscosity) is implemented; Tasks 4–12 land per-mode kernels via
 //! the `match self.mode` dispatch in `process()`.
 
+use std::cell::Cell;
+
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 
@@ -35,9 +37,13 @@ const VISCOSITY_D_MAX: f32 = 0.45;
 /// Used by the Capillary (Task 10) and Crystallization (Task 5) kernels.
 const SUSTAIN_LP_ALPHA: f32 = 0.05;
 
-/// Surface Tension max steal fraction per hop (5%). Conservative cap so even the
-/// max-amount, max-reach case can't drain a neighbour in a single hop.
-const SURFACE_TENSION_AMT_MAX: f32 = 0.05;
+/// Surface Tension steal fraction per hop at a Pull Strength of 100 % (curve 1.0): 30 % of a weaker
+/// adjacent neighbour (less with distance). Curve 2.0 doubles it.
+const SURFACE_TENSION_AMT_PER_UNIT: f32 = 0.3;
+
+/// Surface Tension max steal fraction per hop (50 %). Cap so even the max-amount, max-reach case
+/// can't drain a neighbour in a single hop.
+const SURFACE_TENSION_AMT_MAX: f32 = 0.5;
 
 /// Surface Tension max reach in bins. Curve range maps `[0, 2]` → `[0, 8]`.
 const SURFACE_TENSION_REACH_MAX: i32 = 8;
@@ -47,16 +53,60 @@ const SURFACE_TENSION_REACH_MAX: i32 = 8;
 /// signal, so an out-of-control overflow can never null the bus.
 const ARCHIMEDES_DUCK_FLOOR: f32 = 0.05;
 
-/// Archimedes — guard against zero-capacity divide. If `avg_thresh` collapses
-/// to 0, capacity floors here (much looser than VISCOSITY's 1e-12 because this
-/// guards a divisor in the *transport ratio*, not a magnitude comparison).
-const ARCHIMEDES_CAPACITY_FLOOR: f32 = 1e-6;
+/// Archimedes — capacity (the frame RMS amplitude where ducking starts) at a Capacity of 100 %
+/// (curve 1.0 maps to `avg_thresh` 0.5, so this is the RMS at `avg_thresh` = 1.0): -26 dBFS RMS.
+const ARCHIMEDES_CAPACITY_RMS: f32 = 0.05;
+
+/// Archimedes — guard against zero-capacity divide. If `avg_thresh` collapses to 0, the capacity
+/// floors here (-100 dBFS RMS).
+const ARCHIMEDES_CAPACITY_FLOOR: f32 = 1e-5;
+
+/// Archimedes — ducking slope per unit of Duck Depth: dB of gain reduction per dB the frame RMS is
+/// over capacity. 100 % depth ducks a quarter of the overflow (a signal 8 dB over capacity loses
+/// 2 dB), 200 % half of it.
+const ARCHIMEDES_SLOPE: f32 = 0.25;
+
+/// Archimedes — frame RMS from the half-spectrum power: Parseval for a Hann-windowed frame gives
+/// `rms = sqrt(sum |X|^2 * 2 / 0.375) / N`. Independent of the FFT size.
+const ARCHIMEDES_RMS_K: f32 = 2.309_401; // sqrt(2 / 0.375)
 
 /// Non-Newtonian — accumulated displacement cap. Bounds growth during long
 /// transient streaks so downstream Stiction/Yield see a finite value. Stiction
 /// clamps its own input to ~1.0 anyway, but capping here prevents the field
 /// from drifting unbounded across hours of audio.
 const NON_NEWTONIAN_DISPLACEMENT_CAP: f32 = 10.0;
+
+/// Reference amplitude of the Life scales that need a level: a -40 dBFS sine. The raw magnitude of
+/// a Hann-windowed sine grows with the FFT size (A * N / 4), so `unit_mag` converts.
+const REF_AMP: f32 = 0.01;
+
+/// Raw bin magnitude of a sine at `REF_AMP`.
+#[inline]
+fn unit_mag(fft_size: usize) -> f32 {
+    REF_AMP * fft_size as f32 * 0.25
+}
+
+/// Relative velocity of a bin: the share of its magnitude that changed since the last hop,
+/// `v / (mag + v + floor)`, in `[0, 1)`. `v` is `BinPhysics::velocity`, the magnitude change per
+/// hop in raw bin units, which says nothing about how fast a bin moves relative to its own level
+/// (and scales with the FFT size and the input level). The floor (a few percent of a reference
+/// sine) keeps a bin that is almost silent from counting as fast.
+#[inline]
+fn relative_velocity(v: f32, mag: f32, unit: f32) -> f32 {
+    v / (mag + v + 0.05 * unit)
+}
+
+/// Relative velocity at a Rate Limit / Slip Point of 100 % (curve 1.0, mapped by `curve * 0.5`
+/// to `[0, 1]`, times this): a bin that changes by this share of its magnitude per hop is moving.
+const SLIP_REL_SCALE: f32 = 0.2;
+
+/// Stiction — share of a stuck bin's magnitude that Friction removes at 100 % (curve 1.0).
+/// 200 % removes all of it.
+const STICTION_HOLD: f32 = 0.5;
+
+/// Non-Newtonian — gain reduction per unit of relative velocity over the Rate Limit, at Limit
+/// Depth 100 % (`gain = 1 / (1 + depth * excess)`).
+const NON_NEWTONIAN_DEPTH: f32 = 8.0;
 
 /// Stiction — minimum hop-to-hop decay of `is_moving`. Even at speed=0 a bin
 /// re-locks within ~20 hops after velocity drops below threshold.
@@ -74,13 +124,22 @@ const YIELD_HEAL_MIN: f32 = 0.005;
 /// heal rate is 0.05, so a bin heals within ~20 hops.
 const YIELD_HEAL_RANGE: f32 = 0.045;
 
+/// Yield — Tear Point in reference amplitudes (`unit_mag`) at the top of the `curve * 0.5` range:
+/// 100 % (curve 1.0) tears bins above 1 reference amplitude (a -40 dBFS sine), 200 % above 2.
+const YIELD_TEAR_UNITS: f32 = 2.0;
+
+/// Yield — share of a torn bin that is replaced by the clamped, phase-scrambled copy at Tear Depth
+/// 100 % (curve 1.0), the same again at 200 %: a torn bin keeps at least 40 % of its own magnitude
+/// at 100 % so tearing is a texture, not a level drop.
+const YIELD_DEPTH: f32 = 0.3;
+
 /// Yield — cumulative bias cap in BinPhysics. Prevents the field from drifting
 /// unbounded during long high-energy passages.
 const YIELD_BIAS_CAP: f32 = 10.0;
 
 /// Capillary: per-hop drain rate scaling (curve * SCALE) and hard cap.
-const CAPILLARY_AMOUNT_SCALE: f32 = 0.025;
-const CAPILLARY_AMOUNT_MAX:   f32 = 0.05;
+const CAPILLARY_AMOUNT_SCALE: f32 = 0.25;
+const CAPILLARY_AMOUNT_MAX:   f32 = 0.5;
 /// Capillary: reach in bins = (curve * SCALE) clamped to [REACH_MIN, REACH_MAX].
 const CAPILLARY_REACH_SCALE:  f32 = 16.0;
 const CAPILLARY_REACH_MIN:    i32 = 1;
@@ -107,14 +166,22 @@ const SANDPAPER_SPARK_CAP:    f32 = 10.0;
 /// future tuning of one doesn't perturb the other).
 const SANDPAPER_SILENT_FLOOR: f32 = 1e-9;
 
-/// Brownian — temperature below which the bin is treated as cold (no drift applied).
-const BROWNIAN_TEMP_FLOOR: f32 = 1e-6;
-/// Brownian — curve → amount scaler applied before the [0, MAX] clamp.
-const BROWNIAN_AMOUNT_SCALE: f32 = 1.0;
-/// Brownian — upper bound on the scaled amount (keeps drift moderate at curve=2.0).
-const BROWNIAN_AMOUNT_MAX: f32 = 1.0;
-/// Brownian — final per-hop drift multiplier (keeps the random walk small relative to bin magnitude).
-const BROWNIAN_DRIFT_SCALE: f32 = 0.1;
+/// Brownian — ambient temperature every bin has before any upstream module heats it, so the mode
+/// works on its own. An upstream `BinPhysics::temperature` (Circuit, Kinetics) adds to it.
+const BROWNIAN_AMBIENT: f32 = 1.0;
+/// Brownian — upper bound on the upstream temperature taken into account.
+const BROWNIAN_TEMP_MAX: f32 = 3.0;
+/// Brownian — standard deviation of the walk (gain in nepers, phase in radians) at Temperature
+/// 100 % (curve 1.0) and ambient temperature: about 2 dB of gain and 0.25 rad of phase.
+const BROWNIAN_STD: f32 = 0.25;
+/// Brownian — mean-reversion time of the walk. The walk is an Ornstein-Uhlenbeck process, so it
+/// wanders over a few hundred milliseconds but never drifts off.
+const BROWNIAN_TAU_S: f32 = 0.1;
+/// Brownian — bounds of the gain walk in nepers (-8.7 dB .. +4.3 dB): keeps curve 2.0 bounded.
+const BROWNIAN_GAIN_MIN: f32 = -1.0;
+const BROWNIAN_GAIN_MAX: f32 = 0.5;
+/// Brownian — standard deviation of one `xorshift32_signed_unit` draw (uniform on [-1, 1)).
+const UNIFORM_STD: f32 = 0.577_350_3;
 
 // ── LifeMode ───────────────────────────────────────────────────────────────
 
@@ -214,6 +281,10 @@ pub struct LifeModule {
     tear_state: [Vec<f32>; 2],
     /// Per-channel per-bin stiction moving indicator — Stiction.
     is_moving: [Vec<f32>; 2],
+    /// Per-channel per-bin gain walk in nepers — Brownian.
+    gain_walk: [Vec<f32>; 2],
+    /// Per-channel per-bin phase walk in radians — Brownian.
+    phase_walk: [Vec<f32>; 2],
     /// Per-channel xorshift32 PRNG state — Yield + Brownian.
     rng_state: [u32; 2],
     sample_rate: f32,
@@ -231,6 +302,8 @@ impl LifeModule {
             wick_carry:       [Vec::new(), Vec::new()],
             tear_state:       [Vec::new(), Vec::new()],
             is_moving:        [Vec::new(), Vec::new()],
+            gain_walk:        [Vec::new(), Vec::new()],
+            phase_walk:       [Vec::new(), Vec::new()],
             rng_state: [0xCAFE_F00D, 0xDEAD_BEEF],
             sample_rate: 48_000.0,
             fft_size: 2048,
@@ -239,6 +312,13 @@ impl LifeModule {
 
     /// Set mode directly. Used by Task 13 (per-slot persistence) and tests.
     pub fn set_mode(&mut self, mode: LifeMode) {
+        if mode != self.mode {
+            // The walk states are only meaningful to Brownian; start it from rest.
+            for ch in 0..2 {
+                self.gain_walk[ch].fill(0.0);
+                self.phase_walk[ch].fill(0.0);
+            }
+        }
         self.mode = mode;
     }
 }
@@ -332,7 +412,7 @@ fn apply_surface_tension(
         }
 
         let amt_max = SURFACE_TENSION_AMT_MAX * surface_tension_scale;
-        let amt = (amount_c[k] * amt_max).clamp(0.0, amt_max);
+        let amt = (amount_c[k] * SURFACE_TENSION_AMT_PER_UNIT * surface_tension_scale).clamp(0.0, amt_max);
         let reach_max = SURFACE_TENSION_REACH_MAX;
         let reach_bins = ((reach_c[k] * (reach_max as f32 * 0.5)) as i32).clamp(1, reach_max);
 
@@ -430,14 +510,17 @@ fn apply_crystallization(
     }
 }
 
-/// Volume-conserving ducking. Total spectral magnitude is treated as fluid volume;
-/// when total exceeds capacity (controlled by THRESHOLD), bins are scaled down
-/// proportionally. AMOUNT scales the displacement; THRESHOLD sets the capacity.
-/// MIX blends wet/dry. Does not use BinPhysics directly.
+/// Volume-conserving ducking. The frame's overall level (RMS amplitude, independent of the FFT
+/// size) is the fluid volume; when it exceeds the capacity (THRESHOLD, averaged over the bins) every
+/// bin is scaled down by the same gain: `(capacity / rms) ^ slope`, so a signal that is `x` dB over
+/// capacity loses `slope * x` dB (slope = AMOUNT * 0.25). Stateless: the gain follows each frame, so
+/// it neither pumps after a loud passage nor overshoots when the signal drops. MIX blends wet/dry.
+/// Does not use BinPhysics.
 fn apply_archimedes(
     bins: &mut [Complex<f32>],
     curves: &[&[f32]],
     num_bins: usize,
+    fft_size: usize,
 ) {
     if num_bins == 0 {
         return;
@@ -447,10 +530,11 @@ fn apply_archimedes(
     let thresh_c = curves[1];
     let mix_c    = curves[4];
 
-    let mut total_mag = 0.0_f32;
+    let mut power = 0.0_f32;
     for k in 0..num_bins {
-        total_mag += bins[k].norm();
+        power += bins[k].norm_sqr();
     }
+    let rms = power.sqrt() * ARCHIMEDES_RMS_K / fft_size as f32;
 
     let mut sum_amt = 0.0_f32;
     let mut sum_thresh = 0.0_f32;
@@ -458,12 +542,15 @@ fn apply_archimedes(
         sum_amt    += amount_c[k];
         sum_thresh += thresh_c[k];
     }
-    let avg_amt    = (sum_amt    / num_bins as f32).clamp(0.0, 1.0);
+    let avg_amt    = (sum_amt    / num_bins as f32).clamp(0.0, 2.0);
     let avg_thresh = (sum_thresh / num_bins as f32 * 0.5).clamp(0.0, 1.0);
 
-    let capacity       = (num_bins as f32 * avg_thresh).max(ARCHIMEDES_CAPACITY_FLOOR);
-    let overflow_ratio = (total_mag / capacity - 1.0).max(0.0);
-    let duck_factor    = 1.0 - (overflow_ratio * avg_amt).min(1.0 - ARCHIMEDES_DUCK_FLOOR);
+    let capacity = (avg_thresh * ARCHIMEDES_CAPACITY_RMS).max(ARCHIMEDES_CAPACITY_FLOOR);
+    let duck_factor = if rms > capacity {
+        (capacity / rms).powf(avg_amt * ARCHIMEDES_SLOPE).max(ARCHIMEDES_DUCK_FLOOR)
+    } else {
+        1.0
+    };
 
     for k in 0..num_bins {
         let mix = mix_c[k].clamp(0.0, 1.0);
@@ -474,59 +561,67 @@ fn apply_archimedes(
 }
 
 /// Oobleck — solidifies under fast amplitude changes (large velocity), passes
-/// slow changes freely. Reads `BinPhysics.velocity` (auto-computed by Pipeline).
-/// Writes `BinPhysics.displacement` so downstream Stiction/Yield can react.
+/// slow changes freely. Reads `BinPhysics.velocity` (auto-computed by Pipeline) as a share of the
+/// bin's own magnitude (`relative_velocity`), so the rate limit does not depend on the level or the
+/// FFT size. A bin that changes by more than the Rate Limit is turned down by
+/// `1 / (1 + depth * excess)`. Writes `BinPhysics.displacement` (in reference amplitudes) so
+/// downstream Stiction/Yield can react.
 fn apply_non_newtonian(
     bins: &mut [Complex<f32>],
     curves: &[&[f32]],
     velocity: Option<&[f32]>,
-    physics_out: Option<&mut crate::dsp::bin_physics::BinPhysics>,
+    displacement: Option<&mut [f32]>,
     num_bins: usize,
     non_newtonian_scale: f32,
+    unit: f32,
 ) {
     let amount_c = curves[0];
     let thresh_c = curves[1];
     let mix_c    = curves[4];
 
     // Single pass: scale wet bins above threshold AND accumulate displacement.
-    let mut physics_out = physics_out;
+    let mut displacement = displacement;
     for k in 0..num_bins {
-        let v      = velocity.map(|vs| vs[k]).unwrap_or(0.0);
-        let thresh = (thresh_c[k] * 0.5).clamp(0.0, 1.0);
-        if v <= thresh {
-            continue; // v <= thresh: bin passes through unchanged.
+        let v = velocity.map(|vs| vs[k]).unwrap_or(0.0);
+        if v <= 0.0 {
+            continue;
+        }
+        let mag    = bins[k].norm();
+        let rel    = relative_velocity(v, mag, unit);
+        let thresh = (thresh_c[k] * 0.5).clamp(0.0, 1.0) * SLIP_REL_SCALE;
+        if rel <= thresh {
+            continue; // slow enough: bin passes through unchanged.
         }
 
-        let amt    = (amount_c[k] * 0.5).clamp(0.0, 1.0);
-        let excess = v - thresh;
+        let excess = rel - thresh;
+        let depth  = amount_c[k].clamp(0.0, 2.0) * NON_NEWTONIAN_DEPTH;
+        let scale  = 1.0 / (1.0 + depth * excess);
+        let mix    = mix_c[k].clamp(0.0, 1.0);
+        let dry    = bins[k];
+        let wet    = bins[k] * scale;
+        bins[k]    = dry * (1.0 - mix) + wet * mix;
 
-        let mag_old = bins[k].norm();
-        let limit   = (mag_old - excess * amt).max(0.0);
-        let scale   = if mag_old > 1e-9 { limit / mag_old } else { 0.0 };
-        let mix     = mix_c[k].clamp(0.0, 1.0);
-        let dry     = bins[k];
-        let wet     = bins[k] * scale;
-        bins[k]     = dry * (1.0 - mix) + wet * mix;
-
-        if let Some(p) = physics_out.as_deref_mut() {
+        if let Some(d) = displacement.as_deref_mut() {
             let cap = NON_NEWTONIAN_DISPLACEMENT_CAP * non_newtonian_scale;
-            p.displacement[k] = (p.displacement[k] + excess).min(cap);
+            d[k] = (d[k] + excess).min(cap);
         }
     }
 }
 
-/// Static + kinetic friction. Bins below THRESHOLD velocity are "stuck" — they
-/// decay to zero. Bins above THRESHOLD are "moving" — passthrough. Once moving,
-/// they stay moving for SPEED hops before re-locking. Writes displacement to
-/// BinPhysics (same cap as Non-Newtonian).
+/// Static + kinetic friction. Bins whose relative velocity (`relative_velocity`) is below the Slip
+/// Point are "stuck": Friction holds them down, by `STICTION_HOLD` of their magnitude at 100 %,
+/// all of it at 200 %. Bins above the Slip Point are "moving" and pass through; once moving they
+/// stay moving for a few hops (Decay) before re-locking. Writes displacement (in reference
+/// amplitudes) to BinPhysics (same cap as Non-Newtonian).
 fn apply_stiction(
     bins: &mut [Complex<f32>],
     is_moving: &mut [f32],
     curves: &[&[f32]],
     velocity: Option<&[f32]>,
-    physics_out: Option<&mut crate::dsp::bin_physics::BinPhysics>,
+    displacement: Option<&mut [f32]>,
     num_bins: usize,
     stiction_scale: f32,
+    unit: f32,
 ) {
     let amount_c = curves[0];
     let thresh_c = curves[1];
@@ -534,38 +629,38 @@ fn apply_stiction(
     let mix_c    = curves[4];
 
     // Single pass: update is_moving, scale wet, accumulate displacement.
-    let mut physics_out = physics_out;
+    let mut displacement = displacement;
     for k in 0..num_bins {
         let v      = velocity.map(|vs| vs[k]).unwrap_or(0.0);
-        let thresh = (thresh_c[k] * 0.5).clamp(0.0, 1.0);
+        let mag    = bins[k].norm();
+        let rel    = relative_velocity(v, mag, unit);
+        let thresh = (thresh_c[k] * 0.5).clamp(0.0, 1.0) * SLIP_REL_SCALE;
         let speed  = (speed_c[k]  * 0.5).clamp(0.0, 1.0);
 
-        if v > thresh {
+        if rel > thresh {
             is_moving[k] = 1.0;
         } else {
             let decay = STICTION_DECAY_MIN + speed * STICTION_DECAY_RANGE * stiction_scale;
             is_moving[k] = (is_moving[k] - decay).max(0.0);
         }
 
-        let amt = amount_c[k].clamp(0.0, 1.0);
-        // stuck_factor lerps from `1 - amt` (fully stuck, is_moving=0) to `1`
-        // (free, is_moving=1). At amt=1 + is_moving=0 the bin is fully silenced.
-        let stuck_factor = 1.0 - (1.0 - is_moving[k]) * amt;
+        let hold = (amount_c[k].clamp(0.0, 2.0) * STICTION_HOLD).min(1.0);
+        // stuck_factor lerps from `1 - hold` (fully stuck, is_moving=0) to `1` (free, is_moving=1).
+        let stuck_factor = 1.0 - (1.0 - is_moving[k]) * hold;
 
         let mix = mix_c[k].clamp(0.0, 1.0);
         let dry = bins[k];
         let wet = bins[k] * stuck_factor;
         bins[k] = dry * (1.0 - mix) + wet * mix;
 
-        if let Some(p) = physics_out.as_deref_mut() {
+        if let Some(d) = displacement.as_deref_mut() {
             // Displacement contribution = `stuck * v`. Stuck-but-low-velocity bins
             // accumulate slowly; momentarily-stuck high-velocity bins barely register
             // because `is_moving` was already 1.0 the moment they crossed threshold.
             // This is the static-friction metaphor: visible displacement only when
             // the bin is being held against a real (small) push.
             let stuck = (1.0 - is_moving[k]).clamp(0.0, 1.0);
-            p.displacement[k] =
-                (p.displacement[k] + stuck * v).min(NON_NEWTONIAN_DISPLACEMENT_CAP);
+            d[k] = (d[k] + stuck * v / unit).min(NON_NEWTONIAN_DISPLACEMENT_CAP);
         }
     }
 }
@@ -584,6 +679,7 @@ fn apply_yield(
     physics_out: Option<&mut crate::dsp::bin_physics::BinPhysics>,
     num_bins: usize,
     yield_scale: f32,
+    unit: f32,
 ) {
     let amount_c = curves[0];
     let thresh_c = curves[1];
@@ -593,8 +689,8 @@ fn apply_yield(
     let mut physics_out = physics_out;
     for k in 0..num_bins {
         let mag    = bins[k].norm();
-        let thresh = (thresh_c[k] * 0.5).clamp(0.0, 1.0);
-        let amt    = (amount_c[k] * 0.5).clamp(0.0, 1.0);
+        let thresh = (thresh_c[k] * 0.5).clamp(0.0, 1.0) * YIELD_TEAR_UNITS * unit;
+        let amt    = (amount_c[k] * YIELD_DEPTH).clamp(0.0, 2.0 * YIELD_DEPTH);
         let speed  = (speed_c[k]  * 0.5).clamp(0.0, 1.0);
         let heal_rate = YIELD_HEAL_MIN + speed * YIELD_HEAL_RANGE * yield_scale;
 
@@ -621,7 +717,8 @@ fn apply_yield(
         // Physics: stress is the ORIGINAL magnitude overshoot, not post-clamp.
         if let Some(p) = physics_out.as_deref_mut() {
             if mag > thresh {
-                p.bias[k] = (p.bias[k] + (mag - thresh)).min(YIELD_BIAS_CAP);
+                // In reference amplitudes, the unit Circuit's Bias Fuzz reads bias in.
+                p.bias[k] = (p.bias[k] + (mag - thresh) / unit).min(YIELD_BIAS_CAP);
             }
         }
     }
@@ -755,32 +852,79 @@ fn apply_sandpaper(
 
 // ── Task 12: Brownian ──────────────────────────────────────────────────────
 
-/// Temperature-driven random walk. Reads `BinPhysics.temperature[k]` (set by
-/// upstream Circuit/Kinetics modules) and applies a small xorshift32-PRNG
-/// complex drift to each bin scaled by AMOUNT × temperature × DRIFT_SCALE.
-/// Without an upstream temperature writer (or `bin_physics = None`), this
-/// mode is a no-op — every bin is "cold" and skipped.
+/// Temperature-driven random walk of every bin's gain and phase: two Ornstein-Uhlenbeck walks per
+/// bin (`gain_walk` in nepers, `phase_walk` in radians), mean-reverting with `BROWNIAN_TAU_S`, so
+/// the spectrum shimmers over a few hundred milliseconds and never drifts off. AMOUNT is the
+/// temperature: it scales the walk's spread. Every bin has an ambient temperature
+/// (`BROWNIAN_AMBIENT`), an upstream `BinPhysics::temperature` (Circuit, Kinetics) adds to it. The
+/// walk is multiplicative, so a silent bin stays silent. MIX scales the walk.
+///
+/// The phase walk is an offset on this hop's phase (bounded to `(-pi, pi]`), not an accumulator of
+/// the signal's phase: with PLPV on it goes onto the unwrapped trajectory, because the pipeline
+/// rebuilds the bins from magnitude plus that trajectory.
 fn apply_brownian(
     bins: &mut [Complex<f32>],
+    gain_walk: &mut [f32],
+    phase_walk: &mut [f32],
+    unwrapped: Option<&[Cell<f32>]>,
     rng_state: &mut u32,
     curves: &[&[f32]],
     temperature: Option<&[f32]>,
     num_bins: usize,
     brownian_scale: f32,
+    hop_dt: f32,
 ) {
+    use std::f32::consts::PI;
+
     let amount_c = curves[0];
     let mix_c    = curves[4];
 
+    let theta = 1.0 - (-hop_dt / BROWNIAN_TAU_S).exp();
+    // Step size that gives the stationary spread of 1 (times the target) for a uniform draw.
+    let step = (1.0 - (1.0 - theta) * (1.0 - theta)).sqrt() / UNIFORM_STD;
+
     for k in 0..num_bins {
-        let t = temperature.map(|ts| ts[k]).unwrap_or(0.0);
-        if t <= BROWNIAN_TEMP_FLOOR { continue; }
-        let amt = (amount_c[k] * BROWNIAN_AMOUNT_SCALE * brownian_scale).clamp(0.0, BROWNIAN_AMOUNT_MAX);
-        let drift_re = xorshift32_signed_unit(rng_state) * amt * t * BROWNIAN_DRIFT_SCALE;
-        let drift_im = xorshift32_signed_unit(rng_state) * amt * t * BROWNIAN_DRIFT_SCALE;
+        let t = BROWNIAN_AMBIENT + temperature.map_or(0.0, |ts| ts[k].clamp(0.0, BROWNIAN_TEMP_MAX));
+        let target = amount_c[k].clamp(0.0, 2.0) * brownian_scale * BROWNIAN_STD * t;
         let mix = mix_c[k].clamp(0.0, 1.0);
-        let dry = bins[k];
-        let wet = bins[k] + Complex::new(drift_re, drift_im);
-        bins[k] = dry * (1.0 - mix) + wet * mix;
+
+        // The walks advance for every bin, so they keep a consistent memory when a bin is silent.
+        let g = gain_walk[k] * (1.0 - theta) + xorshift32_signed_unit(rng_state) * target * step;
+        let p = phase_walk[k] * (1.0 - theta) + xorshift32_signed_unit(rng_state) * target * step;
+        gain_walk[k]  = g.clamp(BROWNIAN_GAIN_MIN, BROWNIAN_GAIN_MAX);
+        phase_walk[k] = p.clamp(-PI, PI);
+
+        // DC and Nyquist must stay real for the inverse FFT: gain only. Silent bins: nothing to move.
+        let mag_sq = bins[k].norm_sqr();
+        if mag_sq <= 1e-20 { continue; }
+        let gain = 1.0 + mix * (gain_walk[k].exp() - 1.0);
+        bins[k] *= gain;
+        if k == 0 || k + 1 >= num_bins { continue; }
+        let dphi = phase_walk[k] * mix;
+        match unwrapped.and_then(|u| u.get(k)) {
+            Some(c) => c.set(c.get() + dphi),
+            None => {
+                let (sn, cs) = dphi.sin_cos();
+                let b = bins[k];
+                bins[k] = Complex::new(b.re * cs - b.im * sn, b.re * sn + b.im * cs);
+            }
+        }
+    }
+}
+
+/// The velocity, temperature (read) and displacement (write) fields of the BinPhysics a kernel sees.
+/// Velocity and temperature come from the context when the host provides it there, otherwise from
+/// the writer's own `physics` (where the pipeline puts the mixed upstream state).
+fn physics_views<'a>(
+    physics: Option<&'a mut crate::dsp::bin_physics::BinPhysics>,
+    ctx_phys: Option<&'a crate::dsp::bin_physics::BinPhysics>,
+    n: usize,
+) -> (Option<&'a [f32]>, Option<&'a [f32]>, Option<&'a mut [f32]>) {
+    match (physics, ctx_phys) {
+        (Some(p), Some(c)) => (Some(&c.velocity[..n]), Some(&c.temperature[..n]), Some(&mut p.displacement[..n])),
+        (Some(p), None) => (Some(&p.velocity[..n]), Some(&p.temperature[..n]), Some(&mut p.displacement[..n])),
+        (None, Some(c)) => (Some(&c.velocity[..n]), Some(&c.temperature[..n]), None),
+        (None, None) => (None, None, None),
     }
 }
 
@@ -804,6 +948,12 @@ impl SpectralModule for LifeModule {
         let scratch_mag   = &mut self.scratch_mag[channel];
 
         let sc = self.scalars;
+        let n = ctx.num_bins;
+        let unit = unit_mag(ctx.fft_size);
+        // Life is a BinPhysics writer, so in the pipeline `physics` holds the mixed upstream state
+        // (with this hop's velocity) and `ctx.bin_physics` is None; a host that passes it through
+        // the context instead (tests) is honoured first.
+        let ctx_phys = ctx.bin_physics;
         match self.mode {
             LifeMode::Viscosity => {
                 let _ = physics;
@@ -819,21 +969,21 @@ impl SpectralModule for LifeModule {
             }
             LifeMode::Archimedes => {
                 let _ = physics;
-                apply_archimedes(bins, curves, ctx.num_bins);
+                apply_archimedes(bins, curves, ctx.num_bins, ctx.fft_size);
             }
             LifeMode::NonNewtonian => {
-                let velocity = ctx.bin_physics.map(|bp| &bp.velocity[..ctx.num_bins]);
-                apply_non_newtonian(bins, curves, velocity, physics, ctx.num_bins, sc.non_newtonian_scale);
+                let (velocity, _, displacement) = physics_views(physics, ctx_phys, n);
+                apply_non_newtonian(bins, curves, velocity, displacement, n, sc.non_newtonian_scale, unit);
             }
             LifeMode::Stiction => {
-                let velocity = ctx.bin_physics.map(|bp| &bp.velocity[..ctx.num_bins]);
+                let (velocity, _, displacement) = physics_views(physics, ctx_phys, n);
                 let is_moving = &mut self.is_moving[channel];
-                apply_stiction(bins, is_moving, curves, velocity, physics, ctx.num_bins, sc.stiction_scale);
+                apply_stiction(bins, is_moving, curves, velocity, displacement, n, sc.stiction_scale, unit);
             }
             LifeMode::Yield => {
                 let tear = &mut self.tear_state[channel];
                 let rng  = &mut self.rng_state[channel];
-                apply_yield(bins, tear, rng, curves, physics, ctx.num_bins, sc.yield_scale);
+                apply_yield(bins, tear, rng, curves, physics, ctx.num_bins, sc.yield_scale, unit);
             }
             LifeMode::Capillary => {
                 let _ = physics;
@@ -846,10 +996,16 @@ impl SpectralModule for LifeModule {
                 apply_sandpaper(bins, scratch_mag, curves, ctx.num_bins, sc.sandpaper_scale);
             }
             LifeMode::Brownian => {
-                let _ = physics;
-                let temp = ctx.bin_physics.map(|bp| &bp.temperature[..ctx.num_bins]);
-                let rng  = &mut self.rng_state[channel];
-                apply_brownian(bins, rng, curves, temp, ctx.num_bins, sc.brownian_scale);
+                let (_, temp, _) = physics_views(physics, ctx_phys, n);
+                let hop_dt = ctx.fft_size as f32 / 4.0 / ctx.sample_rate;
+                apply_brownian(
+                    bins,
+                    &mut self.gain_walk[channel],
+                    &mut self.phase_walk[channel],
+                    ctx.unwrapped_phase,
+                    &mut self.rng_state[channel],
+                    curves, temp, n, sc.brownian_scale, hop_dt,
+                );
             }
         }
 
@@ -875,6 +1031,10 @@ impl SpectralModule for LifeModule {
             self.tear_state[ch].resize(num_bins, 0.0);
             self.is_moving[ch].clear();
             self.is_moving[ch].resize(num_bins, 0.0);
+            self.gain_walk[ch].clear();
+            self.gain_walk[ch].resize(num_bins, 0.0);
+            self.phase_walk[ch].clear();
+            self.phase_walk[ch].resize(num_bins, 0.0);
         }
         // Deterministic reseed on reset.
         self.rng_state = [0xCAFE_F00D, 0xDEAD_BEEF];
@@ -983,28 +1143,28 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active: &[0, 1, 4],
             label_overrides: &[(0, "Duck Depth"), (1, "Capacity"), (4, "Mix")],
             help_for: |_| "",
-            mode_overview: Some("Archimedes: volume-conserving ducking — when total spectral magnitude exceeds capacity, all bins are scaled down proportionally."),
+            mode_overview: Some("Archimedes: volume-conserving ducking — when the overall level exceeds capacity, all bins are scaled down by the same gain."),
         },
         4 => super::CurveLayout {
             // NonNewtonian — rate-limiting: amount, threshold, mix
             active: &[0, 1, 4],
             label_overrides: &[(0, "Limit Depth"), (1, "Rate Limit"), (4, "Mix")],
             help_for: |_| "",
-            mode_overview: Some("Non-Newtonian: oobleck solidifier — large amplitude velocity suppresses bins; slow changes pass freely."),
+            mode_overview: Some("Non-Newtonian: oobleck solidifier — bins that change fast relative to their own size are turned down; slow changes pass freely."),
         },
         5 => super::CurveLayout {
             // Stiction — static/kinetic friction: amount, threshold, speed, mix
             active: &[0, 1, 2, 4],
             label_overrides: &[(0, "Friction"), (1, "Slip Point"), (2, "Decay"), (4, "Mix")],
             help_for: |_| "",
-            mode_overview: Some("Stiction: static/kinetic friction — bins below velocity threshold decay to silence; moving bins pass through until re-locked."),
+            mode_overview: Some("Stiction: static/kinetic friction — bins changing slower than the slip point are held down; moving bins pass through until re-locked."),
         },
         6 => super::CurveLayout {
             // Yield — fabric tearing + phase scramble: amount, threshold, speed, mix
             active: &[0, 1, 2, 4],
             label_overrides: &[(0, "Tear Depth"), (1, "Tear Point"), (2, "Heal Rate"), (4, "Mix")],
             help_for: |_| "",
-            mode_overview: Some("Yield: fabric tearing — bins exceeding threshold have phase scrambled and magnitude clamped; tear state heals gradually over time."),
+            mode_overview: Some("Yield: fabric tearing — bins above the tear point are partly replaced by a clamped, phase-scrambled copy; the tear heals gradually over time."),
         },
         7 => super::CurveLayout {
             // Capillary — harmonic wicking: amount, threshold, speed, reach, mix
@@ -1025,7 +1185,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             active: &[0, 4],
             label_overrides: &[(0, "Temperature"), (4, "Mix")],
             help_for: |_| "",
-            mode_overview: Some("Brownian: temperature-driven random walk — hot bins receive xorshift32 complex drift; cold bins are skipped."),
+            mode_overview: Some("Brownian: temperature-driven random walk — every bin's level and phase wander; upstream heat makes them wander more. Silence stays silent."),
         },
     }
 }

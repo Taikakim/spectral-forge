@@ -742,8 +742,8 @@ fn life_archimedes_ducks_under_loud_volume() {
     module.set_mode(LifeMode::Archimedes);
 
     let num_bins = 1025;
-    // High-volume signal: every bin = 1.0.
-    let mut bins: Vec<Complex<f32>> = (0..num_bins).map(|_| Complex::new(1.0, 0.0)).collect();
+    // High-volume signal: every bin = 20.0 (frame RMS about 0.7, well over capacity).
+    let mut bins: Vec<Complex<f32>> = (0..num_bins).map(|_| Complex::new(20.0, 0.0)).collect();
     let dry_total: f32 = bins.iter().map(|b| b.norm()).sum();
 
     // AMOUNT=2 (max ducking), THRESHOLD=0.5 (low — pool fills easily),
@@ -767,16 +767,31 @@ fn life_archimedes_ducks_under_loud_volume() {
 
     let wet_total: f32 = bins.iter().map(|b| b.norm()).sum();
 
-    // Expected: capacity = 1025 * 0.25 = 256.25; overflow_ratio ≈ 3.0; duck_factor
-    // floors at DUCK_FLOOR = 0.05. With full mix, wet ≈ 0.05 × dry. Allow generous
-    // headroom against the floor (0.5×) so the assert catches trivial regressions
-    // without being brittle to floor tweaks.
+    // Expected: capacity = 0.25 * 0.05 = 0.0125 RMS; the frame is about 58x over it, so the gain
+    // is (1/58)^(2 * 0.25) = 0.13. Allow headroom (0.5x) so the assert catches trivial
+    // regressions without being brittle to the slope.
     assert!(wet_total < dry_total * 0.5,
         "Archimedes did not duck enough (dry={}, wet={})", dry_total, wet_total);
 
     for b in &bins {
         assert!(b.norm().is_finite());
     }
+
+    // A moderate frame (every bin 1.0, RMS 0.036, about 2.9x capacity) ducks to (1/2.9)^0.5 = 0.59.
+    let mut quiet: Vec<Complex<f32>> = (0..num_bins).map(|_| Complex::new(1.0, 0.0)).collect();
+    module.process(
+        0, StereoLink::Linked, FxChannelTarget::All,
+        &mut quiet, None, &curves, &mut suppression, None, &ctx,
+    );
+    let quiet_total: f32 = quiet.iter().map(|b| b.norm()).sum();
+    assert!(quiet_total < 1025.0 * 0.95 && quiet_total > 1025.0 * 0.4);
+    // A frame under capacity (every bin 0.1, RMS 0.0036) is left alone.
+    let mut tiny: Vec<Complex<f32>> = (0..num_bins).map(|_| Complex::new(0.1, 0.0)).collect();
+    module.process(
+        0, StereoLink::Linked, FxChannelTarget::All,
+        &mut tiny, None, &curves, &mut suppression, None, &ctx,
+    );
+    assert!(tiny.iter().all(|b| (b.norm() - 0.1).abs() < 1e-6), "a frame under capacity was ducked");
 }
 
 #[test]
@@ -850,10 +865,10 @@ fn life_non_newtonian_limits_fast_transients() {
         &mut bins, None, &curves, &mut suppression, Some(&mut physics_write), &ctx,
     );
 
-    // Expected math: amt=1.0, thresh=0.25, v=1.5, excess=1.25, mag_old=2.0,
-    // limit = max(2.0 - 1.25, 0) = 0.75, scale = 0.375, mix=1.0 (full wet) →
-    // bins[100] ends at 0.75. Bound at 1.0 leaves headroom but catches a
-    // regression that fails to apply meaningful attenuation.
+    // Expected math: relative velocity = 1.5 / (2.0 + 1.5 + 0.05 * 5.12) = 0.40, rate limit =
+    // 0.25 * 0.2 = 0.05, excess 0.35, depth = 2.0 * 8 = 16, gain = 1 / (1 + 16 * 0.35) = 0.15
+    // (full wet) → bins[100] ends at about 0.3. Bound at 1.0 catches a regression that fails to
+    // apply meaningful attenuation.
     assert!(bins[100].norm() < 1.0,
         "Non-Newtonian did not limit transient (mag = {})", bins[100].norm());
     assert!(bins[0].norm() < 1e-6,
@@ -881,16 +896,17 @@ fn life_stiction_holds_quiet_bins_then_releases() {
 
     let num_bins = 1025;
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    bins[50]  = Complex::new(0.1, 0.0);
-    bins[100] = Complex::new(1.5, 0.0);
+    bins[50]  = Complex::new(1.0, 0.0);
+    bins[100] = Complex::new(10.0, 0.0);
 
+    // Relative velocity = v / (mag + v + 0.05 * 5.12); the Slip Point at curve 1.0 is 0.1.
     let mut physics = BinPhysics::new();
     physics.reset_active(num_bins, 48_000.0, 2048);
-    physics.velocity[50]  = 0.1;  // below threshold → stuck
-    physics.velocity[100] = 1.0;  // above threshold → moving freely
+    physics.velocity[50]  = 0.01; // 1 % of its magnitude per hop → stuck
+    physics.velocity[100] = 5.0;  // 33 % per hop → moving freely
 
     let amount  = vec![2.0_f32; num_bins];
-    let thresh  = vec![1.0_f32; num_bins]; // → 0.5 break threshold
+    let thresh  = vec![1.0_f32; num_bins]; // → slip point at 10 % of the magnitude per hop
     let speed   = vec![1.0_f32; num_bins];
     let neutral = vec![1.0_f32; num_bins];
     let mix     = vec![2.0_f32; num_bins];
@@ -938,8 +954,10 @@ fn life_stiction_holds_quiet_bins_then_releases() {
 
     assert!(bins[50].norm() < 0.05,
         "Bin 50 not stuck (mag = {})", bins[50].norm());
-    assert!(bins[100].norm() > 1.0,
+    assert!(bins[100].norm() > 9.0,
         "Bin 100 not moving freely (mag = {})", bins[100].norm());
+    assert!(physics_for_write.displacement[50] > 0.0,
+        "Stuck bin 50 wrote no displacement");
 
     for b in &bins {
         assert!(b.norm().is_finite());
@@ -958,14 +976,14 @@ fn life_yield_clamps_above_threshold_passthrough_below() {
     module.set_mode(LifeMode::Yield);
 
     let num_bins = 1025;
-    // Bin 50: above yield threshold (mag 2.0).
-    // Bin 100: below threshold (mag 0.2).
+    // Tear point at curve 1.0 = 0.5 * 2.0 * 5.12 = 5.12 raw (one reference amplitude).
+    // Bin 50: above it (mag 20.0). Bin 100: below it (mag 2.0).
     let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    bins[50]  = Complex::new(2.0, 0.0);
-    bins[100] = Complex::new(0.2, 0.0);
+    bins[50]  = Complex::new(20.0, 0.0);
+    bins[100] = Complex::new(2.0, 0.0);
 
     let amount  = vec![2.0_f32; num_bins];
-    let thresh  = vec![1.0_f32; num_bins]; // yield strength = 0.5
+    let thresh  = vec![1.0_f32; num_bins]; // tear point = 5.12 raw
     let speed   = vec![0.5_f32; num_bins];
     let neutral = vec![1.0_f32; num_bins];
     let mix     = vec![2.0_f32; num_bins];
@@ -1008,10 +1026,12 @@ fn life_yield_clamps_above_threshold_passthrough_below() {
         &mut bins, None, &curves, &mut suppression, None, &ctx,
     );
 
-    // Yield strength = thresh_c[k]*0.5 = 0.5; magnitude is hard-clamped to that.
-    // Allow 2% slack for trig rounding (cos/sin) but no looser.
-    assert!(bins[50].norm() <= 0.51, "Bin 50 not clamped at yield (mag = {})", bins[50].norm());
-    assert!((bins[100].norm() - 0.2).abs() < 0.01, "Bin 100 not passthrough (mag = {})", bins[100].norm());
+    // Tear depth 2.0 -> 0.6 of the bin is replaced by a 5.12-magnitude copy with a random phase:
+    // 0.4 * 20 + 0.6 * 5.12 * e^(i phi) has a magnitude of 4.9 .. 11.1. A tear never goes below
+    // that (the bin keeps 40 % of itself), and it is clearly under the original.
+    let n50 = bins[50].norm();
+    assert!(n50 >= 4.8 && n50 <= 11.2, "Bin 50 not torn as expected (mag = {})", n50);
+    assert!((bins[100].norm() - 2.0).abs() < 0.01, "Bin 100 not passthrough (mag = {})", bins[100].norm());
     for b in &bins { assert!(b.norm().is_finite()); }
 }
 
@@ -1178,7 +1198,7 @@ fn life_sandpaper_emits_sparks_to_higher_bins() {
 }
 
 #[test]
-fn life_brownian_drifts_with_temperature() {
+fn life_brownian_walks_hotter_bins_more_and_never_invents_sound() {
     use spectral_forge::dsp::modules::life::{LifeModule, LifeMode};
     use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
     use spectral_forge::params::{StereoLink, FxChannelTarget};
@@ -1190,69 +1210,91 @@ fn life_brownian_drifts_with_temperature() {
     module.set_mode(LifeMode::Brownian);
 
     let num_bins = 1025;
-    let bins_template: Vec<Complex<f32>> = (0..num_bins).map(|_| Complex::new(0.5, 0.0)).collect();
+    let template: Vec<Complex<f32>> = (0..num_bins)
+        .map(|k| if k == 300 { Complex::new(0.0, 0.0) } else { Complex::new(0.5, 0.0) })
+        .collect();
 
+    // Life is a physics writer: in the pipeline the upstream temperature arrives in `physics`
+    // and `ctx.bin_physics` is None. Bin 100 is hot, the rest sit at the ambient temperature.
     let mut physics = BinPhysics::new();
     physics.reset_active(num_bins, 48_000.0, 2048);
-    physics.temperature[100] = 1.0;
+    physics.temperature[100] = 3.0;
 
-    let amount  = vec![2.0_f32; num_bins];
+    let amount  = vec![1.0_f32; num_bins];
     let neutral = vec![1.0_f32; num_bins];
-    let mix     = vec![2.0_f32; num_bins];
+    let mix     = vec![1.0_f32; num_bins];
     let curves: Vec<&[f32]> = vec![&amount, &neutral, &neutral, &neutral, &mix];
 
     let mut suppression = vec![0.0_f32; num_bins];
-    let ctx = ModuleContext {
-        sample_rate:       48_000.0,
-        fft_size:          2048,
-        num_bins,
-        attack_ms:         10.0,
-        release_ms:        100.0,
-        sensitivity:       1.0,
-        suppression_width: 0.0,
-        auto_makeup:       false,
-        delta_monitor:     false,
-        unwrapped_phase:      None,
-        peaks:                None,
-        instantaneous_freq:   None,
-        chromagram:           None,
-        harmonic_groups:      None,
-        midi_notes:           None,
-        held_pitch_classes:   None,
-        cepstrum_buf:         None,
-        bpm:                  0.0,
-        beat_position:        0.0,
-        sidechain_derivative: None,
-        bin_physics:          Some(&physics),
-        history:              None,
-        if_offset:            None,
-        partials:            None,
-        sc_partials:         None,
-        notes:               None,
-        sc_notes:               None,
-        pitch:               None,
-    };
+    let ctx = ModuleContext::new(48_000.0, 2048, num_bins, 10.0, 100.0, 1.0, 0.0, false, false);
 
-    let mut bins = bins_template.clone();
-    module.process(
-        0, StereoLink::Linked, FxChannelTarget::All,
-        &mut bins, None, &curves, &mut suppression, None, &ctx,
-    );
+    let (mut hot, mut ambient) = (0.0_f32, 0.0_f32);
+    let hops = 400;
+    for _ in 0..hops {
+        let mut bins = template.clone();
+        module.process(
+            0, StereoLink::Linked, FxChannelTarget::All,
+            &mut bins, None, &curves, &mut suppression, Some(&mut physics), &ctx,
+        );
+        hot     += (bins[100] - template[100]).norm_sqr();
+        ambient += (bins[200] - template[200]).norm_sqr();
+        // A silent bin stays silent, and every bin stays bounded (gain walk is clamped).
+        assert_eq!(bins[300].norm(), 0.0, "Brownian made sound from a silent bin");
+        for b in &bins {
+            assert!(b.norm().is_finite() && b.norm() <= 0.5 * 0.5_f32.exp() * 1.001,
+                "Brownian gain left its bounds (mag = {})", b.norm());
+        }
+    }
+    let (hot, ambient) = ((hot / hops as f32).sqrt(), (ambient / hops as f32).sqrt());
+    assert!(ambient > 0.02, "Brownian does nothing without upstream temperature (rms drift {})", ambient);
+    assert!(hot > ambient * 1.5, "hot bin does not walk more (hot {}, ambient {})", hot, ambient);
+}
 
-    let drift_100 = (bins[100] - bins_template[100]).norm();
-    let drift_0   = (bins[0]   - bins_template[0]).norm();
-    // With amt=1.0 (curve=2.0), t=1.0, mix=1.0 the per-hop drift magnitude has
-    // a hard physical bound of BROWNIAN_DRIFT_SCALE * sqrt(2) ≈ 0.1414. Assert
-    // both lower and upper bounds — the lower bound catches accidental scale
-    // shrinks (e.g. DRIFT_SCALE/2), the upper bound catches accidental scale
-    // amplifications.
-    assert!(drift_100 > 0.02,
-        "Bin 100 drift too small — likely DRIFT_SCALE regression (drift = {})", drift_100);
-    assert!(drift_100 < 0.15,
-        "Bin 100 drift exceeds physical bound — likely scale amplification (drift = {})", drift_100);
-    assert!(drift_0 < 1e-6,
-        "Bin 0 drifted despite temp=0 (drift = {})", drift_0);
-    for b in &bins { assert!(b.norm().is_finite()); }
+#[test]
+fn life_velocity_modes_read_physics_through_the_writer_argument() {
+    // Life writes BinPhysics, so the pipeline hands it the mixed state as `physics` and leaves
+    // `ctx.bin_physics` None. Non-Newtonian and Stiction must still see the velocity.
+    use spectral_forge::dsp::modules::life::{LifeModule, LifeMode};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{StereoLink, FxChannelTarget};
+    use spectral_forge::dsp::bin_physics::BinPhysics;
+    use num_complex::Complex;
+
+    let num_bins = 1025;
+    let ctx = ModuleContext::new(48_000.0, 2048, num_bins, 10.0, 100.0, 1.0, 0.0, false, false);
+    let amount  = vec![1.0_f32; num_bins];
+    let neutral = vec![1.0_f32; num_bins];
+    let mix     = vec![1.0_f32; num_bins];
+    let curves: Vec<&[f32]> = vec![&amount, &neutral, &neutral, &neutral, &mix];
+
+    for mode in [LifeMode::NonNewtonian, LifeMode::Stiction] {
+        let mut module = LifeModule::new();
+        module.reset(48_000.0, 2048);
+        module.set_mode(mode);
+        let mut physics = BinPhysics::new();
+        physics.reset_active(num_bins, 48_000.0, 2048);
+        // Bin 10 moves fast (half its magnitude per hop), bin 20 stands still.
+        physics.velocity[10] = 10.0;
+        let mut bins: Vec<Complex<f32>> = vec![Complex::new(10.0, 0.0); num_bins];
+        let mut suppression = vec![0.0_f32; num_bins];
+        for _ in 0..8 {
+            bins.iter_mut().for_each(|b| *b = Complex::new(10.0, 0.0));
+            module.process(
+                0, StereoLink::Linked, FxChannelTarget::All,
+                &mut bins, None, &curves, &mut suppression, Some(&mut physics), &ctx,
+            );
+        }
+        match mode {
+            LifeMode::NonNewtonian => {
+                assert!(bins[10].norm() < 5.0, "fast bin not limited ({})", bins[10].norm());
+                assert!((bins[20].norm() - 10.0).abs() < 1e-4, "still bin touched ({})", bins[20].norm());
+            }
+            _ => {
+                assert!((bins[10].norm() - 10.0).abs() < 1e-4, "moving bin held ({})", bins[10].norm());
+                assert!(bins[20].norm() < 7.0, "still bin not held ({})", bins[20].norm());
+            }
+        }
+    }
 }
 
 #[test]
@@ -1267,10 +1309,10 @@ fn life_set_mode_persists_across_calls() {
     module.set_life_mode(LifeMode::Yield); // trait method, NOT set_mode
 
     let num_bins = 1025;
-    let mut bins: Vec<Complex<f32>> = vec![Complex::new(2.0, 0.0); num_bins];
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(20.0, 0.0); num_bins];
 
     let amount  = vec![2.0_f32; num_bins];
-    let thresh  = vec![1.0_f32; num_bins]; // yield_thresh = 0.5 → mag 2.0 tears
+    let thresh  = vec![1.0_f32; num_bins]; // tear point 5.12 raw → mag 20.0 tears
     let neutral = vec![1.0_f32; num_bins];
     let mix     = vec![2.0_f32; num_bins];
     let curves: Vec<&[f32]> = vec![&amount, &thresh, &neutral, &neutral, &mix];
@@ -1312,13 +1354,11 @@ fn life_set_mode_persists_across_calls() {
         &mut bins, None, &curves, &mut suppression, None, &ctx,
     );
 
-    // After Yield with thresh=1.0 (→ yield_thresh = thresh * 0.5 = 0.5), the
-    // phase-scramble preserves magnitude so every bin clamps exactly to 0.5.
-    // Tight bound (0.51) catches both: (a) set_life_mode failing to persist
-    // (default Viscosity passes through ≈ 2.0); (b) coefficient drift in the
-    // yield-threshold formula (e.g. thresh*0.75 → 0.75 magnitude).
+    // After Yield every bin is torn: 0.4 * 20 + 0.6 * 5.12 * e^(i phi) is at most 11.1. The
+    // bound catches set_life_mode failing to persist (the default Viscosity passes a flat
+    // spectrum through at 20.0).
     for k in 0..num_bins {
-        assert!(bins[k].norm() <= 0.51,
+        assert!(bins[k].norm() <= 11.2,
             "Bin {} not yielded (mag = {}); set_life_mode did not persist or coefficient drifted", k, bins[k].norm());
     }
 }
@@ -1416,6 +1456,11 @@ fn life_all_modes_finite_and_bounded() {
             physics_out.reset_active(num_bins, 48_000.0, 2048);
 
             for hop in 0..200 {
+                if mode == LifeMode::Brownian {
+                    // A multiplicative walk on a fresh frame each hop; feeding its own output back
+                    // would integrate the walk (a random walk of the log gain) and say nothing.
+                    bins.copy_from_slice(&bins_template);
+                }
                 module.process(
                     ch, StereoLink::Linked, FxChannelTarget::All,
                     &mut bins, None, &curves, &mut suppression, Some(&mut physics_out), &ctx,
