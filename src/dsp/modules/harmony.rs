@@ -1177,7 +1177,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // SPREAD controls snap radius (full snap vs partial); MIX blends.
             // STABILITY(2) and COEFFICIENT(4) not read.
             active:          &[0, 1, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Pull Strength"), (1, "Threshold"), (3, "Snap Depth"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Chordification: snaps out-of-chord bins (or whole notes) toward the chord from the chosen Pitch source; SPREAD controls snap radius."),
         },
@@ -1186,7 +1186,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // SPREAD sets decay; COEFFICIENT selects hum frequency (off/50/60/120 Hz).
             // STABILITY(2) not read.
             active:          &[0, 1, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Sub Level"), (1, "Threshold"), (3, "Sub Decay"), (4, "Hum Freq"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Undertone: generates sub-octave partials below detected peaks; COEFFICIENT selects hum-frequency weighting."),
         },
@@ -1195,7 +1195,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // COEFFICIENT sets attenuation depth for fundamentals/harmonics; MIX blends.
             // THRESHOLD(1), STABILITY(2), and SPREAD(3) not read.
             active:          &[0, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Depth"), (4, "Overtone Cut"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Companding: attenuates harmonic overtone bins relative to fundamentals; COEFFICIENT sets attenuation depth."),
         },
@@ -1204,7 +1204,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // the harmonic-shift ratio [0.5, 2.0]; AMOUNT × MIX blends. No THRESHOLD,
             // STABILITY, or SPREAD.
             active:          &[0, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Depth"), (4, "Shift Ratio"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Formant Rotation: preserves formants while shifting harmonics by the COEFFICIENT ratio."),
         },
@@ -1213,7 +1213,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // (envelope); COEFFICIENT gates high-quefrency (pitch). AMOUNT × MIX blend.
             // THRESHOLD(1) and STABILITY(2) not read.
             active:          &[0, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Depth"), (3, "Envelope Gain"), (4, "Pitch Gain"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Lifter: cepstrum-domain shaping; SPREAD scales the envelope quefrency window; COEFFICIENT scales the pitch quefrency."),
         },
@@ -1222,7 +1222,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // AMOUNT × MIX per-partial; THRESHOLD gates detection; COEFFICIENT picks
             // the inharmonicity model / parameter. STABILITY(2) and SPREAD(3) not read.
             active:          &[0, 1, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Depth"), (1, "Threshold"), (4, "Inharmonicity"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Inharmonic: remaps partials to stiffness, Bessel, or prime frequency grids; COEFFICIENT selects the inharmonicity model."),
         },
@@ -1231,7 +1231,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // AMOUNT × MIX per-partial; THRESHOLD gates detection; SPREAD sets decay;
             // COEFFICIENT sets harmonic count. STABILITY(2) not read.
             active:          &[0, 1, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Harmonic Level"), (1, "Threshold"), (3, "Harmonic Decay"), (4, "Harmonic Count"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Harmonic Generator: adds an overtone series above each detected peak; COEFFICIENT controls harmonic count."),
         },
@@ -1240,7 +1240,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // AMOUNT × probability; SPREAD sets reach; MIX blends. STABILITY(2) and
             // COEFFICIENT(4) not read.
             active:          &[0, 1, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Swap Chance"), (1, "Threshold"), (3, "Swap Reach"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Shuffler: probabilistically swaps bin energy with a SPREAD-reach neighbour above THRESHOLD."),
         },

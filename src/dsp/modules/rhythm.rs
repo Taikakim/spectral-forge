@@ -440,7 +440,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Euclidean: pulse-count from AMOUNT, steps from DIVISION,
             // attack/fade shape from ATTACK_FADE. TARGET_PHASE unused.
             active:          &[0, 1, 2, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Pulses"), (1, "Steps"), (2, "Edge Fade"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Euclidean: distributes pulses evenly across steps using the Bjorklund algorithm; ATTACK_FADE shapes step edges."),
         },
@@ -448,7 +448,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Arpeggiator: voice-gate step mapping from AMOUNT, steps from DIVISION,
             // envelope attack from ATTACK_FADE. TARGET_PHASE explicitly unused.
             active:          &[0, 1, 2, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Gate Depth"), (1, "Steps"), (2, "Edge Fade"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Arpeggiator: 8-voice step sequencer gates spectral peaks per step; ATTACK_FADE sets gate ramp-up."),
         },
@@ -456,7 +456,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // PhaseReset: strength from AMOUNT, steps from DIVISION, edge window from
             // ATTACK_FADE, phase target from TARGET_PHASE (mapped [-π, +π]). All 5 active.
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Reset Strength"), (1, "Steps"), (2, "Edge Fade"), (3, "Target Phase"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Phase Reset: snaps per-bin phase toward TARGET_PHASE at each step boundary; ATTACK_FADE controls the edge window."),
         },

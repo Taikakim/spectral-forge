@@ -357,7 +357,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // DAMP_REL applies extra magnitude bleed; MIX blends dry/wet.
             // THRESH(3) is not read by apply_chladni.
             active:          &[0, 1, 2, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Settle Force"), (1, "Plate Mode"), (2, "Damping"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Chladni Plate Nodes: bins are projected onto a row-major eigenmode grid; energy at antinodes is suppressed and redistributed to nodes."),
         },
@@ -366,7 +366,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // AMOUNT gates each trap; MODE_CAP=capacity; DAMP_REL=release fraction;
             // THRESH=overflow trigger threshold; MIX=dry/wet per trap.
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Depth"), (1, "Capacity"), (2, "Release"), (3, "Threshold"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Helmholtz Traps: 8 log-spaced bandpass traps absorb energy into fill levels; overflow re-injects at the 2nd-harmonic overtone."),
         },

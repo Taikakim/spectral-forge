@@ -351,19 +351,7 @@ fn active_layout_for_slot(
     params: &SpectralForgeParams,
     slot: usize,
 ) -> (u8, Option<CurveLayout>) {
-    let mode_byte: u8 = match ty {
-        ModuleType::Past     => params.slot_past_mode.lock()[slot]     as u8,
-        ModuleType::Future   => params.slot_future_mode.lock()[slot]   as u8,
-        ModuleType::Circuit  => params.slot_circuit_mode.lock()[slot]  as u8,
-        ModuleType::Life     => params.slot_life_mode.lock()[slot]     as u8,
-        ModuleType::Modulate => params.slot_modulate_mode.lock()[slot] as u8,
-        ModuleType::Rhythm   => params.slot_rhythm_mode.lock()[slot]   as u8,
-        ModuleType::Punch    => params.slot_punch_mode.lock()[slot]    as u8,
-        ModuleType::Harmony  => params.slot_harmony_mode.lock()[slot]  as u8,
-        ModuleType::Geometry => params.slot_geometry_mode.lock()[slot] as u8,
-        ModuleType::Kinetics => params.slot_kinetics_mode.lock()[slot] as u8,
-        _ => 0,
-    };
+    let mode_byte: u8 = params.slot_mode_byte(ty, slot);
     (mode_byte, module_spec(ty).active_layout.map(|f| f(mode_byte)))
 }
 
@@ -428,7 +416,7 @@ fn static_description(
         ModuleType::Gain       => "Gain — per-bin spectral gain shaping. The Add/Subtract/Pull/Match selector below changes how the GAIN curve is applied. Sidechain: yes (Pull/Match modes).",
         ModuleType::MidSide    => "Mid/Side — per-bin mid/side balance, M/S expansion, phase decorrelation, transient steering, and stereo pan. Sidechain: no.",
         ModuleType::TransientSustainedSplit    => "T/S Split — splits the slot's input into transient and sustained streams that feed virtual rows in the routing matrix (slot N + 'T'/'S'). Sidechain: no.",
-        ModuleType::Harmonic   => "Harmonic — placeholder slot type that passes through; the harmonic-grouping data it computes is consumed by other modules. No curves. Sidechain: no.",
+        ModuleType::Harmonic   => "Harmonic — retired placeholder, no longer in the module menu. Passes audio through unchanged; kept only so older projects load. Use Harmony for harmonic effects.",
         _ => module_spec(ty).display_name,
     };
     if let Some(label) = curve_labels.get(editing_curve) {
@@ -446,261 +434,260 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
     match (ty, mode, curve_idx) {
         // ── Modulate (SC: yes — RM/FM, DiodeRM, Ground Loop, Gravity read sidechain) ──
         // 0=PhasePhaser  curves: AMOUNT(0), RATE(2), THRESH(3), AMPGATE(4), MIX(5)
-        (ModuleType::Modulate, 0, 0) => "Phase Phaser · AMOUNT — phase rotation depth applied per bin per hop. 0 = no rotation; 1 = full π rotation per LFO cycle.",
-        (ModuleType::Modulate, 0, 2) => "Phase Phaser · RATE — speed of the per-bin phase LFO. Sub-Hz at 0, fast at 1. Sets how quickly the phase comb sweeps.",
-        (ModuleType::Modulate, 0, 3) => "Phase Phaser · THRESH — magnitude gate. Only bins above this level get phase-rotated; quieter bins pass through clean.",
-        (ModuleType::Modulate, 0, 4) => "Phase Phaser · AMPGATE — amplitude smoother on rotation depth so loud transients aren't smeared as aggressively as steady tones.",
-        (ModuleType::Modulate, 0, 5) => "Phase Phaser · MIX — wet/dry between rotated and original phase, per-bin.",
+        (ModuleType::Modulate, 0, 0) => "Phase Phaser · Phase Depth — phase rotation depth applied per bin per hop. 0 = no rotation; 1 = full π rotation per LFO cycle.",
+        (ModuleType::Modulate, 0, 2) => "Phase Phaser · LFO Rate — speed of the per-bin phase LFO. Sub-Hz at 0, fast at 1. Sets how quickly the phase comb sweeps.",
+        (ModuleType::Modulate, 0, 3) => "Phase Phaser · Threshold — magnitude gate. Only bins above this level get phase-rotated; quieter bins pass through clean.",
+        (ModuleType::Modulate, 0, 4) => "Phase Phaser · Gate Depth — amplitude smoother on rotation depth so loud transients aren't smeared as aggressively as steady tones.",
+        (ModuleType::Modulate, 0, 5) => "Phase Phaser · Mix — wet/dry between rotated and original phase, per-bin.",
         // 1=BinSwapper  curves: AMOUNT(0), REACH(1), THRESH(3), MIX(5)
-        (ModuleType::Modulate, 1, 0) => "Bin Swapper · AMOUNT — fraction of bin energy displaced to its REACH-offset partner. 0 = no swap, 1 = full swap.",
-        (ModuleType::Modulate, 1, 1) => "Bin Swapper · REACH — bin offset to swap with. Small = neighbour swap; large = drag energy across the spectrum.",
-        (ModuleType::Modulate, 1, 3) => "Bin Swapper · THRESH — gate. Only bins above this magnitude participate in swaps.",
-        (ModuleType::Modulate, 1, 5) => "Bin Swapper · MIX — wet/dry between swapped and original.",
+        (ModuleType::Modulate, 1, 0) => "Bin Swapper · Swap Amount — fraction of bin energy displaced to its REACH-offset partner. 0 = no swap, 1 = full swap.",
+        (ModuleType::Modulate, 1, 1) => "Bin Swapper · Swap Reach — bin offset to swap with. Small = neighbour swap; large = drag energy across the spectrum.",
+        (ModuleType::Modulate, 1, 3) => "Bin Swapper · Threshold — gate. Only bins above this magnitude participate in swaps.",
+        (ModuleType::Modulate, 1, 5) => "Bin Swapper · Mix — wet/dry between swapped and original.",
         // 2=RmFmMatrix  curves: AMOUNT(0), REACH(1), THRESH(3), MIX(5)  — sidechain-driven
-        (ModuleType::Modulate, 2, 0) => "RM/FM Matrix · AMOUNT — blends ring-mod (low) vs frequency-mod (high) at the sidechain carrier. SC-required: feed a carrier into this slot's sidechain.",
-        (ModuleType::Modulate, 2, 1) => "RM/FM Matrix · REACH — RM/FM modulation depth scaler. Higher = more aggressive sidebands and FM character.",
-        (ModuleType::Modulate, 2, 3) => "RM/FM Matrix · THRESH — sidechain magnitude floor. SC bins below this don't drive modulation; only the loud parts of the carrier punch through.",
-        (ModuleType::Modulate, 2, 5) => "RM/FM Matrix · MIX — wet/dry between modulated and dry signal.",
+        (ModuleType::Modulate, 2, 0) => "RM/FM Matrix · RM/FM Blend — blends ring-mod (low) vs frequency-mod (high) at the sidechain carrier. SC-required: feed a carrier into this slot's sidechain.",
+        (ModuleType::Modulate, 2, 1) => "RM/FM Matrix · Mod Depth — RM/FM modulation depth scaler. Higher = more aggressive sidebands and FM character.",
+        (ModuleType::Modulate, 2, 3) => "RM/FM Matrix · Threshold — sidechain magnitude floor. SC bins below this don't drive modulation; only the loud parts of the carrier punch through.",
+        (ModuleType::Modulate, 2, 5) => "RM/FM Matrix · Mix — wet/dry between modulated and dry signal.",
         // 3=DiodeRm  curves: AMOUNT(0), REACH(1), THRESH(3), MIX(5)  — sidechain-driven
-        (ModuleType::Modulate, 3, 0) => "Diode RM · AMOUNT — ring-mod depth, gated by an asymmetric diode-style nonlinearity. SC-required for the carrier.",
-        (ModuleType::Modulate, 3, 1) => "Diode RM · REACH — carrier-mismatch leak. Higher = more clean carrier bleeds through (4-quadrant modulator analogue).",
-        (ModuleType::Modulate, 3, 3) => "Diode RM · THRESH — diode closure level. Below threshold the diode doesn't conduct, so RM only kicks in on louder content.",
-        (ModuleType::Modulate, 3, 5) => "Diode RM · MIX — wet/dry between modulated and dry.",
+        (ModuleType::Modulate, 3, 0) => "Diode RM · Ring Depth — ring-mod depth, gated by an asymmetric diode-style nonlinearity. SC-required for the carrier.",
+        (ModuleType::Modulate, 3, 1) => "Diode RM · Carrier Leak — carrier-mismatch leak. Higher = more clean carrier bleeds through (4-quadrant modulator analogue).",
+        (ModuleType::Modulate, 3, 3) => "Diode RM · Threshold — diode closure level. Below threshold the diode doesn't conduct, so RM only kicks in on louder content.",
+        (ModuleType::Modulate, 3, 5) => "Diode RM · Mix — wet/dry between modulated and dry.",
         // 4=GroundLoop  curves: AMOUNT(0), REACH(1), RATE(2), THRESH(3), MIX(5)
-        (ModuleType::Modulate, 4, 0) => "Ground Loop · AMOUNT — depth of injected mains-hum harmonics intermodulated with the bin content.",
-        (ModuleType::Modulate, 4, 1) => "Ground Loop · REACH — number of harmonic partials of the hum frequency to inject (1, 2, …).",
-        (ModuleType::Modulate, 4, 2) => "Ground Loop · RATE — selects 50 Hz vs 60 Hz mains frequency (and any in-between for non-realistic sweeps).",
-        (ModuleType::Modulate, 4, 3) => "Ground Loop · THRESH — sag gate. Hum is sprayed only when bin energy crosses this level, so ambient sections stay clean.",
-        (ModuleType::Modulate, 4, 5) => "Ground Loop · MIX — wet/dry of hum-injected vs original.",
+        (ModuleType::Modulate, 4, 0) => "Ground Loop · Hum Level — depth of injected mains-hum harmonics intermodulated with the bin content.",
+        (ModuleType::Modulate, 4, 1) => "Ground Loop · Hum Harmonics — number of harmonic partials of the hum frequency to inject (1, 2, …).",
+        (ModuleType::Modulate, 4, 2) => "Ground Loop · Mains Freq — selects 50 Hz vs 60 Hz mains frequency (and any in-between for non-realistic sweeps).",
+        (ModuleType::Modulate, 4, 3) => "Ground Loop · Threshold — sag gate. Hum is sprayed only when bin energy crosses this level, so ambient sections stay clean.",
+        (ModuleType::Modulate, 4, 5) => "Ground Loop · Mix — wet/dry of hum-injected vs original.",
         // 5=GravityPhaser  curves: AMOUNT(0), REACH(1), THRESH(3), AMPGATE(4), MIX(5) — SC-positioned with the toggle below
-        (ModuleType::Modulate, 5, 0) => "Gravity Phaser · AMOUNT — strength of the gravitational pull on per-bin phase momentum. Higher = bins are dragged harder toward the well.",
-        (ModuleType::Modulate, 5, 1) => "Gravity Phaser · REACH — well width in bins. Wide wells affect more of the spectrum simultaneously.",
-        (ModuleType::Modulate, 5, 3) => "Gravity Phaser · THRESH — amplitude gate. Bins below this aren't pulled.",
-        (ModuleType::Modulate, 5, 4) => "Gravity Phaser · AMPGATE — secondary magnitude-gate strength. Pair with Repel (slot row) to push instead of pull, and SC-pos to drive the well centre from sidechain.",
-        (ModuleType::Modulate, 5, 5) => "Gravity Phaser · MIX — wet/dry between pulled and original phase.",
+        (ModuleType::Modulate, 5, 0) => "Gravity Phaser · Pull Strength — strength of the gravitational pull on per-bin phase momentum. Higher = bins are dragged harder toward the well.",
+        (ModuleType::Modulate, 5, 1) => "Gravity Phaser · Well Width — well width in bins. Wide wells affect more of the spectrum simultaneously.",
+        (ModuleType::Modulate, 5, 3) => "Gravity Phaser · Threshold — amplitude gate. Bins below this aren't pulled.",
+        (ModuleType::Modulate, 5, 4) => "Gravity Phaser · Gate Depth — secondary magnitude-gate strength. Pair with Repel (slot row) to push instead of pull, and SC-pos to drive the well centre from sidechain.",
+        (ModuleType::Modulate, 5, 5) => "Gravity Phaser · Mix — wet/dry between pulled and original phase.",
         // 6=PllTear  curves: AMOUNT(0), REACH(1), RATE(2), THRESH(3), MIX(5)
-        (ModuleType::Modulate, 6, 0) => "PLL Tear · AMOUNT — chaotic-noise emission scaling on bins that lose lock. 0 = no tear, 1 = aggressive lock-loss artefacts.",
-        (ModuleType::Modulate, 6, 1) => "PLL Tear · REACH — coupling between adjacent bin PLLs. Higher = neighbour bins influence each other's lock state.",
-        (ModuleType::Modulate, 6, 2) => "PLL Tear · RATE — PLL loop bandwidth. Slow loops lock tightly; fast loops are jittery and tear more readily.",
-        (ModuleType::Modulate, 6, 3) => "PLL Tear · THRESH — magnitude floor. Bins below don't run a PLL.",
-        (ModuleType::Modulate, 6, 5) => "PLL Tear · MIX — wet/dry between PLL-processed and original.",
+        (ModuleType::Modulate, 6, 0) => "PLL Tear · Tear Amount — chaotic-noise emission scaling on bins that lose lock. 0 = no tear, 1 = aggressive lock-loss artefacts.",
+        (ModuleType::Modulate, 6, 1) => "PLL Tear · Coupling — coupling between adjacent bin PLLs. Higher = neighbour bins influence each other's lock state.",
+        (ModuleType::Modulate, 6, 2) => "PLL Tear · Loop Speed — PLL loop bandwidth. Slow loops lock tightly; fast loops are jittery and tear more readily.",
+        (ModuleType::Modulate, 6, 3) => "PLL Tear · Threshold — magnitude floor. Bins below don't run a PLL.",
+        (ModuleType::Modulate, 6, 5) => "PLL Tear · Mix — wet/dry between PLL-processed and original.",
         // 7=FmNetwork  curves: AMOUNT(0), REACH(1), AMPGATE-as-COEFFICIENT(4), MIX(5)
-        (ModuleType::Modulate, 7, 0) => "FM Network · AMOUNT — modulation index between detected partial pairs. Higher = more sidebands per pair.",
-        (ModuleType::Modulate, 7, 1) => "FM Network · REACH — partial detection magnitude threshold. Only bins above this strength qualify as carriers.",
-        (ModuleType::Modulate, 7, 4) => "FM Network · COEFFICIENT — partial-pair AM modulation depth. Modulates one partial's amplitude with another's carrier.",
-        (ModuleType::Modulate, 7, 5) => "FM Network · MIX — wet/dry between modulated and original.",
+        (ModuleType::Modulate, 7, 0) => "FM Network · FM Index — modulation index between detected partial pairs. Higher = more sidebands per pair.",
+        (ModuleType::Modulate, 7, 1) => "FM Network · Threshold — partial detection magnitude threshold. Only bins above this strength qualify as carriers.",
+        (ModuleType::Modulate, 7, 4) => "FM Network · AM Depth — partial-pair AM modulation depth. Modulates one partial's amplitude with another's carrier.",
+        (ModuleType::Modulate, 7, 5) => "FM Network · Mix — wet/dry between modulated and original.",
 
         // ── Kinetics (SC: yes — Gravity Well and Inertial Mass read sidechain) ──
         // 0=Hooke  curves: STRENGTH(0), REACH(2), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 0, 0) => "Hooke · STRENGTH — spring constant. Higher = stiffer springs pulling adjacent bins toward each other; lower = looser coupling.",
-        (ModuleType::Kinetics, 0, 2) => "Hooke · REACH — sympathetic-spring radius in harmonics. 0 = neighbour-only diffusion; >0 adds harmonic resonators that vibrate when the fundamental rings.",
-        (ModuleType::Kinetics, 0, 3) => "Hooke · DAMPING — friction on the spring system. Low = oscillates forever; high = quick settling.",
-        (ModuleType::Kinetics, 0, 4) => "Hooke · MIX — wet/dry of the spring-coupled vs raw spectrum.",
+        (ModuleType::Kinetics, 0, 0) => "Hooke · Stiffness — spring constant. Higher = stiffer springs pulling adjacent bins toward each other; lower = looser coupling.",
+        (ModuleType::Kinetics, 0, 1) => "Hooke · Mass — per-bin mass of the spring system. Heavier bins respond more slowly and ring longer.",
+        (ModuleType::Kinetics, 0, 2) => "Hooke · Harmonic Reach — sympathetic-spring radius in harmonics. 0 = neighbour-only diffusion; >0 adds harmonic resonators that vibrate when the fundamental rings.",
+        (ModuleType::Kinetics, 0, 3) => "Hooke · Damping — friction on the spring system. Low = oscillates forever; high = quick settling.",
+        (ModuleType::Kinetics, 0, 4) => "Hooke · Mix — wet/dry of the spring-coupled vs raw spectrum.",
         // 1=GravityWell  curves: STRENGTH(0), MASS(1), REACH(2), DAMPING(3), MIX(4)  SC option
-        (ModuleType::Kinetics, 1, 0) => "Gravity Well · STRENGTH — Newtonian gravitational constant. Higher = bins fall toward the well harder. Well centre source picked in the popup (Static / Sidechain / MIDI).",
-        (ModuleType::Kinetics, 1, 1) => "Gravity Well · MASS — per-bin mass. Heavier bins resist being pulled; lighter ones snap into the well faster.",
-        (ModuleType::Kinetics, 1, 2) => "Gravity Well · REACH — well width in bins. Wide wells pull a chord into a single tone; narrow wells pick a single peak.",
-        (ModuleType::Kinetics, 1, 3) => "Gravity Well · DAMPING — friction on infall. Low = bins overshoot and oscillate; high = bins settle into the well.",
-        (ModuleType::Kinetics, 1, 4) => "Gravity Well · MIX — wet/dry between the gravitationally-bent spectrum and the original.",
+        (ModuleType::Kinetics, 1, 0) => "Gravity Well · Pull Strength — Newtonian gravitational constant. Higher = bins fall toward the well harder. Well centre source picked in the popup (Static / Sidechain / MIDI).",
+        (ModuleType::Kinetics, 1, 1) => "Gravity Well · Mass — per-bin mass. Heavier bins resist being pulled; lighter ones snap into the well faster.",
+        (ModuleType::Kinetics, 1, 2) => "Gravity Well · Well Width — well width in bins. Wide wells pull a chord into a single tone; narrow wells pick a single peak.",
+        (ModuleType::Kinetics, 1, 3) => "Gravity Well · Damping — friction on infall. Low = bins overshoot and oscillate; high = bins settle into the well.",
+        (ModuleType::Kinetics, 1, 4) => "Gravity Well · Mix — wet/dry between the gravitationally-bent spectrum and the original.",
         // 2=InertialMass  curves: MASS(1), MIX(4) — writes physics.mass; sidechain steers (with mass-source popup)
-        (ModuleType::Kinetics, 2, 1) => "Inertial Mass · MASS — per-bin mass written to BinPhysics for downstream Kinetics slots. Mass source picked in the popup (Static curve / Sidechain rate).",
-        (ModuleType::Kinetics, 2, 4) => "Inertial Mass · MIX — wet/dry. This mode primarily writes mass into BinPhysics; MIX scales that contribution.",
+        (ModuleType::Kinetics, 2, 1) => "Inertial Mass · Mass — per-bin mass written to BinPhysics for downstream Kinetics slots. Mass source picked in the popup (Static curve / Sidechain rate).",
+        (ModuleType::Kinetics, 2, 4) => "Inertial Mass · Mix — wet/dry. This mode primarily writes mass into BinPhysics; MIX scales that contribution.",
         // 3=OrbitalPhase  curves: STRENGTH(0), MIX(4)
-        (ModuleType::Kinetics, 3, 0) => "Orbital Phase · STRENGTH — per-hop alpha rotation magnitude on satellite bins around detected spectral peaks (planets). Satellites rotate opposite to planets.",
-        (ModuleType::Kinetics, 3, 4) => "Orbital Phase · MIX — wet/dry of the orbital-rotated vs original phase.",
+        (ModuleType::Kinetics, 3, 0) => "Orbital Phase · Rotation — per-hop alpha rotation magnitude on satellite bins around detected spectral peaks (planets). Satellites rotate opposite to planets.",
+        (ModuleType::Kinetics, 3, 4) => "Orbital Phase · Mix — wet/dry of the orbital-rotated vs original phase.",
         // 4=Ferromagnetism  curves: STRENGTH(0), REACH(2), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 4, 0) => "Ferromagnetism · STRENGTH — alignment force pulling neighbour bin phases toward the nearest spectral peak's phase.",
-        (ModuleType::Kinetics, 4, 2) => "Ferromagnetism · REACH — alignment-window radius around each peak. Wider = more bins phase-lock to the peak.",
-        (ModuleType::Kinetics, 4, 3) => "Ferromagnetism · DAMPING — phase resistance. Low = neighbours snap; high = neighbours drift slowly.",
-        (ModuleType::Kinetics, 4, 4) => "Ferromagnetism · MIX — wet/dry of aligned vs raw phase.",
+        (ModuleType::Kinetics, 4, 0) => "Ferromagnetism · Align Strength — alignment force pulling neighbour bin phases toward the nearest spectral peak's phase.",
+        (ModuleType::Kinetics, 4, 2) => "Ferromagnetism · Width — alignment-window radius around each peak. Wider = more bins phase-lock to the peak.",
+        (ModuleType::Kinetics, 4, 3) => "Ferromagnetism · Damping — phase resistance. Low = neighbours snap; high = neighbours drift slowly.",
+        (ModuleType::Kinetics, 4, 4) => "Ferromagnetism · Mix — wet/dry of aligned vs raw phase.",
         // 5=ThermalExpansion  curves: STRENGTH(0), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 5, 0) => "Thermal Expansion · STRENGTH — heat-input rate from signal energy. Loud bins heat up faster.",
-        (ModuleType::Kinetics, 5, 3) => "Thermal Expansion · DAMPING — cooling rate. Low = heat lingers and bins stay detuned; high = quick cool-down.",
-        (ModuleType::Kinetics, 5, 4) => "Thermal Expansion · MIX — wet/dry of the heat-driven detune vs original.",
+        (ModuleType::Kinetics, 5, 0) => "Thermal Expansion · Heating — heat-input rate from signal energy. Loud bins heat up faster.",
+        (ModuleType::Kinetics, 5, 3) => "Thermal Expansion · Cooling — cooling rate. Low = heat lingers and bins stay detuned; high = quick cool-down.",
+        (ModuleType::Kinetics, 5, 4) => "Thermal Expansion · Mix — wet/dry of the heat-driven detune vs original.",
         // 6=TuningFork  curves: STRENGTH(0), REACH(2), MIX(4)
-        (ModuleType::Kinetics, 6, 0) => "Tuning Fork · STRENGTH — peak-detection threshold and sympathetic-modulation depth on bins near the fork.",
-        (ModuleType::Kinetics, 6, 2) => "Tuning Fork · REACH — radius around the fork peak that picks up sympathetic resonance.",
-        (ModuleType::Kinetics, 6, 4) => "Tuning Fork · MIX — wet/dry of the resonance-driven vs original.",
+        (ModuleType::Kinetics, 6, 0) => "Tuning Fork · Resonance — peak-detection threshold and sympathetic-modulation depth on bins near the fork.",
+        (ModuleType::Kinetics, 6, 2) => "Tuning Fork · Width — radius around the fork peak that picks up sympathetic resonance.",
+        (ModuleType::Kinetics, 6, 4) => "Tuning Fork · Mix — wet/dry of the resonance-driven vs original.",
         // 7=Diamagnet  curves: STRENGTH(0), REACH(2), DAMPING(3), MIX(4)
-        (ModuleType::Kinetics, 7, 0) => "Diamagnet · STRENGTH — carving depth at expelled-energy bins. Energy is conserved by redistributing 1/d into neighbours.",
-        (ModuleType::Kinetics, 7, 2) => "Diamagnet · REACH — redistribution radius. Wider = energy spreads into more neighbour bins.",
-        (ModuleType::Kinetics, 7, 3) => "Diamagnet · DAMPING — friction on the carving/redistribution dynamics.",
-        (ModuleType::Kinetics, 7, 4) => "Diamagnet · MIX — wet/dry of the diamagnetic vs original spectrum.",
+        (ModuleType::Kinetics, 7, 0) => "Diamagnet · Carve Depth — carving depth at expelled-energy bins. Energy is conserved by redistributing 1/d into neighbours.",
+        (ModuleType::Kinetics, 7, 2) => "Diamagnet · Reach — redistribution radius. Wider = energy spreads into more neighbour bins.",
+        (ModuleType::Kinetics, 7, 4) => "Diamagnet · Mix — wet/dry of the diamagnetic vs original spectrum.",
 
         // ── Harmony (SC: only when Chordification's Pitch source is Sidechain notes) ──
         // 0=Chordification  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 5=MIX]
-        (ModuleType::Harmony, 0, 0) => "Chordification · AMOUNT — pull strength toward the chord (set by Pitch source in the mode popup). 0 = no snap, 1 = full pitch-class quantize.",
-        (ModuleType::Harmony, 0, 1) => "Chordification · THRESHOLD — minimum level for a bin (By bin) or a note (By note) to be moved. Higher = only louder material is snapped.",
-        (ModuleType::Harmony, 0, 3) => "Chordification · SPREAD — snap radius around each in-chord pitch class. Tight = aggressive; wide = subtle harmonization.",
-        (ModuleType::Harmony, 0, 5) => "Chordification · MIX — wet/dry of chordified spectrum vs original.",
+        (ModuleType::Harmony, 0, 0) => "Chordification · Pull Strength — pull strength toward the chord (set by Pitch source in the mode popup). 0 = no snap, 1 = full pitch-class quantize.",
+        (ModuleType::Harmony, 0, 1) => "Chordification · Threshold — minimum level for a bin (By bin) or a note (By note) to be moved. Higher = only louder material is snapped.",
+        (ModuleType::Harmony, 0, 3) => "Chordification · Snap Depth — how far toward the chord tone a bin or note moves, multiplied with Pull Strength. 100% with Pull Strength 100% lands on the chord tone.",
+        (ModuleType::Harmony, 0, 5) => "Chordification · Mix — wet/dry of chordified spectrum vs original.",
         // 1=Undertone  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 4=COEFFICIENT, 5=MIX]
-        (ModuleType::Harmony, 1, 0) => "Undertone · AMOUNT — depth of generated sub-octave partials below detected peaks.",
-        (ModuleType::Harmony, 1, 1) => "Undertone · THRESHOLD — peak detection level for which bins seed sub-partials.",
-        (ModuleType::Harmony, 1, 3) => "Undertone · SPREAD — sub-partial decay rate. Slow decay gives a fatter, more sustained sub-octave.",
-        (ModuleType::Harmony, 1, 4) => "Undertone · COEFFICIENT — selects hum frequency weighting (off / 50 / 60 / 120 Hz) blended with the sub-octave generation.",
-        (ModuleType::Harmony, 1, 5) => "Undertone · MIX — wet/dry of sub-rich vs original.",
+        (ModuleType::Harmony, 1, 0) => "Undertone · Sub Level — depth of generated sub-octave partials below detected peaks.",
+        (ModuleType::Harmony, 1, 1) => "Undertone · Threshold — peak detection level for which bins seed sub-partials.",
+        (ModuleType::Harmony, 1, 3) => "Undertone · Sub Decay — sub-partial decay rate. Slow decay gives a fatter, more sustained sub-octave.",
+        (ModuleType::Harmony, 1, 4) => "Undertone · Hum Freq — selects hum frequency weighting (off / 50 / 60 / 120 Hz) blended with the sub-octave generation.",
+        (ModuleType::Harmony, 1, 5) => "Undertone · Mix — wet/dry of sub-rich vs original.",
         // 2=Companding  active = [0=AMOUNT, 4=COEFFICIENT, 5=MIX]
-        (ModuleType::Harmony, 2, 0) => "Companding · AMOUNT — per-bin gate strength on harmonic-overtone bins relative to fundamentals (uses ctx.harmonic_groups).",
-        (ModuleType::Harmony, 2, 4) => "Companding · COEFFICIENT — attenuation depth applied to overtones. 0 = leave overtones alone; 1 = silence them.",
-        (ModuleType::Harmony, 2, 5) => "Companding · MIX — wet/dry.",
+        (ModuleType::Harmony, 2, 0) => "Companding · Depth — per-bin gate strength on harmonic-overtone bins relative to fundamentals (uses ctx.harmonic_groups).",
+        (ModuleType::Harmony, 2, 4) => "Companding · Overtone Cut — attenuation depth applied to overtones. 0 = leave overtones alone; 1 = silence them.",
+        (ModuleType::Harmony, 2, 5) => "Companding · Mix — wet/dry.",
         // 3=FormantRotation  active = [0=AMOUNT, 4=COEFFICIENT, 5=MIX]
-        (ModuleType::Harmony, 3, 0) => "Formant Rotation · AMOUNT — overall depth of harmonic shift while preserving the spectral envelope (formants).",
-        (ModuleType::Harmony, 3, 4) => "Formant Rotation · COEFFICIENT — harmonic-shift ratio between 0.5× and 2.0×. 1.0 = no shift.",
-        (ModuleType::Harmony, 3, 5) => "Formant Rotation · MIX — wet/dry.",
+        (ModuleType::Harmony, 3, 0) => "Formant Rotation · Depth — overall depth of harmonic shift while preserving the spectral envelope (formants).",
+        (ModuleType::Harmony, 3, 4) => "Formant Rotation · Shift Ratio — harmonic-shift ratio between 0.5× and 2.0×. 1.0 = no shift.",
+        (ModuleType::Harmony, 3, 5) => "Formant Rotation · Mix — wet/dry.",
         // 4=Lifter  active = [0=AMOUNT, 3=SPREAD, 4=COEFFICIENT, 5=MIX]
-        (ModuleType::Harmony, 4, 0) => "Lifter · AMOUNT — overall blend depth of cepstrum-shaped vs original.",
-        (ModuleType::Harmony, 4, 3) => "Lifter · SPREAD — low-quefrency window scaling (the envelope/formant region of the cepstrum).",
-        (ModuleType::Harmony, 4, 4) => "Lifter · COEFFICIENT — high-quefrency window scaling (the pitch region of the cepstrum). Independent envelope/pitch shaping.",
-        (ModuleType::Harmony, 4, 5) => "Lifter · MIX — wet/dry.",
+        (ModuleType::Harmony, 4, 0) => "Lifter · Depth — overall blend depth of cepstrum-shaped vs original.",
+        (ModuleType::Harmony, 4, 3) => "Lifter · Envelope Gain — low-quefrency window scaling (the envelope/formant region of the cepstrum).",
+        (ModuleType::Harmony, 4, 4) => "Lifter · Pitch Gain — high-quefrency window scaling (the pitch region of the cepstrum). Independent envelope/pitch shaping.",
+        (ModuleType::Harmony, 4, 5) => "Lifter · Mix — wet/dry.",
         // 5=Inharmonic  active = [0=AMOUNT, 1=THRESHOLD, 4=COEFFICIENT, 5=MIX]
-        (ModuleType::Harmony, 5, 0) => "Inharmonic · AMOUNT — strength of partial detuning toward the chosen frequency grid.",
-        (ModuleType::Harmony, 5, 1) => "Inharmonic · THRESHOLD — partial-detection floor.",
-        (ModuleType::Harmony, 5, 4) => "Inharmonic · COEFFICIENT — selects the inharmonicity model (Stiffness / Bessel / Prime) and its strength parameter.",
-        (ModuleType::Harmony, 5, 5) => "Inharmonic · MIX — wet/dry.",
+        (ModuleType::Harmony, 5, 0) => "Inharmonic · Depth — strength of partial detuning toward the chosen frequency grid.",
+        (ModuleType::Harmony, 5, 1) => "Inharmonic · Threshold — partial-detection floor.",
+        (ModuleType::Harmony, 5, 4) => "Inharmonic · Inharmonicity — selects the inharmonicity model (Stiffness / Bessel / Prime) and its strength parameter.",
+        (ModuleType::Harmony, 5, 5) => "Inharmonic · Mix — wet/dry.",
         // 6=HarmonicGenerator  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 4=COEFFICIENT, 5=MIX]
-        (ModuleType::Harmony, 6, 0) => "Harmonic Generator · AMOUNT — per-partial amplitude scaling on synthesised harmonics.",
-        (ModuleType::Harmony, 6, 1) => "Harmonic Generator · THRESHOLD — fundamental-detection magnitude floor.",
-        (ModuleType::Harmony, 6, 3) => "Harmonic Generator · SPREAD — partial decay; controls how loud each subsequent harmonic is relative to the fundamental.",
-        (ModuleType::Harmony, 6, 4) => "Harmonic Generator · COEFFICIENT — number of harmonics to synthesise.",
-        (ModuleType::Harmony, 6, 5) => "Harmonic Generator · MIX — wet/dry of synthesised harmonics added to the spectrum.",
+        (ModuleType::Harmony, 6, 0) => "Harmonic Generator · Harmonic Level — per-partial amplitude scaling on synthesised harmonics.",
+        (ModuleType::Harmony, 6, 1) => "Harmonic Generator · Threshold — fundamental-detection magnitude floor.",
+        (ModuleType::Harmony, 6, 3) => "Harmonic Generator · Harmonic Decay — partial decay; controls how loud each subsequent harmonic is relative to the fundamental.",
+        (ModuleType::Harmony, 6, 4) => "Harmonic Generator · Harmonic Count — number of harmonics to synthesise.",
+        (ModuleType::Harmony, 6, 5) => "Harmonic Generator · Mix — wet/dry of synthesised harmonics added to the spectrum.",
         // 7=Shuffler  active = [0=AMOUNT, 1=THRESHOLD, 3=SPREAD, 5=MIX]
-        (ModuleType::Harmony, 7, 0) => "Shuffler · AMOUNT — fraction of bins randomly swapped per hop.",
-        (ModuleType::Harmony, 7, 1) => "Shuffler · THRESHOLD — gate. Quiet bins pass through; only loud bins are swap candidates.",
-        (ModuleType::Harmony, 7, 3) => "Shuffler · SPREAD — maximum swap reach. Small = neighbour swaps (chorus-like); large = wholesale spectral scramble.",
-        (ModuleType::Harmony, 7, 5) => "Shuffler · MIX — wet/dry of shuffled vs original.",
+        (ModuleType::Harmony, 7, 0) => "Shuffler · Swap Chance — fraction of bins randomly swapped per hop.",
+        (ModuleType::Harmony, 7, 1) => "Shuffler · Threshold — gate. Quiet bins pass through; only loud bins are swap candidates.",
+        (ModuleType::Harmony, 7, 3) => "Shuffler · Swap Reach — maximum swap reach. Small = neighbour swaps (chorus-like); large = wholesale spectral scramble.",
+        (ModuleType::Harmony, 7, 5) => "Shuffler · Mix — wet/dry of shuffled vs original.",
 
         // ── Life (SC: no) ──
         // 0=Viscosity  active = [0=AMOUNT, 4=MIX]
-        (ModuleType::Life, 0, 0) => "Viscosity · AMOUNT — diffusion coefficient. Higher = more spectral smoothing (energy bleeds across adjacent bins like fluid resistance).",
-        (ModuleType::Life, 0, 4) => "Viscosity · MIX — wet/dry.",
+        (ModuleType::Life, 0, 0) => "Viscosity · Diffusion — diffusion coefficient. Higher = more spectral smoothing (energy bleeds across adjacent bins like fluid resistance).",
+        (ModuleType::Life, 0, 4) => "Viscosity · Mix — wet/dry.",
         // 1=SurfaceTension  active = [0=AMOUNT, 1=THRESHOLD, 3=REACH, 4=MIX]
-        (ModuleType::Life, 1, 0) => "Surface Tension · AMOUNT — coalescence strength. Higher = stronger peaks pull energy from weaker neighbours within reach.",
-        (ModuleType::Life, 1, 1) => "Surface Tension · THRESHOLD — peak detection floor. Only bins above this can pull from neighbours.",
-        (ModuleType::Life, 1, 3) => "Surface Tension · REACH — pull radius in bins. Larger = peaks consume more of the surrounding spectrum.",
-        (ModuleType::Life, 1, 4) => "Surface Tension · MIX — wet/dry.",
+        (ModuleType::Life, 1, 0) => "Surface Tension · Pull Strength — coalescence strength. Higher = stronger peaks pull energy from weaker neighbours within reach.",
+        (ModuleType::Life, 1, 1) => "Surface Tension · Threshold — peak detection floor. Only bins above this can pull from neighbours.",
+        (ModuleType::Life, 1, 3) => "Surface Tension · Reach — pull radius in bins. Larger = peaks consume more of the surrounding spectrum.",
+        (ModuleType::Life, 1, 4) => "Surface Tension · Mix — wet/dry.",
         // 2=Crystallization  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 4=MIX]
-        (ModuleType::Life, 2, 0) => "Crystallization · AMOUNT — phase-lock growth rate. Sustained tonal bins accumulate a crystallization envelope; AMOUNT scales how fast it builds.",
-        (ModuleType::Life, 2, 1) => "Crystallization · THRESHOLD — magnitude floor for which bins crystallize.",
-        (ModuleType::Life, 2, 2) => "Crystallization · SPEED — LP decay rate of the crystallization envelope. Low = crystals persist; high = they melt quickly.",
-        (ModuleType::Life, 2, 4) => "Crystallization · MIX — wet/dry of crystallized vs original phase.",
+        (ModuleType::Life, 2, 0) => "Crystallization · Growth Rate — phase-lock growth rate. Sustained tonal bins accumulate a crystallization envelope; AMOUNT scales how fast it builds.",
+        (ModuleType::Life, 2, 1) => "Crystallization · Threshold — magnitude floor for which bins crystallize.",
+        (ModuleType::Life, 2, 2) => "Crystallization · Melt Rate — LP decay rate of the crystallization envelope. Low = crystals persist; high = they melt quickly.",
+        (ModuleType::Life, 2, 4) => "Crystallization · Mix — wet/dry of crystallized vs original phase.",
         // 3=Archimedes  active = [0=AMOUNT, 1=THRESHOLD, 4=MIX]
-        (ModuleType::Life, 3, 0) => "Archimedes · AMOUNT — global ducking strength. When total spectral magnitude exceeds capacity, all bins are scaled down by AMOUNT × overflow.",
-        (ModuleType::Life, 3, 1) => "Archimedes · THRESHOLD — capacity ceiling. Total-magnitude exceeding this triggers proportional ducking.",
-        (ModuleType::Life, 3, 4) => "Archimedes · MIX — wet/dry of ducked vs raw.",
+        (ModuleType::Life, 3, 0) => "Archimedes · Duck Depth — global ducking strength. When total spectral magnitude exceeds capacity, all bins are scaled down by AMOUNT × overflow.",
+        (ModuleType::Life, 3, 1) => "Archimedes · Capacity — capacity ceiling. Total-magnitude exceeding this triggers proportional ducking.",
+        (ModuleType::Life, 3, 4) => "Archimedes · Mix — wet/dry of ducked vs raw.",
         // 4=NonNewtonian  active = [0=AMOUNT, 1=THRESHOLD, 4=MIX]
-        (ModuleType::Life, 4, 0) => "Non-Newtonian · AMOUNT — rate-limit aggression. Higher = fast-changing magnitudes are clamped harder; slow signals always pass.",
-        (ModuleType::Life, 4, 1) => "Non-Newtonian · THRESHOLD — velocity threshold above which the oobleck solidifies.",
-        (ModuleType::Life, 4, 4) => "Non-Newtonian · MIX — wet/dry.",
+        (ModuleType::Life, 4, 0) => "Non-Newtonian · Limit Depth — rate-limit aggression. Higher = fast-changing magnitudes are clamped harder; slow signals always pass.",
+        (ModuleType::Life, 4, 1) => "Non-Newtonian · Rate Limit — velocity threshold above which the oobleck solidifies.",
+        (ModuleType::Life, 4, 4) => "Non-Newtonian · Mix — wet/dry.",
         // 5=Stiction  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 4=MIX]
-        (ModuleType::Life, 5, 0) => "Stiction · AMOUNT — friction strength. Higher = static friction more aggressively holds slow-moving bins.",
-        (ModuleType::Life, 5, 1) => "Stiction · THRESHOLD — velocity threshold separating static (held) and kinetic (free) regimes.",
-        (ModuleType::Life, 5, 2) => "Stiction · SPEED — decay rate for held-static bins. Slow speeds let bins ring out; fast pulls them to silence.",
-        (ModuleType::Life, 5, 4) => "Stiction · MIX — wet/dry.",
+        (ModuleType::Life, 5, 0) => "Stiction · Friction — friction strength. Higher = static friction more aggressively holds slow-moving bins.",
+        (ModuleType::Life, 5, 1) => "Stiction · Slip Point — velocity threshold separating static (held) and kinetic (free) regimes.",
+        (ModuleType::Life, 5, 2) => "Stiction · Decay — decay rate for held-static bins. Slow speeds let bins ring out; fast pulls them to silence.",
+        (ModuleType::Life, 5, 4) => "Stiction · Mix — wet/dry.",
         // 6=Yield  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 4=MIX]
-        (ModuleType::Life, 6, 0) => "Yield · AMOUNT — tear strength. Bins exceeding threshold get phase scrambled and magnitude clamped — louder content tears more violently.",
-        (ModuleType::Life, 6, 1) => "Yield · THRESHOLD — tear-point magnitude. Above this, the fabric rips.",
-        (ModuleType::Life, 6, 2) => "Yield · SPEED — heal rate. Torn bins gradually restore over this time.",
-        (ModuleType::Life, 6, 4) => "Yield · MIX — wet/dry.",
+        (ModuleType::Life, 6, 0) => "Yield · Tear Depth — tear strength. Bins exceeding threshold get phase scrambled and magnitude clamped — louder content tears more violently.",
+        (ModuleType::Life, 6, 1) => "Yield · Tear Point — tear-point magnitude. Above this, the fabric rips.",
+        (ModuleType::Life, 6, 2) => "Yield · Heal Rate — heal rate. Torn bins gradually restore over this time.",
+        (ModuleType::Life, 6, 4) => "Yield · Mix — wet/dry.",
         // 7=Capillary  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 3=REACH, 4=MIX]
-        (ModuleType::Life, 7, 0) => "Capillary · AMOUNT — wicking strength. Energy drains upward through the spectrum from source bins to harmonic destinations.",
-        (ModuleType::Life, 7, 1) => "Capillary · THRESHOLD — wicking gate. Bins below this don't act as donors.",
-        (ModuleType::Life, 7, 2) => "Capillary · SPEED — wicking rate. Sets how fast donors drain into receivers.",
-        (ModuleType::Life, 7, 3) => "Capillary · REACH — number of harmonic destinations above each source bin.",
-        (ModuleType::Life, 7, 4) => "Capillary · MIX — wet/dry.",
+        (ModuleType::Life, 7, 0) => "Capillary · Wick Strength — wicking strength. Energy drains upward through the spectrum from source bins to harmonic destinations.",
+        (ModuleType::Life, 7, 1) => "Capillary · Threshold — wicking gate. Bins below this don't act as donors.",
+        (ModuleType::Life, 7, 2) => "Capillary · Wick Rate — wicking rate. Sets how fast donors drain into receivers.",
+        (ModuleType::Life, 7, 3) => "Capillary · Harmonic Count — number of harmonic destinations above each source bin.",
+        (ModuleType::Life, 7, 4) => "Capillary · Mix — wet/dry.",
         // 8=Sandpaper  active = [0=AMOUNT, 1=THRESHOLD, 3=REACH, 4=MIX]
-        (ModuleType::Life, 8, 0) => "Sandpaper · AMOUNT — phase-friction intensity. Sparks of granular noise emit upward when bins rub against each other.",
-        (ModuleType::Life, 8, 1) => "Sandpaper · THRESHOLD — friction floor. Quiet bins don't generate sparks.",
-        (ModuleType::Life, 8, 3) => "Sandpaper · REACH — spark spread radius into upper bins.",
-        (ModuleType::Life, 8, 4) => "Sandpaper · MIX — wet/dry.",
+        (ModuleType::Life, 8, 0) => "Sandpaper · Grit — phase-friction intensity. Sparks of granular noise emit upward when bins rub against each other.",
+        (ModuleType::Life, 8, 1) => "Sandpaper · Threshold — friction floor. Quiet bins don't generate sparks.",
+        (ModuleType::Life, 8, 3) => "Sandpaper · Spark Reach — spark spread radius into upper bins.",
+        (ModuleType::Life, 8, 4) => "Sandpaper · Mix — wet/dry.",
         // 9=Brownian  active = [0=AMOUNT, 4=MIX]
-        (ModuleType::Life, 9, 0) => "Brownian · AMOUNT — temperature scaling on the per-bin random-walk. Hotter = wilder magnitude jitter.",
-        (ModuleType::Life, 9, 4) => "Brownian · MIX — wet/dry.",
+        (ModuleType::Life, 9, 0) => "Brownian · Temperature — temperature scaling on the per-bin random-walk. Hotter = wilder magnitude jitter.",
+        (ModuleType::Life, 9, 4) => "Brownian · Mix — wet/dry.",
 
-        // ── Circuit (SC: no) ──
-        // CircuitMode order from popup: Crossover(0), SpectralSchmitt(1), BbdBins(2), Vactrol(3),
-        //                               TransformerSaturation(4), PowerSag(5), ComponentDrift(6),
-        //                               PcbCrosstalk(7), SlewDistortion(8), BiasFuzz(9)
-        // Most modes use AMOUNT(0), THRESH(1), SPREAD(2), RELEASE(3), MIX(4) selectively.
-        (ModuleType::Circuit, 0, 0) => "Crossover Distortion · AMOUNT — diode deadzone strength. Higher = wider silenced region around zero, more sputtering on tails.",
-        (ModuleType::Circuit, 0, 1) => "Crossover Distortion · THRESH — diode threshold (deadzone width). Bins below this are silenced, bins above re-emerge smoothly.",
-        (ModuleType::Circuit, 0, 3) => "Crossover Distortion · RELEASE — re-emergence smoothing time when bins cross out of the deadzone.",
-        (ModuleType::Circuit, 0, 4) => "Crossover Distortion · MIX — wet/dry.",
-        (ModuleType::Circuit, 1, 0) => "Spectral Schmitt · AMOUNT — latch attenuation depth on bins below the lower trip point.",
-        (ModuleType::Circuit, 1, 1) => "Spectral Schmitt · THRESH — upper trip point. Bins above latch on; the lower trip sits below this with hysteresis.",
-        (ModuleType::Circuit, 1, 3) => "Spectral Schmitt · RELEASE — latch decay time when a bin drops below the lower trip.",
-        (ModuleType::Circuit, 1, 4) => "Spectral Schmitt · MIX — wet/dry.",
-        (ModuleType::Circuit, 2, 0) => "BBD Bins · AMOUNT — bucket-brigade depth (how aggressively each stage's LP smooths the magnitude).",
-        (ModuleType::Circuit, 2, 4) => "BBD Bins · MIX — wet/dry of the 4-stage delayed/dithered output vs original.",
-        (ModuleType::Circuit, 3, 0) => "Vactrol · AMOUNT — soft-saturation drive applied via the cascaded fast/slow opto-coupler caps. Reads BinPhysics flux.",
-        (ModuleType::Circuit, 3, 3) => "Vactrol · RELEASE — slow-cap time constant. Longer = more pronounced opto-coupler ringing on transient releases.",
-        (ModuleType::Circuit, 3, 4) => "Vactrol · MIX — wet/dry.",
-        (ModuleType::Circuit, 4, 0) => "Transformer Saturation · AMOUNT — tanh saturation drive (heavy CPU mode).",
-        (ModuleType::Circuit, 4, 1) => "Transformer Saturation · THRESH — saturation knee threshold.",
-        (ModuleType::Circuit, 4, 2) => "Transformer Saturation · SPREAD — flux leak strength to neighbour bins (analogue-style flux coupling).",
-        (ModuleType::Circuit, 4, 3) => "Transformer Saturation · RELEASE — magnitude one-pole time constant for the saturation envelope.",
-        (ModuleType::Circuit, 4, 4) => "Transformer Saturation · MIX — wet/dry.",
-        (ModuleType::Circuit, 5, 0) => "Power Sag · AMOUNT — sag depth. Loud sustained bins drive a sag envelope that pulls all bins down proportionally.",
-        (ModuleType::Circuit, 5, 1) => "Power Sag · THRESH — energy threshold above which sag accumulates; reads BinPhysics temperature.",
-        (ModuleType::Circuit, 5, 3) => "Power Sag · RELEASE — recovery time after the load lifts.",
-        (ModuleType::Circuit, 5, 4) => "Power Sag · MIX — wet/dry.",
-        (ModuleType::Circuit, 6, 0) => "Component Drift · AMOUNT — LFSR-driven random per-bin gain wander depth. Reads/writes BinPhysics temperature.",
-        (ModuleType::Circuit, 6, 1) => "Component Drift · THRESH — heat threshold above which bins drift further (hot bins drift more).",
-        (ModuleType::Circuit, 6, 3) => "Component Drift · RELEASE — drift smoothing time. Faster = noisier wobble; slower = oceanic detune.",
-        (ModuleType::Circuit, 6, 4) => "Component Drift · MIX — wet/dry.",
-        (ModuleType::Circuit, 7, 0) => "PCB Crosstalk · AMOUNT — leak strength via a 3-tap symmetric stencil into adjacent bins (analogue trace-coupling analogue).",
-        (ModuleType::Circuit, 7, 2) => "PCB Crosstalk · SPREAD — stencil width / asymmetry between left/right neighbour leak amounts.",
-        (ModuleType::Circuit, 7, 4) => "PCB Crosstalk · MIX — wet/dry.",
-        (ModuleType::Circuit, 8, 0) => "Slew Distortion · AMOUNT — rate-limit aggression. Slowed transients spit excess slew energy out as phase scramble.",
-        (ModuleType::Circuit, 8, 1) => "Slew Distortion · THRESH — slew rate ceiling (any rate above this gets clipped + scrambled).",
-        (ModuleType::Circuit, 8, 4) => "Slew Distortion · MIX — wet/dry.",
-        (ModuleType::Circuit, 9, 0) => "Bias Fuzz · AMOUNT — clip amount against the asymmetric top-rail.",
-        (ModuleType::Circuit, 9, 1) => "Bias Fuzz · THRESH — top-rail gain. Reads/writes BinPhysics bias.",
-        (ModuleType::Circuit, 9, 2) => "Bias Fuzz · SPREAD — bias-leak between adjacent bins.",
-        (ModuleType::Circuit, 9, 3) => "Bias Fuzz · RELEASE — bias envelope time constant. Slow = sustained DC offset character; fast = jittery.",
-        (ModuleType::Circuit, 9, 4) => "Bias Fuzz · MIX — wet/dry.",
-
+        // ── Circuit (SC: no) ── modes in CircuitMode order: BbdBins(0), SpectralSchmitt(1),
+        // CrossoverDistortion(2), Vactrol(3), TransformerSaturation(4), PowerSag(5),
+        // ComponentDrift(6), PcbCrosstalk(7), SlewDistortion(8), BiasFuzz(9). Checked against the
+        // kernels 2026-12-27 (the earlier table had modes 0 and 2 swapped).
+        (ModuleType::Circuit, 0, 0) => "BBD Bins · Delay Depth — level of the 4-stage bucket-brigade (delayed, smoothed) magnitude in the output.",
+        (ModuleType::Circuit, 0, 1) => "BBD Bins · Dither — chip-noise dither added at each stage. Small by design; higher = grainier.",
+        (ModuleType::Circuit, 0, 3) => "BBD Bins · Stage Speed — how fast each stage follows the one before. Low = longer, smoother delay; high = tighter.",
+        (ModuleType::Circuit, 0, 4) => "BBD Bins · Mix — wet/dry.",
+        (ModuleType::Circuit, 1, 0) => "Spectral Schmitt · Latch Depth — how much bins are turned down while unlatched (below the trip points).",
+        (ModuleType::Circuit, 1, 1) => "Spectral Schmitt · Threshold — upper trip point. A bin latches on above it and stays on until it falls below the lower point.",
+        (ModuleType::Circuit, 1, 3) => "Spectral Schmitt · Hysteresis — gap between the upper and lower trip points. Wider = bins stay latched longer.",
+        (ModuleType::Circuit, 1, 4) => "Spectral Schmitt · Mix — wet/dry.",
+        (ModuleType::Circuit, 2, 0) => "Crossover Distortion · Deadzone — width of the silenced region around zero. Quiet bins drop out; louder ones re-emerge smoothly.",
+        (ModuleType::Circuit, 2, 4) => "Crossover Distortion · Mix — wet/dry.",
+        (ModuleType::Circuit, 3, 0) => "Vactrol · Drive — soft-saturating gain through the fast/slow opto-coupler caps.",
+        (ModuleType::Circuit, 3, 3) => "Vactrol · Release — slow-cap time scale. Longer = more opto-style lag on releases.",
+        (ModuleType::Circuit, 3, 4) => "Vactrol · Mix — wet/dry.",
+        (ModuleType::Circuit, 4, 0) => "Transformer Saturation · Drive — tanh saturation drive (heavy CPU mode).",
+        (ModuleType::Circuit, 4, 1) => "Transformer Saturation · Knee — level where saturation sets in.",
+        (ModuleType::Circuit, 4, 2) => "Transformer Saturation · Flux Leak — how much each bin's flux leaks into its neighbours.",
+        (ModuleType::Circuit, 4, 3) => "Transformer Saturation · Smoothing — time constant of the magnitude smoother feeding the saturator.",
+        (ModuleType::Circuit, 4, 4) => "Transformer Saturation · Mix — wet/dry.",
+        (ModuleType::Circuit, 5, 0) => "Power Sag · Sag Depth — how far a heavy load pulls all bins down.",
+        (ModuleType::Circuit, 5, 1) => "Power Sag · Threshold — energy above which sag builds; hot bins (BinPhysics temperature) take more of it.",
+        (ModuleType::Circuit, 5, 3) => "Power Sag · Release — recovery time after the load lifts.",
+        (ModuleType::Circuit, 5, 4) => "Power Sag · Mix — wet/dry.",
+        (ModuleType::Circuit, 6, 0) => "Component Drift · Drift Depth — size of the random per-bin gain wander.",
+        (ModuleType::Circuit, 6, 1) => "Component Drift · Threshold — temperature gate; bins hotter than this drift further.",
+        (ModuleType::Circuit, 6, 3) => "Component Drift · Drift Time — how slowly the drift moves. Short = nervous wobble; long = slow detune.",
+        (ModuleType::Circuit, 6, 4) => "Component Drift · Mix — wet/dry.",
+        (ModuleType::Circuit, 7, 0) => "PCB Crosstalk · Depth — blend of the leaked (spread) magnitude over the raw one.",
+        (ModuleType::Circuit, 7, 2) => "PCB Crosstalk · Leak — how much each bin leaks into its neighbours through the 3-tap stencil.",
+        (ModuleType::Circuit, 7, 4) => "PCB Crosstalk · Mix — wet/dry.",
+        (ModuleType::Circuit, 8, 0) => "Slew Distortion · Limit Depth — how hard the rate limiter holds back fast magnitude changes.",
+        (ModuleType::Circuit, 8, 1) => "Slew Distortion · Rate Limit — largest magnitude change per hop that passes untouched.",
+        (ModuleType::Circuit, 8, 3) => "Slew Distortion · Scramble — how much the held-back excess scrambles the bin's phase.",
+        (ModuleType::Circuit, 8, 4) => "Slew Distortion · Mix — wet/dry.",
+        (ModuleType::Circuit, 9, 0) => "Bias Fuzz · Drive — clip drive against the asymmetric top rail.",
+        (ModuleType::Circuit, 9, 1) => "Bias Fuzz · Top Rail — level of the upper clipping rail.",
+        (ModuleType::Circuit, 9, 2) => "Bias Fuzz · Bias Bleed — how much bias leaks between neighbouring bins.",
+        (ModuleType::Circuit, 9, 3) => "Bias Fuzz · Release — bias envelope time constant. Slow = sustained offset character; fast = jittery.",
+        (ModuleType::Circuit, 9, 4) => "Bias Fuzz · Mix — wet/dry.",
         // ── Punch (SC: yes — both modes carve at sidechain peaks/troughs) ──
         // Punch curves: AMOUNT(0), WIDTH(1), FILL_MODE(2), AMP_FILL(3), HEAL(4), MIX(5)
-        (ModuleType::Punch, 0, 0) => "Punch · Direct · AMOUNT — notch depth at sidechain spectral peaks. Carves room for the sidechain's loudest frequencies in this signal.",
-        (ModuleType::Punch, 0, 1) => "Punch · Direct · WIDTH — notch width per peak in bins. Wider = deeper carved valley.",
-        (ModuleType::Punch, 0, 2) => "Punch · Direct · FILL_MODE — selects the fill kernel for neighbours: 0 = Gaussian, 1 = triangle, 2 = boxcar, etc.",
-        (ModuleType::Punch, 0, 3) => "Punch · Direct · AMP_FILL — boost depth applied to neighbours of carved bins. Compensates the carved energy by pushing it sideways.",
-        (ModuleType::Punch, 0, 4) => "Punch · Direct · HEAL — recovery time after the SC peak dissolves. Slow heal = ducking that lingers.",
-        (ModuleType::Punch, 0, 5) => "Punch · Direct · MIX — wet/dry of carved-and-filled vs original.",
-        (ModuleType::Punch, 1, 0) => "Punch · Inverse · AMOUNT — same carve mechanic as Direct, but at sidechain spectral troughs (carves where SC is quietest).",
-        (ModuleType::Punch, 1, 1) => "Punch · Inverse · WIDTH — notch width.",
-        (ModuleType::Punch, 1, 2) => "Punch · Inverse · FILL_MODE — fill kernel choice.",
-        (ModuleType::Punch, 1, 3) => "Punch · Inverse · AMP_FILL — neighbour boost depth.",
-        (ModuleType::Punch, 1, 4) => "Punch · Inverse · HEAL — recovery time.",
-        (ModuleType::Punch, 1, 5) => "Punch · Inverse · MIX — wet/dry.",
+        (ModuleType::Punch, 0, 0) => "Punch · Direct · Carve Depth — notch depth at sidechain spectral peaks. Carves room for the sidechain's loudest frequencies in this signal.",
+        (ModuleType::Punch, 0, 1) => "Punch · Direct · Width — notch width per peak in bins. Wider = deeper carved valley.",
+        (ModuleType::Punch, 0, 2) => "Punch · Direct · Fill Shape — selects the fill kernel for neighbours: 0 = Gaussian, 1 = triangle, 2 = boxcar, etc.",
+        (ModuleType::Punch, 0, 3) => "Punch · Direct · Fill Boost — boost depth applied to neighbours of carved bins. Compensates the carved energy by pushing it sideways.",
+        (ModuleType::Punch, 0, 4) => "Punch · Direct · Release — recovery time after the SC peak dissolves. Slow heal = ducking that lingers.",
+        (ModuleType::Punch, 0, 5) => "Punch · Direct · Mix — wet/dry of carved-and-filled vs original.",
+        (ModuleType::Punch, 1, 0) => "Punch · Inverse · Carve Depth — same carve mechanic as Direct, but at sidechain spectral troughs (carves where SC is quietest).",
+        (ModuleType::Punch, 1, 1) => "Punch · Inverse · Width — notch width.",
+        (ModuleType::Punch, 1, 2) => "Punch · Inverse · Fill Shape — fill kernel choice.",
+        (ModuleType::Punch, 1, 3) => "Punch · Inverse · Fill Boost — neighbour boost depth.",
+        (ModuleType::Punch, 1, 4) => "Punch · Inverse · Release — recovery time.",
+        (ModuleType::Punch, 1, 5) => "Punch · Inverse · Mix — wet/dry.",
 
         // ── Rhythm (SC: no — drives entirely from host transport / Sync 1/16) ──
         // Rhythm curves: AMOUNT(0), DIVISION(1), ATTACK_FADE(2), TARGET_PHASE(3), MIX(4)
-        (ModuleType::Rhythm, 0, 0) => "Euclidean · AMOUNT — pulse intensity. 0 = inaudible, 1 = full gating.",
-        (ModuleType::Rhythm, 0, 1) => "Euclidean · DIVISION — number of pulses (k) and steps (n). Maps the curve value to k/n via Bjorklund's algorithm for evenly-distributed pulses.",
-        (ModuleType::Rhythm, 0, 2) => "Euclidean · ATTACK_FADE — step-edge ramp time. Fast = clicky gating, slow = smooth tremolo-like pulses.",
-        (ModuleType::Rhythm, 0, 4) => "Euclidean · MIX — wet/dry.",
-        (ModuleType::Rhythm, 1, 0) => "Arpeggiator · AMOUNT — voice-gate depth. The 8-voice step sequencer gates spectral peaks per step.",
-        (ModuleType::Rhythm, 1, 1) => "Arpeggiator · DIVISION — sequencer step count. Higher = faster arpeggio.",
-        (ModuleType::Rhythm, 1, 2) => "Arpeggiator · ATTACK_FADE — gate ramp-up time per step.",
-        (ModuleType::Rhythm, 1, 4) => "Arpeggiator · MIX — wet/dry.",
-        (ModuleType::Rhythm, 2, 0) => "Phase Reset · AMOUNT — strength of the per-bin phase snap toward TARGET_PHASE at each step boundary.",
-        (ModuleType::Rhythm, 2, 1) => "Phase Reset · DIVISION — step count over the bar.",
-        (ModuleType::Rhythm, 2, 2) => "Phase Reset · ATTACK_FADE — edge window. Very small windows give tight, percussive snaps; wider windows smear the reset.",
-        (ModuleType::Rhythm, 2, 3) => "Phase Reset · TARGET_PHASE — phase target in [-π, +π]. 0 = align all bins to zero phase (maximum impulse-like transient).",
-        (ModuleType::Rhythm, 2, 4) => "Phase Reset · MIX — wet/dry.",
+        (ModuleType::Rhythm, 0, 0) => "Euclidean · Pulses — how many of the steps pulse (read at one bin) and, per bin, how deep the gating is.",
+        (ModuleType::Rhythm, 0, 1) => "Euclidean · Steps — number of pulses (k) and steps (n). Maps the curve value to k/n via Bjorklund's algorithm for evenly-distributed pulses.",
+        (ModuleType::Rhythm, 0, 2) => "Euclidean · Edge Fade — step-edge ramp time. Fast = clicky gating, slow = smooth tremolo-like pulses.",
+        (ModuleType::Rhythm, 0, 4) => "Euclidean · Mix — wet/dry.",
+        (ModuleType::Rhythm, 1, 0) => "Arpeggiator · Gate Depth — voice-gate depth. The 8-voice step sequencer gates spectral peaks per step.",
+        (ModuleType::Rhythm, 1, 1) => "Arpeggiator · Steps — sequencer step count. Higher = faster arpeggio.",
+        (ModuleType::Rhythm, 1, 2) => "Arpeggiator · Edge Fade — gate ramp-up time per step.",
+        (ModuleType::Rhythm, 1, 4) => "Arpeggiator · Mix — wet/dry.",
+        (ModuleType::Rhythm, 2, 0) => "Phase Reset · Reset Strength — strength of the per-bin phase snap toward TARGET_PHASE at each step boundary.",
+        (ModuleType::Rhythm, 2, 1) => "Phase Reset · Steps — step count over the bar.",
+        (ModuleType::Rhythm, 2, 2) => "Phase Reset · Edge Fade — edge window. Very small windows give tight, percussive snaps; wider windows smear the reset.",
+        (ModuleType::Rhythm, 2, 3) => "Phase Reset · Target Phase — phase target in [-π, +π]. 0 = align all bins to zero phase (maximum impulse-like transient).",
+        (ModuleType::Rhythm, 2, 4) => "Phase Reset · Mix — wet/dry.",
 
         // ── Geometry (SC: no) ──
         // Curves: AMOUNT(0), MODE_CAP(1), DAMP_REL(2), THRESH(3), MIX(4)
-        (ModuleType::Geometry, 0, 0) => "Chladni · AMOUNT — emphasis depth at the plate's nodal-line frequencies. Carves the spectrum along the chosen Chladni pattern.",
-        (ModuleType::Geometry, 0, 1) => "Chladni · MODE_CAP — maximum modal mode index. Higher = denser nodal pattern.",
-        (ModuleType::Geometry, 0, 2) => "Chladni · DAMP_REL — modal damping. Low = sharp resonances; high = blurred pattern.",
-        (ModuleType::Geometry, 0, 4) => "Chladni · MIX — wet/dry.",
-        (ModuleType::Geometry, 1, 0) => "Helmholtz · AMOUNT — resonator strength on a single tuned cavity-frequency band.",
-        (ModuleType::Geometry, 1, 1) => "Helmholtz · MODE_CAP — neck length / cavity volume — sets the resonant frequency.",
-        (ModuleType::Geometry, 1, 2) => "Helmholtz · DAMP_REL — Q-control on the resonator. Low damping = ringing tone; high = subtle bump.",
-        (ModuleType::Geometry, 1, 3) => "Helmholtz · THRESH — overflow trigger. Energy above this threshold drives the cavity into resonance.",
-        (ModuleType::Geometry, 1, 4) => "Helmholtz · MIX — wet/dry.",
+        (ModuleType::Geometry, 0, 0) => "Chladni · Settle Force — emphasis depth at the plate's nodal-line frequencies. Carves the spectrum along the chosen Chladni pattern.",
+        (ModuleType::Geometry, 0, 1) => "Chladni · Plate Mode — maximum modal mode index. Higher = denser nodal pattern.",
+        (ModuleType::Geometry, 0, 2) => "Chladni · Damping — modal damping. Low = sharp resonances; high = blurred pattern.",
+        (ModuleType::Geometry, 0, 4) => "Chladni · Mix — wet/dry.",
+        (ModuleType::Geometry, 1, 0) => "Helmholtz · Depth — resonator strength on a single tuned cavity-frequency band.",
+        (ModuleType::Geometry, 1, 1) => "Helmholtz · Capacity — neck length / cavity volume — sets the resonant frequency.",
+        (ModuleType::Geometry, 1, 2) => "Helmholtz · Release — Q-control on the resonator. Low damping = ringing tone; high = subtle bump.",
+        (ModuleType::Geometry, 1, 3) => "Helmholtz · Threshold — overflow trigger. Energy above this threshold drives the cavity into resonance.",
+        (ModuleType::Geometry, 1, 4) => "Helmholtz · Mix — wet/dry.",
 
         _ => "",
     }
@@ -711,47 +698,47 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
 fn single_mode_curve_help(ty: ModuleType, curve_idx: usize) -> &'static str {
     match (ty, curve_idx) {
         // Dynamics — 6 curves, all per-bin. SC: yes.
-        (ModuleType::Dynamics, 0) => "Dynamics · THRESHOLD — per-bin level above which compression engages. Drawn in dBFS via the calibrated curve display. Sidechain (when patched) feeds the detector instead of the through signal.",
-        (ModuleType::Dynamics, 1) => "Dynamics · RATIO — per-bin compression ratio. 1:1 = no compression; 4:1 = strong; 20:1 = brick wall. Negative is an upward-expander direction.",
-        (ModuleType::Dynamics, 2) => "Dynamics · ATTACK — per-bin attack-time multiplier on the global Atk knob (slot row). 1.0 = global value; values up/down scale per bin so high frequencies can react faster than low.",
-        (ModuleType::Dynamics, 3) => "Dynamics · RELEASE — per-bin release-time multiplier on the global Rel knob. Same scaling as ATTACK.",
-        (ModuleType::Dynamics, 4) => "Dynamics · KNEE — soft-knee width in dB. 0 = hard knee; higher widens the smooth transition above THRESHOLD so compression engages gradually.",
-        (ModuleType::Dynamics, 5) => "Dynamics · MIX — per-bin wet/dry of compressed vs unprocessed for that bin. 100% = full compressed output.",
+        (ModuleType::Dynamics, 0) => "Dynamics · Threshold — per-bin level above which compression engages. Drawn in dBFS via the calibrated curve display. Sidechain (when patched) feeds the detector instead of the through signal.",
+        (ModuleType::Dynamics, 1) => "Dynamics · Ratio — per-bin compression ratio. 1:1 = no compression; 4:1 = strong; 20:1 = brick wall. Negative is an upward-expander direction.",
+        (ModuleType::Dynamics, 2) => "Dynamics · Attack — per-bin attack-time multiplier on the global Atk knob (slot row). 1.0 = global value; values up/down scale per bin so high frequencies can react faster than low.",
+        (ModuleType::Dynamics, 3) => "Dynamics · Release — per-bin release-time multiplier on the global Rel knob. Same scaling as ATTACK.",
+        (ModuleType::Dynamics, 4) => "Dynamics · Knee — soft-knee width in dB. 0 = hard knee; higher widens the smooth transition above THRESHOLD so compression engages gradually.",
+        (ModuleType::Dynamics, 5) => "Dynamics · Mix — per-bin wet/dry of compressed vs unprocessed for that bin. 100% = full compressed output.",
 
         // Freeze — 5 curves. SC: yes.
-        (ModuleType::Freeze, 0) => "Freeze · LENGTH — per-bin freeze duration. Longer = the captured moment holds for more hops before releasing back to live audio.",
-        (ModuleType::Freeze, 1) => "Freeze · THRESHOLD — per-bin gate. Bins below threshold pass live; bins at/above are eligible to freeze. Sidechain (when patched) replaces the bin's magnitude in the comparison.",
-        (ModuleType::Freeze, 2) => "Freeze · PORTAMENTO — glide time from the live magnitude to the frozen magnitude when a bin enters freeze. Range 0..750 ms (neutral curve gain = 150 ms). 0 ms = instant snap.",
-        (ModuleType::Freeze, 3) => "Freeze · RESISTANCE — how strongly the frozen bin resists being overwritten by louder live audio. 0 = a louder transient retriggers the freeze; 1 = the freeze is locked.",
-        (ModuleType::Freeze, 4) => "Freeze · MIX — per-bin wet/dry between the frozen and live signal.",
+        (ModuleType::Freeze, 0) => "Freeze · Length — per-bin freeze duration. Longer = the captured moment holds for more hops before releasing back to live audio.",
+        (ModuleType::Freeze, 1) => "Freeze · Threshold — per-bin gate. Bins below threshold pass live; bins at/above are eligible to freeze. Sidechain (when patched) replaces the bin's magnitude in the comparison.",
+        (ModuleType::Freeze, 2) => "Freeze · Portamento — glide time from the live magnitude to the frozen magnitude when a bin enters freeze. Range 0..750 ms (neutral curve gain = 150 ms). 0 ms = instant snap.",
+        (ModuleType::Freeze, 3) => "Freeze · Resistance — how strongly the frozen bin resists being overwritten by louder live audio. 0 = a louder transient retriggers the freeze; 1 = the freeze is locked.",
+        (ModuleType::Freeze, 4) => "Freeze · Mix — per-bin wet/dry between the frozen and live signal.",
 
         // PhaseSmear — 3 curves. SC: yes.
-        (ModuleType::PhaseSmear, 0) => "Phase Smear · AMOUNT — per-bin phase-randomization depth. 0 = unchanged; 1 = full phase scramble (transients turn into smear and pads become diffuse). Sidechain steers the smear strength when patched.",
-        (ModuleType::PhaseSmear, 1) => "Phase Smear · PEAK HOLD — peak-envelope hold time per bin. Smearing follows a peak follower with this hold time so quiet bins are smeared longer than the transient that just rang them.",
-        (ModuleType::PhaseSmear, 2) => "Phase Smear · MIX — per-bin wet/dry between smeared and original phase.",
+        (ModuleType::PhaseSmear, 0) => "Phase Smear · Smear Depth — per-bin phase-randomization depth. 0 = unchanged; 1 = full phase scramble (transients turn into smear and pads become diffuse). Sidechain steers the smear strength when patched.",
+        (ModuleType::PhaseSmear, 1) => "Phase Smear · Peak Hold — peak-envelope hold time per bin. Smearing follows a peak follower with this hold time so quiet bins are smeared longer than the transient that just rang them.",
+        (ModuleType::PhaseSmear, 2) => "Phase Smear · Mix — per-bin wet/dry between smeared and original phase.",
 
         // Contrast — 6 curves (Dynamics-mirror, 2026-05-08). SC: no.
-        (ModuleType::Contrast, 0) => "Contrast · THRESHOLD — per-bin level above which contrast engages (dBFS). Same calibration as Dynamics threshold.",
-        (ModuleType::Contrast, 1) => "Contrast · RATIO — per-bin contrast ratio 1..20. 1 = no contrast; higher sharpens peaks more aggressively.",
-        (ModuleType::Contrast, 2) => "Contrast · ATTACK — per-bin attack-time multiplier on the global Atk knob (Contrast group below).",
-        (ModuleType::Contrast, 3) => "Contrast · RELEASE — per-bin release-time multiplier on the global Rel knob.",
-        (ModuleType::Contrast, 4) => "Contrast · KNEE — soft-knee width in dB (0..48). Smooths the threshold transition.",
-        (ModuleType::Contrast, 5) => "Contrast · MIX — per-bin wet/dry of contrast-processed vs original.",
+        (ModuleType::Contrast, 0) => "Contrast · Threshold — per-bin level above which contrast engages (dBFS). Same calibration as Dynamics threshold.",
+        (ModuleType::Contrast, 1) => "Contrast · Ratio — per-bin contrast ratio 1..20. 1 = no contrast; higher sharpens peaks more aggressively.",
+        (ModuleType::Contrast, 2) => "Contrast · Attack — per-bin attack-time multiplier on the global Atk knob (Contrast group below).",
+        (ModuleType::Contrast, 3) => "Contrast · Release — per-bin release-time multiplier on the global Rel knob.",
+        (ModuleType::Contrast, 4) => "Contrast · Knee — soft-knee width in dB (0..48). Smooths the threshold transition.",
+        (ModuleType::Contrast, 5) => "Contrast · Mix — per-bin wet/dry of contrast-processed vs original.",
 
         // Gain — 2 curves; PEAK HOLD only meaningful in Pull/Match. SC: yes for Pull/Match.
-        (ModuleType::Gain, 0) => "Gain · GAIN — per-bin spectral gain. Add / Subtract / Pull / Match modes (selector below) change how this curve is applied: Add adds to input, Subtract carves, Pull pulls toward the curve over time, Match shapes input to the curve.",
-        (ModuleType::Gain, 1) => "Gain · PEAK HOLD — peak-envelope hold time per bin. Active only in Pull and Match modes; sets how long the peak follower latches before falling back, controlling the speed of the pull/match action.",
+        (ModuleType::Gain, 0) => "Gain · Gain — per-bin spectral gain. Add / Subtract / Pull / Match modes (selector below) change how this curve is applied: Add adds to input, Subtract carves, Pull pulls toward the curve over time, Match shapes input to the curve.",
+        (ModuleType::Gain, 1) => "Gain · Peak Hold — peak-envelope hold time per bin. Active only in Pull and Match modes; sets how long the peak follower latches before falling back, controlling the speed of the pull/match action.",
 
         // MidSide — 5 curves. SC: no.
-        (ModuleType::MidSide, 0) => "Mid/Side · BALANCE — per-bin mid/side gain balance. v=0 leaves mid/side untouched; v<0 favours mid (mono-up the bin); v>0 favours side (widen the bin).",
-        (ModuleType::MidSide, 1) => "Mid/Side · EXPANSION — per-bin M/S width expansion. Positive widens the side relative to mid, negative narrows.",
-        (ModuleType::MidSide, 2) => "Mid/Side · DECORREL — per-bin phase decorrelation between L and R. Higher = wider stereo image at that frequency by injecting phase difference between channels.",
-        (ModuleType::MidSide, 3) => "Mid/Side · TRANSIENT — per-bin transient bias toward mid. Useful for keeping kicks/snares mono while widening the surrounding pads.",
-        (ModuleType::MidSide, 4) => "Mid/Side · PAN — per-bin pan offset. v=0 centres; v=±1 pans fully L/R for that bin only.",
+        (ModuleType::MidSide, 0) => "Mid/Side · Balance — per-bin mid/side gain balance. v=0 leaves mid/side untouched; v<0 favours mid (mono-up the bin); v>0 favours side (widen the bin).",
+        (ModuleType::MidSide, 1) => "Mid/Side · Expansion — per-bin M/S width expansion. Positive widens the side relative to mid, negative narrows.",
+        (ModuleType::MidSide, 2) => "Mid/Side · Decorrelation — per-bin phase decorrelation between L and R. Higher = wider stereo image at that frequency by injecting phase difference between channels.",
+        (ModuleType::MidSide, 3) => "Mid/Side · Transient — per-bin transient bias toward mid. Useful for keeping kicks/snares mono while widening the surrounding pads.",
+        (ModuleType::MidSide, 4) => "Mid/Side · Pan — per-bin pan offset. v=0 centres; v=±1 pans fully L/R for that bin only.",
 
         // TsSplit — 2 curves (2026-05-08). SC: no.
-        (ModuleType::TransientSustainedSplit, 0) => "T/S Split · SENSITIVITY — per-bin transient/sustained discriminator sensitivity. Higher = bins are more readily classed as transient. The split feeds two virtual rows in the routing matrix (look for the slot's 'T' and 'S' rows beneath it).",
-        (ModuleType::TransientSustainedSplit, 1) => "T/S Split · SMOOTHNESS — per-bin envelope-follower time constant. Neutral (1.0) reproduces the historical hardcoded value (~0.98 slow_coeff); higher = slower follower (only sustained changes count as transient); lower = faster follower (more bins read as transient).",
+        (ModuleType::TransientSustainedSplit, 0) => "T/S Split · Sensitivity — per-bin transient/sustained discriminator sensitivity. Higher = bins are more readily classed as transient. The split feeds two virtual rows in the routing matrix (look for the slot's 'T' and 'S' rows beneath it).",
+        (ModuleType::TransientSustainedSplit, 1) => "T/S Split · Smoothness — per-bin envelope-follower time constant. Neutral (1.0) reproduces the historical hardcoded value (~0.98 slow_coeff); higher = slower follower (only sustained changes count as transient); lower = faster follower (more bins read as transient).",
 
         _ => "",
     }
@@ -809,10 +796,10 @@ mod tests {
 
     #[test]
     fn body_text_falls_through_to_static_when_no_layout() {
-        let body = body_text(None, 0u8, ModuleType::Past, 0, &["AMOUNT", "TIME", "THRESHOLD", "SPREAD", "MIX"]);
+        let body = body_text(None, 0u8, ModuleType::Past, 0, &["Amount", "Time", "Threshold", "Spread", "Mix"]);
         // Past static description starts with "Past —"; curve label appended.
         assert!(body.starts_with("Past —"));
-        assert!(body.contains("Curve: AMOUNT"));
+        assert!(body.contains("Curve: Amount"));
     }
 
     #[test]
@@ -825,6 +812,46 @@ mod tests {
         ] {
             assert!(!topic_help_text(t).is_empty(), "{:?} has empty help text", t);
             assert!(!topic_head(t).is_empty(),     "{:?} has empty head", t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod curve_name_tests {
+    use super::*;
+
+    /// (module, number of modes). Mode bytes past the last mode fall back to a layout arm and
+    /// are not checked here.
+    const MULTI_MODE: &[(ModuleType, u8)] = &[
+        (ModuleType::Harmony, 8), (ModuleType::Modulate, 8), (ModuleType::Kinetics, 8),
+        (ModuleType::Life, 10), (ModuleType::Circuit, 10), (ModuleType::Rhythm, 3),
+        (ModuleType::Geometry, 2), (ModuleType::Punch, 2), (ModuleType::Future, 2),
+        (ModuleType::Past, 5),
+    ];
+
+    /// UI spec §8 "Mode-specific curve names": every visible curve is named for this mode
+    /// (max 14 characters) and has help that uses the same name.
+    #[test]
+    fn every_active_curve_has_a_mode_name_and_matching_help() {
+        for &(ty, modes) in MULTI_MODE {
+            let layout_fn = module_spec(ty).active_layout.expect("multi-mode module has a layout");
+            for mode in 0..modes {
+                let layout = layout_fn(mode);
+                for &c in layout.active {
+                    let name = layout.label_for(c)
+                        .unwrap_or_else(|| panic!("{ty:?} mode {mode} curve {c}: no mode name"));
+                    assert!(!name.is_empty() && name.chars().count() <= 14,
+                        "{ty:?} mode {mode} curve {c}: name {name:?} must be 1..=14 characters");
+                    let own = (layout.help_for)(c);
+                    let table = multi_mode_curve_help(ty, mode, c as usize);
+                    assert!(!own.is_empty() || !table.is_empty(),
+                        "{ty:?} mode {mode} curve {c} ({name}): no help text");
+                    if own.is_empty() {
+                        assert!(table.contains(&format!("· {name} —")),
+                            "{ty:?} mode {mode} curve {c}: help {table:?} must name it {name:?}");
+                    }
+                }
+            }
         }
     }
 }

@@ -248,13 +248,13 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
     match mode {
         FutureMode::PrintThrough => super::CurveLayout {
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Leak"), (1, "Delay"), (3, "Smear"), (4, "Mix")],
             help_for:        print_through_help_for,
             mode_overview:   Some("Print-Through: writes a delayed copy of the input through the FFT history."),
         },
         FutureMode::PreEcho => super::CurveLayout {
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Echo Level"), (1, "Delay"), (2, "Feedback"), (3, "HF Damping"), (4, "Mix")],
             help_for:        pre_echo_help_for,
             mode_overview:   Some("Pre-Echo: feedback-driven pre-echo with HF damping and threshold gating."),
         },
@@ -263,21 +263,21 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
 
 fn print_through_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "AMOUNT: per-bin leak fraction written into the delay ring. 0 = silence, 1 = 5% leak (nominal).",
-        1 => "TIME: delay length in hops (read at Nyquist/2). 1.0 = 8 hops.",
-        3 => "SPREAD: per-bin frequency spread of the leaked signal into neighbouring bins. 0 = no spread.",
-        4 => "MIX: per-bin wet/dry crossfade between current bin and delayed ring read.",
+        0 => "Leak: per-bin leak fraction written into the delay ring. 0 = silence, 1 = 5% leak (nominal).",
+        1 => "Delay: delay length in hops (read at Nyquist/2). 1.0 = 8 hops.",
+        3 => "Smear: per-bin frequency spread of the leaked signal into neighbouring bins. 0 = no spread.",
+        4 => "Mix: per-bin wet/dry crossfade between current bin and delayed ring read.",
         _ => "",
     }
 }
 
 fn pre_echo_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "AMOUNT: per-bin echo amplitude applied to the ring read (1.0 = nominal).",
-        1 => "TIME: delay length in hops (read at Nyquist/2). 1.0 = 8 hops.",
-        2 => "THRESHOLD: per-bin feedback level. 1.0 = 40% feedback (max safe). Controls echo density.",
-        3 => "SPREAD: per-bin high-frequency damping. 0 = no damping, 1 = full HF roll-off at Nyquist.",
-        4 => "MIX: per-bin wet/dry crossfade between dry bin and echo output.",
+        0 => "Echo Level: per-bin echo amplitude applied to the ring read (1.0 = nominal).",
+        1 => "Delay: delay length in hops (read at Nyquist/2). 1.0 = 8 hops.",
+        2 => "Feedback: per-bin feedback level. 1.0 = 40% feedback (max safe). Controls echo density.",
+        3 => "HF Damping: per-bin high-frequency damping. 0 = no damping, 1 = full HF roll-off at Nyquist.",
+        4 => "Mix: per-bin wet/dry crossfade between dry bin and echo output.",
         _ => "",
     }
 }

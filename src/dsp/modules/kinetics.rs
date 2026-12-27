@@ -1395,7 +1395,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Hooke: spring restoring force toward neighbour average + harmonic springs.
             // All 5 curves used: STRENGTH=omega, MASS, REACH=harmonic count, DAMPING, MIX.
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Stiffness"), (1, "Mass"), (2, "Harmonic Reach"), (3, "Damping"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Hooke: per-bin spring restoring force toward neighbour magnitudes; REACH adds sympathetic harmonic springs."),
         },
@@ -1403,7 +1403,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // GravityWell: attraction toward frequency targets (STRENGTH curve local maxima,
             // sidechain peaks, or MIDI harmonics). All 5 curves used.
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Pull Strength"), (1, "Mass"), (2, "Well Width"), (3, "Damping"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Gravity Well: Newtonian attraction toward frequency wells; wells come from STRENGTH peaks, sidechain, or MIDI."),
         },
@@ -1411,7 +1411,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // InertialMass: writes physics.mass per bin; does not modify bins.
             // Only MASS(1) and MIX(4) consumed; STRENGTH/REACH/DAMPING not read.
             active:          &[1, 4],
-            label_overrides: &[],
+            label_overrides: &[(1, "Mass"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Inertial Mass: writes per-bin mass into BinPhysics for downstream Kinetics slots; MASS sets the target, MIX blends."),
         },
@@ -1419,7 +1419,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // OrbitalPhase: peak-driven paired-bin linear phase shift.
             // Only STRENGTH(0) for alpha and MIX(4). MASS/REACH/DAMPING not read.
             active:          &[0, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Rotation"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Orbital Phase: satellite bins around spectral peaks receive opposite-sign phase rotation; STRENGTH sets the per-hop alpha."),
         },
@@ -1428,7 +1428,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // STRENGTH(0) for alpha, REACH(2) for satellite window, DAMPING(3)=resistance, MIX(4).
             // MASS(1) not read.
             active:          &[0, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Align Strength"), (2, "Width"), (3, "Damping"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Ferromagnetism: satellite bins' phases are pulled toward nearby spectral peaks; DAMPING adds phase resistance."),
         },
@@ -1437,7 +1437,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // STRENGTH(0) for heat input, DAMPING(3) for cooling rate, MIX(4).
             // MASS(1) and REACH(2) not read.
             active:          &[0, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Heating"), (3, "Cooling"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Thermal Expansion: per-bin temperature accumulates from signal energy; heat drives a frequency-detune phase rotation."),
         },
@@ -1446,7 +1446,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // STRENGTH(0) for fork detection + modulation depth, REACH(2) for radius, MIX(4).
             // MASS(1) and DAMPING(3) not read.
             active:          &[0, 2, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Resonance"), (2, "Width"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Tuning Fork: loud peaks above STRENGTH threshold act as resonators; neighbours within REACH receive sympathetic phase modulation."),
         },
@@ -1455,7 +1455,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // STRENGTH(0) for carve fraction, REACH(2) for redistribution window, MIX(4).
             // MASS(1) and DAMPING(3) not read.
             active:          &[0, 2, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Carve Depth"), (2, "Reach"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Diamagnet: bins above STRENGTH baseline donate magnitude to neighbours weighted by 1/distance; conserves total spectral energy."),
         },

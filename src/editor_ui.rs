@@ -118,19 +118,7 @@ pub fn create_editor(
                         // fall back to rendering all `curve_labels`. Past is the first consumer.
                         let active_layout_opt: Option<crate::dsp::modules::CurveLayout> =
                             spec.active_layout.map(|f| {
-                                let mode_byte: u8 = match editing_type {
-                                    crate::dsp::modules::ModuleType::Past     => params.slot_past_mode.lock()[editing_slot]     as u8,
-                                    crate::dsp::modules::ModuleType::Future   => params.slot_future_mode.lock()[editing_slot]   as u8,
-                                    crate::dsp::modules::ModuleType::Circuit  => params.slot_circuit_mode.lock()[editing_slot]  as u8,
-                                    crate::dsp::modules::ModuleType::Life     => params.slot_life_mode.lock()[editing_slot]     as u8,
-                                    crate::dsp::modules::ModuleType::Modulate => params.slot_modulate_mode.lock()[editing_slot] as u8,
-                                    crate::dsp::modules::ModuleType::Rhythm   => params.slot_rhythm_mode.lock()[editing_slot]   as u8,
-                                    crate::dsp::modules::ModuleType::Punch    => params.slot_punch_mode.lock()[editing_slot]    as u8,
-                                    crate::dsp::modules::ModuleType::Harmony  => params.slot_harmony_mode.lock()[editing_slot]  as u8,
-                                    crate::dsp::modules::ModuleType::Geometry => params.slot_geometry_mode.lock()[editing_slot] as u8,
-                                    crate::dsp::modules::ModuleType::Kinetics => params.slot_kinetics_mode.lock()[editing_slot] as u8,
-                                    _ => 0u8,
-                                };
+                                let mode_byte: u8 = params.slot_mode_byte(editing_type, editing_slot);
                                 f(mode_byte)
                             });
 
@@ -591,19 +579,7 @@ pub fn create_editor(
                         // logic above so paint and tabs stay in lockstep.
                         let active_layout_opt: Option<crate::dsp::modules::CurveLayout> =
                             spec.active_layout.map(|f| {
-                                let mode_byte: u8 = match editing_type {
-                                    crate::dsp::modules::ModuleType::Past     => params.slot_past_mode.lock()[editing_slot]     as u8,
-                                    crate::dsp::modules::ModuleType::Future   => params.slot_future_mode.lock()[editing_slot]   as u8,
-                                    crate::dsp::modules::ModuleType::Circuit  => params.slot_circuit_mode.lock()[editing_slot]  as u8,
-                                    crate::dsp::modules::ModuleType::Life     => params.slot_life_mode.lock()[editing_slot]     as u8,
-                                    crate::dsp::modules::ModuleType::Modulate => params.slot_modulate_mode.lock()[editing_slot] as u8,
-                                    crate::dsp::modules::ModuleType::Rhythm   => params.slot_rhythm_mode.lock()[editing_slot]   as u8,
-                                    crate::dsp::modules::ModuleType::Punch    => params.slot_punch_mode.lock()[editing_slot]    as u8,
-                                    crate::dsp::modules::ModuleType::Harmony  => params.slot_harmony_mode.lock()[editing_slot]  as u8,
-                                    crate::dsp::modules::ModuleType::Geometry => params.slot_geometry_mode.lock()[editing_slot] as u8,
-                                    crate::dsp::modules::ModuleType::Kinetics => params.slot_kinetics_mode.lock()[editing_slot] as u8,
-                                    _ => 0u8,
-                                };
+                                let mode_byte: u8 = params.slot_mode_byte(editing_type, editing_slot);
                                 f(mode_byte)
                             });
                         let visible_curves: Vec<(usize, &str)> = if let Some(layout) = active_layout_opt.as_ref() {
@@ -856,13 +832,8 @@ pub fn create_editor(
                         let edit_curve = (*params.editing_curve.lock() as usize)
                             .min(edit_spec.num_curves.saturating_sub(1));
                         let edit_gain_mode = params.slot_gain_mode.lock()[edit_slot];
-                        let default_label = edit_spec
-                            .curve_labels
-                            .get(edit_curve)
-                            .copied()
-                            .unwrap_or("");
-                        let curve_label = crv::curve_label_for(
-                            edit_ty, edit_curve, edit_gain_mode, default_label,
+                        let curve_label = crv::visible_curve_label(
+                            &params, edit_ty, edit_slot, edit_curve, edit_gain_mode,
                         );
 
                         let name_edit_key = ui.id().with(("name_edit", edit_slot));
@@ -933,6 +904,14 @@ pub fn create_editor(
                     }
 
                     // ── Bottom strip ─────────────────────────────────────────────
+                    // Control strip (SC strip, Mode row, rows 1–2b) gets a small left margin so
+                    // the IN knob and the rows under it do not touch the window border.
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: th::scaled(th::CONTROL_STRIP_LEFT_PAD, scale).round() as i8,
+                            ..Default::default()
+                        })
+                        .show(ui, |ui| {
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(2.0);
@@ -1171,7 +1150,7 @@ pub fn create_editor(
                                     let resp = ui.add(btn);
                                     crate::editor::help_box::track_help_strings(ui, &resp, label, hint);
                                     if resp.clicked() {
-                                        crate::editor::circuit_popup::open_at(ui, edit_slot, resp.rect.right_top());
+                                        crate::editor::circuit_popup::toggle_at(ui, edit_slot, resp.rect.right_top());
                                     }
                                 } else if is_life {
                                     let cur_mode = params.slot_life_mode.lock()[edit_slot];
@@ -1186,7 +1165,7 @@ pub fn create_editor(
                                     let resp = ui.add(btn);
                                     crate::editor::help_box::track_help_strings(ui, &resp, label, hint);
                                     if resp.clicked() {
-                                        crate::editor::life_popup::open_at(ui, edit_slot, resp.rect.right_top());
+                                        crate::editor::life_popup::toggle_at(ui, edit_slot, resp.rect.right_top());
                                     }
                                 } else if is_past {
                                     let cur_mode = params.slot_past_mode.lock()[edit_slot];
@@ -1240,7 +1219,7 @@ pub fn create_editor(
                                     let resp = ui.add(btn);
                                     crate::editor::help_box::track_help_strings(ui, &resp, label, hint);
                                     if resp.clicked() {
-                                        crate::editor::kinetics_popup::open_at(ui, edit_slot, resp.rect.right_top());
+                                        crate::editor::kinetics_popup::toggle_at(ui, edit_slot, resp.rect.right_top());
                                     }
                                 } else if is_harmony {
                                     let cur_mode = params.slot_harmony_mode.lock()[edit_slot];
@@ -1255,7 +1234,7 @@ pub fn create_editor(
                                     let resp = ui.add(btn);
                                     crate::editor::help_box::track_help_strings(ui, &resp, label, hint);
                                     if resp.clicked() {
-                                        crate::editor::harmony_popup::open_at(ui, edit_slot, resp.rect.right_top());
+                                        crate::editor::harmony_popup::toggle_at(ui, edit_slot, resp.rect.right_top());
                                     }
                                 }
                             });
@@ -1395,19 +1374,7 @@ pub fn create_editor(
                         // when the module declares an `active_layout` (e.g. Past).
                         let active_layout_opt: Option<crate::dsp::modules::CurveLayout> =
                             spec.active_layout.map(|f| {
-                                let mode_byte: u8 = match editing_type {
-                                    crate::dsp::modules::ModuleType::Past     => params.slot_past_mode.lock()[editing_slot]     as u8,
-                                    crate::dsp::modules::ModuleType::Future   => params.slot_future_mode.lock()[editing_slot]   as u8,
-                                    crate::dsp::modules::ModuleType::Circuit  => params.slot_circuit_mode.lock()[editing_slot]  as u8,
-                                    crate::dsp::modules::ModuleType::Life     => params.slot_life_mode.lock()[editing_slot]     as u8,
-                                    crate::dsp::modules::ModuleType::Modulate => params.slot_modulate_mode.lock()[editing_slot] as u8,
-                                    crate::dsp::modules::ModuleType::Rhythm   => params.slot_rhythm_mode.lock()[editing_slot]   as u8,
-                                    crate::dsp::modules::ModuleType::Punch    => params.slot_punch_mode.lock()[editing_slot]    as u8,
-                                    crate::dsp::modules::ModuleType::Harmony  => params.slot_harmony_mode.lock()[editing_slot]  as u8,
-                                    crate::dsp::modules::ModuleType::Geometry => params.slot_geometry_mode.lock()[editing_slot] as u8,
-                                    crate::dsp::modules::ModuleType::Kinetics => params.slot_kinetics_mode.lock()[editing_slot] as u8,
-                                    _ => 0u8,
-                                };
+                                let mode_byte: u8 = params.slot_mode_byte(editing_type, editing_slot);
                                 f(mode_byte)
                             });
                         let editing_curve_in_layout = match active_layout_opt.as_ref() {
@@ -1427,13 +1394,15 @@ pub fn create_editor(
                         if editing_curve_in_layout && editing_curve < spec.num_curves {
                             ui.add_space(4.0);
                             let crv_col = spec.color_lit;
-                            let curve_label = spec.curve_labels.get(editing_curve).copied().unwrap_or("");
+                            let curve_label = crv::visible_curve_label(&params, editing_type, editing_slot, editing_curve, editing_gain_mode);
                             if let Some(off_p) = params.offset_param(editing_slot, editing_curve) {
-                                let mut off_norm = off_p.value();
                                 // Capture what we need for the physical-unit formatter.
                                 let off_cfg = crate::editor::curve_config::curve_display_config(
                                     editing_type, editing_curve, editing_gain_mode,
                                 );
+                                let (off_lo, off_hi) =
+                                    crate::editor::curve_config::offset_slider_range(&off_cfg);
+                                let mut off_norm = off_p.value().clamp(off_lo, off_hi);
                                 let off_disp_idx = crv::display_curve_idx(
                                     editing_type, editing_curve, editing_gain_mode,
                                 );
@@ -1445,7 +1414,7 @@ pub fn create_editor(
                                 ui.vertical(|ui| {
                                     let resp = ui.add(
                                         egui::DragValue::new(&mut off_norm)
-                                            .range(-1.0..=1.0)
+                                            .range(off_lo..=off_hi)
                                             .speed(1.0 / 300.0)
                                             .custom_formatter(move |v, _range| {
                                                 // UI parameter spec §2: offset slider value uses
@@ -1473,7 +1442,7 @@ pub fn create_editor(
                                     track_help(ui, &resp, HelpTopic::Offset);
                                     if resp.drag_started() { setter.begin_set_parameter(off_p); }
                                     if resp.changed() {
-                                        let clamped = off_norm.clamp(-1.0, 1.0);
+                                        let clamped = off_norm.clamp(off_lo, off_hi);
                                         setter.set_parameter(off_p, clamped);
                                     }
                                     if resp.drag_stopped() { setter.end_set_parameter(off_p); }
@@ -1525,6 +1494,7 @@ pub fn create_editor(
                             }
                         }
                     });
+                    }); // end control-strip left-margin frame
 
                     // ── FX Routing Matrix ────────────────────────────────────────
                     ui.add_space(4.0);
@@ -1575,11 +1545,11 @@ pub fn create_editor(
                     }
                     // Handle right-click → open module assignment popup
                     if let Some((slot, pos)) = interaction.right_click {
-                        crate::editor::module_popup::open_popup(ui, slot, pos);
+                        crate::editor::module_popup::toggle_popup(ui, slot, pos);
                     }
                     // Handle right-click on a send cell → open amp popup
                     if let Some((row, col, pos)) = interaction.amp_right_click {
-                        crate::editor::amp_popup::open_at(ui, row, col, pos);
+                        crate::editor::amp_popup::toggle_at(ui, row, col, pos);
                     }
                     // Render popups (egui Area — appears above matrix)
                     if let Some(changed_slot) = crate::editor::module_popup::show_popup(ui, &params, scale) {

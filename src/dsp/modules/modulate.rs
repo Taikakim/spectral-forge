@@ -1171,7 +1171,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // PhasePhaser: animated phase rotation. RATE drives LFO speed; THRESH and
             // AMPGATE gate the rotation; REACH not read.
             active:          &[0, 2, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Phase Depth"), (2, "LFO Rate"), (3, "Threshold"), (4, "Gate Depth"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Phase Phaser: per-bin animated phase rotation driven by RATE; AMPGATE and THRESH gate the rotation."),
         },
@@ -1179,7 +1179,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // BinSwapper: displaces bin energy by a REACH offset with threshold gate.
             // RATE(2) and AMPGATE(4) not read.
             active:          &[0, 1, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Swap Amount"), (1, "Swap Reach"), (3, "Threshold"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Bin Swapper: swaps bin energy with a neighbour offset by REACH; THRESH gates the swap."),
         },
@@ -1187,14 +1187,14 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // RmFmMatrix: ring-mod + frequency-mod from sidechain magnitude.
             // RATE(2) and AMPGATE(4) not read.
             active:          &[0, 1, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "RM/FM Blend"), (1, "Mod Depth"), (3, "Threshold"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("RM/FM Matrix: AMOUNT blends ring-mod vs FM; REACH scales RM/FM depth; THRESH gates on sidechain level."),
         },
         3 => super::CurveLayout {
             // DiodeRm: amplitude-gated leaky ring mod. RATE(2) and AMPGATE(4) not read.
             active:          &[0, 1, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Ring Depth"), (1, "Carrier Leak"), (3, "Threshold"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Diode RM: leaky ring-mod with mismatch-driven carrier bleed; THRESH is the diode closure level."),
         },
@@ -1202,7 +1202,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // GroundLoop: mains-hum injection + sag-gated harmonic spray.
             // AMPGATE(4) not read.
             active:          &[0, 1, 2, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Hum Level"), (1, "Hum Harmonics"), (2, "Mains Freq"), (3, "Threshold"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Ground Loop: injects mains-hum harmonics; RATE selects 50/60 Hz; REACH sets harmonic count; THRESH is sag gate."),
         },
@@ -1211,7 +1211,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // animation). Reads AMOUNT, REACH, THRESH (amplitude gate threshold),
             // AMPGATE (magnitude gate strength), MIX.
             active:          &[0, 1, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Pull Strength"), (1, "Well Width"), (3, "Threshold"), (4, "Gate Depth"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Gravity Phaser: per-bin phase momentum pulled toward gravity wells; REACH sets well width; AMPGATE gates by amplitude."),
         },
@@ -1219,7 +1219,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // PllTear: 2nd-order PI PLL bank; lock-loss emits chaotic phase noise.
             // smoothed[4]=AMPGATE not consumed inside apply_pll_tear.
             active:          &[0, 1, 2, 3, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Tear Amount"), (1, "Coupling"), (2, "Loop Speed"), (3, "Threshold"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("PLL Tear: per-bin 2nd-order PI PLL; bins that lose lock emit chaotic phase rotations; RATE sets loop bandwidth."),
         },
@@ -1227,7 +1227,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // FmNetwork: partial detection uses REACH as magnitude threshold; partial-pair
             // AM modulation uses COEFFICIENT(4) for depth; RATE(2) and THRESH(3) not read.
             active:          &[0, 1, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "FM Index"), (1, "Threshold"), (4, "AM Depth"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("FM Network: detects top-16 spectral partials and applies partial-pair AM modulation with sideband emission."),
         },

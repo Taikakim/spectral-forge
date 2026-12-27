@@ -22,6 +22,21 @@ prerelease cycle, not strict SemVer).
 - Pitch source and Snap persist per slot.
 - Bitwig check pending: `docs/superpowers/2026-12-22-pitch-hub-bitwig-checklist.md`.
 
+### Editor — 2026-12-27
+
+- Curve tabs are named per mode in every module with modes (UI spec §8), e.g. Chordification shows
+  Pull Strength / Threshold / Snap Depth / Mix. One word per meaning across modules; all base labels
+  in Title Case. Hover help, the Offset row and the graph header use the same names.
+- Circuit help text: modes 0 and 2 were swapped and several curve descriptions were wrong; rewritten
+  from the kernels. Chordification's SPREAD help was wrong (it is a depth, not a radius).
+- Offset slider: curves whose neutral is their maximum no longer have a dead upper half (it took
+  ~300 px of drag from the default before anything moved). Sound unchanged.
+- Mode popups (Harmony, Circuit, Life, Kinetics), the routing-cell amp popup and the module menu now
+  close when their button (or the same slot / cell) is clicked again.
+- Control strip under the graph (IN / OUT / MIX and the rows below) moved 5 px off the window edge.
+- Harmonic removed from the module menu: it was an empty pass-through placeholder. Old projects with
+  a Harmonic slot still load.
+
 ---
 
 ## [0.15.0] — 2026-05-09

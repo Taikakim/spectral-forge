@@ -18,10 +18,29 @@ pub fn curve_label_for(
         && curve_idx == 0
         && matches!(gain_mode, GainMode::Pull | GainMode::Match)
     {
-        "MIX"
+        "Mix"
     } else {
         default_label
     }
+}
+
+/// The name a curve tab shows for this slot right now: the mode's override from its
+/// `CurveLayout`, else the module's `curve_labels`, with Gain's Pull/Match rename applied.
+/// Use this everywhere a curve is named (tabs, tooltips, Offset row, help).
+pub fn visible_curve_label(
+    params: &crate::params::SpectralForgeParams,
+    module_type: ModuleType,
+    slot: usize,
+    curve_idx: usize,
+    gain_mode: GainMode,
+) -> &'static str {
+    let spec = crate::dsp::modules::module_spec(module_type);
+    let base = spec
+        .active_layout
+        .and_then(|f| f(params.slot_mode_byte(module_type, slot)).label_for(curve_idx as u8))
+        .or_else(|| spec.curve_labels.get(curve_idx).copied())
+        .unwrap_or("");
+    curve_label_for(module_type, curve_idx, gain_mode, base)
 }
 
 /// Paint a dashed polyline through `pts` with the given `stroke`.

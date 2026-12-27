@@ -137,3 +137,44 @@ pub fn open_at(ui: &mut Ui, row: usize, col: usize, pos: Pos2) {
     let key = ui.id().with("amp_popup");
     ui.data_mut(|d| d.insert_temp(key, AmpPopupState { open: true, row, col, pos }));
 }
+
+/// Open the popup, or close it when it is already open for the same target. Lets the
+/// button that opened the popup also close it (in addition to the Close button).
+pub fn toggle_at(ui: &mut Ui, row: usize, col: usize, pos: Pos2) {
+    let key = ui.id().with("amp_popup");
+    let st: AmpPopupState = ui.data(|d| d.get_temp(key).unwrap_or_default());
+    if st.open && st.row == row && st.col == col {
+        ui.data_mut(|d| d.insert_temp(key, AmpPopupState::default()));
+    } else {
+        open_at(ui, row, col, pos);
+    }
+}
+
+/// True while the popup is open (for tests and callers).
+pub fn is_open(ui: &Ui) -> bool {
+    let key = ui.id().with("amp_popup");
+    ui.data(|d| d.get_temp::<AmpPopupState>(key)).map_or(false, |s| s.open)
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::*;
+
+    fn in_frame<R>(ctx: &egui::Context, mut f: impl FnMut(&mut Ui) -> R) -> R {
+        let mut out = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { out = Some(f(ui)); });
+        });
+        out.unwrap()
+    }
+
+    #[test]
+    fn same_cell_toggles_other_cell_moves() {
+        let ctx = egui::Context::default();
+        let p = Pos2::new(10.0, 10.0);
+        assert!(in_frame(&ctx, |ui| { toggle_at(ui, 0, 1, p); is_open(ui) }));
+        assert!(!in_frame(&ctx, |ui| { toggle_at(ui, 0, 1, p); is_open(ui) }));
+        assert!(in_frame(&ctx, |ui| { toggle_at(ui, 0, 1, p); is_open(ui) }));
+        assert!(in_frame(&ctx, |ui| { toggle_at(ui, 2, 1, p); is_open(ui) }));
+    }
+}

@@ -31,7 +31,6 @@ const ASSIGNABLE: &[ModuleType] = &[
     ModuleType::Gain,
     ModuleType::MidSide,
     ModuleType::TransientSustainedSplit,
-    ModuleType::Harmonic,
     ModuleType::Future,
     ModuleType::Punch,
     ModuleType::Rhythm,
@@ -147,6 +146,18 @@ pub fn open_popup(ui: &mut Ui, slot: usize, pos: Pos2) {
     ui.data_mut(|d| d.insert_temp(key, PopupState { open: true, slot, pos }));
 }
 
+/// Open the popup, or close it when it is already open for the same slot, so a second
+/// right-click on the slot that opened it closes it again.
+pub fn toggle_popup(ui: &mut Ui, slot: usize, pos: Pos2) {
+    let key = ui.id().with("module_popup");
+    let st: PopupState = ui.data(|d| d.get_temp(key).unwrap_or_default());
+    if st.open && st.slot == slot {
+        ui.data_mut(|d| d.insert_temp(key, PopupState::default()));
+    } else {
+        open_popup(ui, slot, pos);
+    }
+}
+
 /// Yields `(curve_index, kind, value)` triples for every transform FloatParam
 /// that needs to be reset on module switch. `kind` is "tilt" | "offset" |
 /// "curvature". Caller (editor_ui.rs) iterates these and writes each via
@@ -235,7 +246,7 @@ fn module_browse_help(ty: ModuleType) -> &'static str {
         ModuleType::Gain                    => "Gain — per-bin spectral gain shaping. Add / Subtract / Pull / Match modes change how the GAIN curve is applied. Sidechain: yes (Pull/Match).",
         ModuleType::MidSide                 => "Mid/Side — per-bin balance, expansion, decorrelation, transient steering, and pan. Sidechain: no.",
         ModuleType::TransientSustainedSplit => "T/S Split — splits the slot's input into transient and sustained streams that feed virtual rows in the routing matrix. Max 2 active. Sidechain: no.",
-        ModuleType::Harmonic                => "Harmonic — pass-through that computes harmonic-grouping data for downstream Harmony slots. No curves. Sidechain: no.",
+        ModuleType::Harmonic                => "Harmonic — retired placeholder, no longer in the module menu. Passes audio through unchanged; kept only so older projects load. Use Harmony for harmonic effects.",
         ModuleType::Future                  => "Future — print-through and pre-echo from spectral history. Curve-driven leak/echo amplitudes. Sidechain: no.",
         ModuleType::Punch                   => "Punch — sidechain-driven spectral carving with neighbour fill. Direct mode carves at SC peaks; Inverse at troughs. Sidechain: yes (required).",
         ModuleType::Rhythm                  => "Rhythm — host-tempo-locked spectral gating. Euclidean / Arpeggiator / Phase Reset modes. Sidechain: no.",
@@ -248,5 +259,42 @@ fn module_browse_help(ty: ModuleType) -> &'static str {
         ModuleType::Harmony                 => "Harmony — pitch-class and partial restructuring. Chordification, undertone, companding, formant rotation, lifter, inharmonic, harmonic generator, shuffler. Sidechain: no.",
         ModuleType::Empty                   => "Empty — no module assigned. The slot passes through unchanged.",
         ModuleType::Master                  => "Master — output sum stage; cannot be reassigned.",
+    }
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::*;
+
+    /// Run `f` inside a headless egui frame and return its result.
+    fn in_frame<R>(ctx: &egui::Context, mut f: impl FnMut(&mut Ui) -> R) -> R {
+        let mut out = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { out = Some(f(ui)); });
+        });
+        out.unwrap()
+    }
+
+    fn is_open(ui: &Ui) -> bool {
+        let key = ui.id().with("module_popup");
+        ui.data(|d| d.get_temp::<PopupState>(key)).map_or(false, |s| s.open)
+    }
+
+    #[test]
+    fn harmonic_is_not_assignable() {
+        assert!(!ASSIGNABLE.contains(&ModuleType::Harmonic),
+            "Harmonic is a retired pass-through placeholder and must not be offered");
+        assert!(ASSIGNABLE.contains(&ModuleType::Harmony));
+    }
+
+    #[test]
+    fn toggle_opens_then_closes_for_same_slot_and_moves_for_another() {
+        let ctx = egui::Context::default();
+        let p = Pos2::new(10.0, 10.0);
+        assert!(in_frame(&ctx, |ui| { toggle_popup(ui, 2, p); is_open(ui) }));
+        assert!(!in_frame(&ctx, |ui| { toggle_popup(ui, 2, p); is_open(ui) }));
+        assert!(in_frame(&ctx, |ui| { toggle_popup(ui, 2, p); is_open(ui) }));
+        // Another slot while open: stays open, now for that slot.
+        assert!(in_frame(&ctx, |ui| { toggle_popup(ui, 5, p); is_open(ui) }));
     }
 }

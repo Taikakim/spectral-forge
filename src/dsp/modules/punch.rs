@@ -287,14 +287,14 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
         0 => super::CurveLayout {
             // Direct: peaks at sidechain maxima — carves and fills at detected peaks.
             active:          &[0, 1, 2, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Carve Depth"), (1, "Width"), (2, "Fill Shape"), (3, "Fill Boost"), (4, "Release"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Direct: carves notches at sidechain spectral peaks; fills neighbours with AMP_FILL boost."),
         },
         _ => super::CurveLayout {
             // Inverse: peaks at sidechain minima (1 - sc); same curves, inverted detection.
             active:          &[0, 1, 2, 3, 4, 5],
-            label_overrides: &[],
+            label_overrides: &[(0, "Carve Depth"), (1, "Width"), (2, "Fill Shape"), (3, "Fill Boost"), (4, "Release"), (5, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Inverse: carves notches at sidechain spectral troughs (inverted peaks); fills neighbours."),
         },

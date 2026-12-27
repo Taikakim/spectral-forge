@@ -62,8 +62,18 @@ Each slot has its own independent set of curves — switching slots also switche
 | MIX       | Dry/wet blend per bin (1.0 = fully wet)         |
 
 Which buttons are active depends on the selected slot's module type. A Dynamics slot shows
-THRESHOLD, RATIO, ATTACK, RELEASE, KNEE, and MIX. A Gain slot shows GAIN and SC SMOOTH.
+Threshold, Ratio, Attack, Release, Knee and Mix. A Gain slot shows Gain and Peak Hold.
 Unavailable curves are greyed out.
+
+In modules with modes (Harmony, Circuit, Life, Kinetics, Modulate, Rhythm, Geometry, Punch, Past,
+Future) the buttons are named for what each curve does in the current mode and change when you
+change the mode. For example, Harmony › Chordification shows Pull Strength, Threshold, Snap Depth
+and Mix. The same word means the same thing in every module: Mix is always wet/dry, Threshold is
+always a level below which nothing is touched. The hover help uses the same names.
+
+The **Offset** value under the graph only covers the part of the range that does something. For
+curves whose neutral value is already their maximum (Mix and most Depth or Strength curves at
+100 %), it runs from 100 % down to 0 %.
 
 ### Editing curves
 
@@ -293,12 +303,12 @@ The Gain module has four modes, selectable via the Mode row beneath the curve ar
 
 **Match** — `g` is a wet/dry mix clamped to `[0, 1]`, same meaning as Pull. At `g = 0` the module applies a smooth per-bin EQ curve derived from the ratio of ERB-smoothed SC to ERB-smoothed main (log-domain, re-exponentiated). Unlike Pull, the main's narrow harmonic peaks are preserved — Match only shifts the broad spectral balance toward the SC. Boost/cut is clamped to ±12 dB.
 
-### GAIN / MIX curve (context-dependent)
+### Gain / Mix curve (context-dependent)
 
 The first curve retitles itself by mode — both on the tab button and the "Editing: …" header — so the label matches what the curve actually controls:
 
 - **Add / Subtract** → the curve is labelled **GAIN** and the hover tooltip shows dB values.
-- **Pull / Match** → the curve is labelled **MIX**, because `g` is a clamped `[0, 1]` wet/dry, not a dB gain. The tooltip shows the effective mix percentage (`X% dry · Y% pull` or `match`). Draw above neutral = 100% dry (clamped); draw below neutral to apply the effect.
+- **Pull / Match** → the curve is labelled **Mix**, because `g` is a clamped `[0, 1]` wet/dry, not a dB gain. The tooltip shows the effective mix percentage (`X% dry · Y% pull` or `match`). Draw above neutral = 100% dry (clamped); draw below neutral to apply the effect.
 
 The second curve — **PEAK HOLD** — sets per-bin peak-hold time (1 ms to ~500 ms, log). It is live in **Pull** and **Match** (which both run the SC through the per-bin peak follower) and grayed/disabled in Add and Subtract. Longer hold prevents pumping on percussive SC material; shorter hold tracks detail.
 
@@ -354,7 +364,9 @@ set two rows; they appear only while the mode is Chordification.
 | Snap | By note | Each tracked note moves whole, as one harmonic series, so its timbre holds. Needs tonal material. |
 
 - Spectrum with By bin (the defaults) sounds exactly as it did before these rows existed.
-- THRESHOLD is the minimum level for a bin (By bin) or a note (By note) to be moved.
+- Curves: **Pull Strength** and **Snap Depth** together set how far a bin or note moves toward the
+  chord tone (they multiply; both at 100 % lands it on the chord tone). **Threshold** is the minimum
+  level for a bin (By bin) or a note (By note) to be moved. **Mix** is wet/dry.
 - By note in Linked stereo follows the left channel's notes on both channels, so a panned or wide source moves together and stays mono-safe. Independent and Mid/Side move each channel's own notes.
 - By note hears the plugin's dry input, meaning the signal as it enters Spectral Forge. After an
   earlier slot in the plugin that changes pitch, it moves the partials where they were at the input,

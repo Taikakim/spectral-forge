@@ -47,3 +47,41 @@ fn dynamics_threshold_offset_default_is_zero() {
     assert_eq!(off, 0.0,
         "Dynamics THRESHOLD offset default must remain 0.0 (not natural-at-max)");
 }
+
+/// The positive half of a natural-at-max curve's offset does nothing (display stays at y_max,
+/// audio returns the curve unchanged), so the slider must stop at 0. Before this the slider ran
+/// to +1 and the +1 load default sat ~300 px of drag above the first audible change.
+#[test]
+fn natural_at_max_offset_slider_has_no_dead_upper_half() {
+    use spectral_forge::editor::curve_config::offset_slider_range;
+    let modules = [
+        ModuleType::Dynamics, ModuleType::Freeze, ModuleType::PhaseSmear,
+        ModuleType::Contrast, ModuleType::Gain, ModuleType::MidSide,
+        ModuleType::TransientSustainedSplit,
+        ModuleType::Past, ModuleType::Geometry, ModuleType::Circuit,
+        ModuleType::Life, ModuleType::Modulate, ModuleType::Rhythm,
+        ModuleType::Punch, ModuleType::Harmony, ModuleType::Kinetics,
+        ModuleType::Future,
+    ];
+    for &m in &modules {
+        for gm in [GainMode::Add, GainMode::Pull] {
+            for c in 0..7 {
+                let cfg = curve_display_config(m, c, gm);
+                let (lo, hi) = offset_slider_range(&cfg);
+                assert_eq!(lo, -1.0);
+                if cfg.natural_at_max {
+                    assert_eq!(hi, 0.0, "{:?}/{}: natural-at-max slider must stop at 0", m, c);
+                    let anchors = (cfg.y_min, cfg.y_natural, cfg.y_max);
+                    for &g in &[0.0f32, 0.3, 1.0, 1.7] {
+                        for &o in &[0.0f32, 0.25, 0.5, 1.0] {
+                            assert_eq!((cfg.offset_fn)(g, o, anchors), g,
+                                "{:?}/{}: positive offset must be a no-op (g={g}, o={o})", m, c);
+                        }
+                    }
+                } else {
+                    assert_eq!(hi, 1.0, "{:?}/{}", m, c);
+                }
+            }
+        }
+    }
+}

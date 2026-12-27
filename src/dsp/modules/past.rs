@@ -58,31 +58,31 @@ pub fn active_layout(mode: u8) -> CurveLayout {
     match PastMode::try_from(mode).unwrap_or(PastMode::Granular) {
         PastMode::Granular => CurveLayout {
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[(1, "Age"), (3, "Smear")],
+            label_overrides: &[(0, "Blend"), (1, "Age"), (2, "Threshold"), (3, "Smear"), (4, "Mix")],
             help_for:        granular_help_for,
             mode_overview:   None,
         },
         PastMode::DecaySorter => CurveLayout {
             active:          &[0, 2, 3, 4],
-            label_overrides: &[(3, "Smooth")],
+            label_overrides: &[(0, "Level"), (2, "Threshold"), (3, "Smooth"), (4, "Mix")],
             help_for:        decay_sorter_help_for,
             mode_overview:   None,
         },
         PastMode::Convolution => CurveLayout {
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[(1, "Delay"), (3, "Kernel")],
+            label_overrides: &[(0, "Depth"), (1, "Delay"), (2, "Threshold"), (3, "Kernel"), (4, "Mix")],
             help_for:        convolution_help_for,
             mode_overview:   None,
         },
         PastMode::Reverse => CurveLayout {
             active:          &[0, 2, 3, 4],
-            label_overrides: &[(3, "Smear")],
+            label_overrides: &[(0, "Keep"), (2, "Threshold"), (3, "Smear"), (4, "Mix")],
             help_for:        reverse_help_for,
             mode_overview:   None,
         },
         PastMode::Stretch => CurveLayout {
             active:          &[0, 3, 4],
-            label_overrides: &[(3, "Smear")],
+            label_overrides: &[(0, "Keep"), (3, "Smear"), (4, "Mix")],
             help_for:        stretch_help_for,
             mode_overview:   None,
         },

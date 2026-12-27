@@ -396,6 +396,25 @@ pub struct SpectralForgeParams {
 }
 
 impl SpectralForgeParams {
+    /// The slot's mode as the `u8` that `ModuleSpec::active_layout` takes (0 for module types
+    /// without modes).
+    pub fn slot_mode_byte(&self, ty: crate::dsp::modules::ModuleType, slot: usize) -> u8 {
+        use crate::dsp::modules::ModuleType as T;
+        match ty {
+            T::Past     => self.slot_past_mode.lock()[slot]     as u8,
+            T::Future   => self.slot_future_mode.lock()[slot]   as u8,
+            T::Circuit  => self.slot_circuit_mode.lock()[slot]  as u8,
+            T::Life     => self.slot_life_mode.lock()[slot]     as u8,
+            T::Modulate => self.slot_modulate_mode.lock()[slot] as u8,
+            T::Rhythm   => self.slot_rhythm_mode.lock()[slot]   as u8,
+            T::Punch    => self.slot_punch_mode.lock()[slot]    as u8,
+            T::Harmony  => self.slot_harmony_mode.lock()[slot]  as u8,
+            T::Geometry => self.slot_geometry_mode.lock()[slot] as u8,
+            T::Kinetics => self.slot_kinetics_mode.lock()[slot] as u8,
+            _ => 0,
+        }
+    }
+
     fn make_tilt(name: &str) -> FloatParam {
         FloatParam::new(name, 0.0, FloatRange::Linear { min: -6.0, max: 6.0 })
             .with_smoother(SmoothingStyle::Linear(50.0))

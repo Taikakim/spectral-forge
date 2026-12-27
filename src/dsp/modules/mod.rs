@@ -523,6 +523,13 @@ pub struct CurveLayout {
     pub mode_overview: Option<&'static str>,
 }
 
+impl CurveLayout {
+    /// This mode's name for curve `idx`, if the layout overrides it.
+    pub fn label_for(&self, idx: u8) -> Option<&'static str> {
+        self.label_overrides.iter().find_map(|&(c, l)| if c == idx { Some(l) } else { None })
+    }
+}
+
 pub struct ModuleSpec {
     pub display_name:       &'static str,
     pub color_lit:          Color32,
@@ -597,7 +604,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0x50, 0xc0, 0xc4),
         color_dim: Color32::from_rgb(0x18, 0x40, 0x42),
         num_curves: 6,
-        curve_labels: &["THRESHOLD", "RATIO", "ATTACK", "RELEASE", "KNEE", "MIX"],
+        curve_labels: &["Threshold", "Ratio", "Attack", "Release", "Knee", "Mix"],
         supports_sidechain: true,
         wants_sidechain: false,
         panel_widget: None,
@@ -616,7 +623,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0x50, 0x80, 0xc8),
         color_dim: Color32::from_rgb(0x18, 0x28, 0x42),
         num_curves: 5,
-        curve_labels: &["LENGTH", "THRESHOLD", "PORTAMENTO", "RESISTANCE", "MIX"],
+        curve_labels: &["Length", "Threshold", "Portamento", "Resistance", "Mix"],
         supports_sidechain: true,
         wants_sidechain: false,
         panel_widget: None,
@@ -635,7 +642,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0x90, 0x60, 0xc8),
         color_dim: Color32::from_rgb(0x30, 0x20, 0x42),
         num_curves: 4,
-        curve_labels: &["AMOUNT", "PEAK HOLD", "MIX", "PHASE_RANGE"],
+        curve_labels: &["Smear Depth", "Peak Hold", "Mix", "Phase Range"],
         supports_sidechain: true,
         wants_sidechain: false,
         panel_widget: None,
@@ -657,7 +664,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         // (THRESHOLD / RATIO / ATTACK / RELEASE / KNEE / MIX) so the user
         // can dial in the underlying engine while we find good ranges.
         num_curves: 6,
-        curve_labels: &["THRESHOLD", "RATIO", "ATTACK", "RELEASE", "KNEE", "MIX"],
+        curve_labels: &["Threshold", "Ratio", "Attack", "Release", "Knee", "Mix"],
         supports_sidechain: false,
         wants_sidechain: false,
         #[cfg(feature = "dev-build")]
@@ -679,7 +686,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xc8, 0xa0, 0x50),
         color_dim: Color32::from_rgb(0x42, 0x34, 0x18),
         num_curves: 2,
-        curve_labels: &["GAIN", "PEAK HOLD"],
+        curve_labels: &["Gain", "Peak Hold"],
         supports_sidechain: true,
         wants_sidechain: false,
         panel_widget: None,
@@ -698,7 +705,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xc0, 0x50, 0xa0),
         color_dim: Color32::from_rgb(0x40, 0x18, 0x34),
         num_curves: 5,
-        curve_labels: &["BALANCE", "EXPANSION", "DECORREL", "TRANSIENT", "PAN"],
+        curve_labels: &["Balance", "Expansion", "Decorrelation", "Transient", "Pan"],
         supports_sidechain: false,
         wants_sidechain: false,
         panel_widget: None,
@@ -718,7 +725,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_dim: Color32::from_rgb(0x28, 0x38, 0x20),
         // 2026-05-08: SMOOTHNESS exposed (was hardcoded slow_coeff = 0.98).
         num_curves: 2,
-        curve_labels: &["SENSITIVITY", "SMOOTHNESS"],
+        curve_labels: &["Sensitivity", "Smoothness"],
         supports_sidechain: false,
         wants_sidechain: false,
         panel_widget: None,
@@ -756,7 +763,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0x60, 0xa0, 0xc8),
         color_dim: Color32::from_rgb(0x20, 0x34, 0x42),
         num_curves: 5,
-        curve_labels: &["AMOUNT", "TIME", "THRESHOLD", "SPREAD", "MIX"],
+        curve_labels: &["Amount", "Time", "Threshold", "Spread", "Mix"],
         supports_sidechain: false,
         wants_sidechain: false,
         panel_widget: None,
@@ -775,7 +782,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xe0, 0x70, 0x60),
         color_dim: Color32::from_rgb(0x48, 0x20, 0x20),
         num_curves: 6,
-        curve_labels: &["AMOUNT", "WIDTH", "FILL_MODE", "AMP_FILL", "HEAL", "MIX"],
+        curve_labels: &["Amount", "Width", "Fill Mode", "Amp Fill", "Heal", "Mix"],
         supports_sidechain: true,
         // First module to opt-in to sidechain auto-routing by default — fresh
         // Punch slot prompts the host to assign an aux input.
@@ -796,7 +803,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xc8, 0xb0, 0x60),
         color_dim: Color32::from_rgb(0x42, 0x38, 0x20),
         num_curves: 5,
-        curve_labels: &["AMOUNT", "DIVISION", "ATTACK_FADE", "TARGET_PHASE", "MIX"],
+        curve_labels: &["Amount", "Division", "Attack Fade", "Target Phase", "Mix"],
         supports_sidechain: false,
         wants_sidechain:    false,
         // Rhythm's Arpeggiator grid is rendered inline in the editor's
@@ -819,7 +826,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0x50, 0xb4, 0xa0),
         color_dim: Color32::from_rgb(0x18, 0x3c, 0x34),
         num_curves: 5,
-        curve_labels: &["AMOUNT", "MODE_CAP", "DAMP_REL", "THRESH", "MIX"],
+        curve_labels: &["Amount", "Mode Cap", "Damp Rel", "Threshold", "Mix"],
         supports_sidechain: false,
         wants_sidechain: false,
         panel_widget: None,
@@ -838,7 +845,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: crate::editor::theme::MODULATE_DOT_COLOR,
         color_dim: Color32::from_rgb(0x36, 0x1e, 0x3c),
         num_curves: 6,
-        curve_labels: &["AMOUNT", "REACH", "RATE", "THRESH", "AMPGATE", "MIX"],
+        curve_labels: &["Amount", "Reach", "Rate", "Threshold", "Amp Gate", "Mix"],
         supports_sidechain: true,
         wants_sidechain: true,
         #[cfg(feature = "dev-build")]
@@ -860,7 +867,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: crate::editor::theme::CIRCUIT_DOT_COLOR,
         color_dim: Color32::from_rgb(0x40, 0x2c, 0x18),
         num_curves: 5,
-        curve_labels: &["AMOUNT", "THRESH", "SPREAD", "RELEASE", "MIX"],
+        curve_labels: &["Amount", "Threshold", "Spread", "Release", "Mix"],
         supports_sidechain: false,
         wants_sidechain: false,
         #[cfg(feature = "dev-build")]
@@ -884,7 +891,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: crate::editor::theme::LIFE_DOT_COLOR,
         color_dim: Color32::from_rgb(0x1e, 0x36, 0x1c),
         num_curves: 5,
-        curve_labels: &["AMOUNT", "THRESHOLD", "SPEED", "REACH", "MIX"],
+        curve_labels: &["Amount", "Threshold", "Speed", "Reach", "Mix"],
         supports_sidechain: false,
         wants_sidechain: false,
         #[cfg(feature = "dev-build")]
@@ -906,7 +913,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xa0, 0x80, 0xb0),
         color_dim: Color32::from_rgb(0x30, 0x24, 0x38),
         num_curves: 5,
-        curve_labels: &["AMOUNT", "TIME", "THRESHOLD", "SPREAD", "MIX"],
+        curve_labels: &["Amount", "Time", "Threshold", "Spread", "Mix"],
         supports_sidechain: false,
         wants_sidechain:    false,
         panel_widget:       Some(crate::editor::past_panel::draw),
@@ -925,7 +932,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xc8, 0x80, 0x40),
         color_dim: Color32::from_rgb(0x44, 0x2a, 0x14),
         num_curves: 5,
-        curve_labels: &["STRENGTH", "MASS", "REACH", "DAMPING", "MIX"],
+        curve_labels: &["Strength", "Mass", "Reach", "Damping", "Mix"],
         supports_sidechain: true,
         wants_sidechain: false,
         #[cfg(feature = "dev-build")]
@@ -947,7 +954,7 @@ pub fn module_spec(ty: ModuleType) -> &'static ModuleSpec {
         color_lit: Color32::from_rgb(0xe0, 0xa0, 0x50),
         color_dim: Color32::from_rgb(0x48, 0x34, 0x18),
         num_curves: 6,
-        curve_labels: &["AMOUNT", "THRESHOLD", "STABILITY", "SPREAD", "COEFFICIENT", "MIX"],
+        curve_labels: &["Amount", "Threshold", "Stability", "Spread", "Coefficient", "Mix"],
         supports_sidechain: false,
         wants_sidechain: false,
         panel_widget: None,

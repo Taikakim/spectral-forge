@@ -35,6 +35,15 @@ pub struct CurveDisplayConfig {
     // Conversion logic lives in gain_to_display() / screen_y_to_physical() in curve.rs.
 }
 
+/// Live range of the offset slider for this curve. Natural-at-max curves ignore any positive
+/// offset (their `offset_fn` returns `g` for `o >= 0`, and the display stays at `y_max`), so
+/// their slider covers only `-1..=0`. Values above 0 that were stored earlier read as 0, which
+/// sounds the same. Without this the slider had a dead upper half: from the +1 load default
+/// it took ~300 px of drag before anything moved.
+pub fn offset_slider_range(cfg: &CurveDisplayConfig) -> (f32, f32) {
+    if cfg.natural_at_max { (-1.0, 0.0) } else { (-1.0, 1.0) }
+}
+
 /// Return the display config for a given module type, curve index, and gain mode.
 /// Every module's every curve must have an entry — add one before writing any
 /// display code for a new module type.

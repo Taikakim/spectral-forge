@@ -1241,7 +1241,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT (delay mix), THRESH (dither amount), RELEASE (LP alpha), MIX.
             // SPREAD(2) reserved for a future phase; not read by this kernel.
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Delay Depth"), (1, "Dither"), (3, "Stage Speed"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("BBD-style bin delay: cascades magnitude through 4 LP stages with chip-noise dither."),
         },
@@ -1250,7 +1250,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT (attenuation depth), THRESH (latch high threshold), RELEASE (hysteresis gap), MIX.
             // SPREAD(2) reserved for a future phase; not read by this kernel.
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Latch Depth"), (1, "Threshold"), (3, "Hysteresis"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Schmitt trigger: per-bin hysteresis latch attenuates bins below a threshold gap."),
         },
@@ -1259,7 +1259,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT (deadzone width), MIX only.
             // THRESH(1), SPREAD(2), RELEASE(3) explicitly unused by this kernel.
             active:          &[0, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Deadzone"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Crossover distortion: C¹-smooth deadzone silences bins below the deadzone, phase-preserving above."),
         },
@@ -1268,7 +1268,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT (drive scale), RELEASE (time-constant scale), MIX.
             // THRESH(1), SPREAD(2) unused by Vactrol v1.
             active:          &[0, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Drive"), (3, "Release"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Vactrol: cascaded fast/slow opto-coupler caps apply soft-saturating gain per bin."),
         },
@@ -1276,7 +1276,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // TransformerSaturation: magnitude smoother → tanh soft-clip → 3-tap spread.
             // Reads all 5 curves: AMOUNT (drive), THRESH (knee), SPREAD (leak strength), RELEASE (tau), MIX.
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Drive"), (1, "Knee"), (2, "Flux Leak"), (3, "Smoothing"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Transformer saturation: per-bin tanh soft-clip with magnitude smoothing and spectral spread."),
         },
@@ -1285,7 +1285,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT, THRESH (energy threshold), RELEASE (recovery tau), MIX.
             // SPREAD(2) unused by Power Sag.
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Sag Depth"), (1, "Threshold"), (3, "Release"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Power sag: energy above threshold drives a sag envelope; hot bins absorb more gain reduction."),
         },
@@ -1294,7 +1294,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT, THRESH (temp gate), RELEASE (drift tau), MIX.
             // SPREAD(2) unused by Component Drift.
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Drift Depth"), (1, "Threshold"), (3, "Drift Time"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Component drift: pseudo-random per-bin gain wander driven by LFSR; hot bins drift further."),
         },
@@ -1303,7 +1303,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT (raw vs spread blend), SPREAD (leak strength), MIX.
             // THRESH(1), RELEASE(3) unused by PCB Crosstalk.
             active:          &[0, 2, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Depth"), (2, "Leak"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("PCB crosstalk: bins bleed energy into neighbours via a 3-tap spread stencil."),
         },
@@ -1312,7 +1312,7 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // Reads AMOUNT (limiter depth), THRESH (rate cap), RELEASE (phase scramble gain), MIX.
             // SPREAD(2) unused by Slew Distortion.
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Limit Depth"), (1, "Rate Limit"), (3, "Scramble"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Slew distortion: caps the per-hop magnitude rate of change; excess slew scrambles phase."),
         },
@@ -1320,14 +1320,14 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
             // BiasFuzz: DC-offset envelope shifts zero point, asymmetric tanh clip + spread.
             // Reads all 5 curves: AMOUNT (drive), THRESH (top rail), SPREAD (bias bleed), RELEASE (tau), MIX.
             active:          &[0, 1, 2, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Drive"), (1, "Top Rail"), (2, "Bias Bleed"), (3, "Release"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("Bias fuzz: per-bin DC offset envelope drives asymmetric tanh clipping with optional spectral spread."),
         },
         _ => super::CurveLayout {
             // Out-of-range: fall back to BbdBins layout.
             active:          &[0, 1, 3, 4],
-            label_overrides: &[],
+            label_overrides: &[(0, "Delay Depth"), (1, "Dither"), (3, "Stage Speed"), (4, "Mix")],
             help_for:        |_| "",
             mode_overview:   Some("BBD-style bin delay: cascades magnitude through 4 LP stages with chip-noise dither."),
         },

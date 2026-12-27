@@ -212,6 +212,24 @@ pub fn open_at(ui: &mut Ui, slot: usize, pos: Pos2) {
     ui.data_mut(|d| d.insert_temp(key, HarmonyPopupState { open: true, slot, pos }));
 }
 
+/// Open the popup, or close it when it is already open for the same target. Lets the
+/// button that opened the popup also close it (in addition to the Close button).
+pub fn toggle_at(ui: &mut Ui, slot: usize, pos: Pos2) {
+    let key = egui::Id::new("harmony_popup_state");
+    let st: HarmonyPopupState = ui.data(|d| d.get_temp(key).unwrap_or_default());
+    if st.open && st.slot == slot {
+        ui.data_mut(|d| d.insert_temp(key, HarmonyPopupState::default()));
+    } else {
+        open_at(ui, slot, pos);
+    }
+}
+
+/// True while the popup is open (for tests and callers).
+pub fn is_open(ui: &Ui) -> bool {
+    let key = egui::Id::new("harmony_popup_state");
+    ui.data(|d| d.get_temp::<HarmonyPopupState>(key)).map_or(false, |s| s.open)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +292,30 @@ mod tests {
     fn submodes_count_is_three() {
         assert_eq!(INHARMONIC_SUBMODES.len(), 3,
             "expected exactly 3 HarmonyInharmonicSubmode variants");
+    }
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::*;
+
+    fn in_frame<R>(ctx: &egui::Context, mut f: impl FnMut(&mut Ui) -> R) -> R {
+        let mut out = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { out = Some(f(ui)); });
+        });
+        out.unwrap()
+    }
+
+    /// The button that opens the popup closes it again for the same slot; for another slot
+    /// it moves the popup instead of closing it.
+    #[test]
+    fn button_toggles_popup() {
+        let ctx = egui::Context::default();
+        let p = Pos2::new(10.0, 10.0);
+        assert!(in_frame(&ctx, |ui| { toggle_at(ui, 1, p); is_open(ui) }));
+        assert!(!in_frame(&ctx, |ui| { toggle_at(ui, 1, p); is_open(ui) }));
+        assert!(in_frame(&ctx, |ui| { toggle_at(ui, 1, p); is_open(ui) }));
+        assert!(in_frame(&ctx, |ui| { toggle_at(ui, 3, p); is_open(ui) }));
     }
 }

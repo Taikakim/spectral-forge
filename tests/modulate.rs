@@ -6,7 +6,7 @@ fn modulate_module_spec_present() {
     assert_eq!(spec.display_name, "Modulate");
     assert_eq!(spec.num_curves, 6);
     assert_eq!(spec.curve_labels.len(), 6);
-    assert_eq!(spec.curve_labels, &["AMOUNT", "REACH", "RATE", "THRESH", "AMPGATE", "MIX"]);
+    assert_eq!(spec.curve_labels, &["Amount", "Reach", "Rate", "Threshold", "Amp Gate", "Mix"]);
     assert!(spec.supports_sidechain, "Modulate must support sidechain (RM/Diode RM modes)");
     assert!(spec.wants_sidechain, "RM/Diode RM modes need sidechain auto-routed");
 }

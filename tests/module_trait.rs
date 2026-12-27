@@ -36,12 +36,12 @@ fn module_trait_types_exist() {
 #[test]
 fn curve_labels_post_refactor() {
     use spectral_forge::dsp::modules::{module_spec, ModuleType};
-    assert_eq!(module_spec(ModuleType::Gain).curve_labels, &["GAIN", "PEAK HOLD"]);
-    assert_eq!(module_spec(ModuleType::PhaseSmear).curve_labels, &["AMOUNT", "PEAK HOLD", "MIX", "PHASE_RANGE"]);
+    assert_eq!(module_spec(ModuleType::Gain).curve_labels, &["Gain", "Peak Hold"]);
+    assert_eq!(module_spec(ModuleType::PhaseSmear).curve_labels, &["Smear Depth", "Peak Hold", "Mix", "Phase Range"]);
     // 2026-05-08: Contrast extended to 6 curves mirroring Dynamics for
     // prototyping (THRESHOLD/RATIO/ATTACK/RELEASE/KNEE/MIX).
     assert_eq!(module_spec(ModuleType::Contrast).curve_labels,
-        &["THRESHOLD", "RATIO", "ATTACK", "RELEASE", "KNEE", "MIX"]);
+        &["Threshold", "Ratio", "Attack", "Release", "Knee", "Mix"]);
     assert_eq!(module_spec(ModuleType::Contrast).num_curves, 6);
 }
 
@@ -448,8 +448,8 @@ fn geometry_module_spec() {
     assert_eq!(spec.display_name, "Geometry");
     assert_eq!(spec.num_curves, 5);
     assert_eq!(spec.curve_labels.len(), 5);
-    assert_eq!(spec.curve_labels[0], "AMOUNT");
-    assert_eq!(spec.curve_labels[4], "MIX");
+    assert_eq!(spec.curve_labels[0], "Amount");
+    assert_eq!(spec.curve_labels[4], "Mix");
     assert!(!spec.wants_sidechain);
     assert!(!spec.supports_sidechain);
     assert!(spec.panel_widget.is_none());
@@ -486,11 +486,11 @@ fn life_module_spec_present() {
     assert_eq!(spec.display_name, "LIFE");
     assert_eq!(spec.num_curves, 5);
     assert_eq!(spec.curve_labels.len(), 5);
-    assert_eq!(spec.curve_labels[0], "AMOUNT");
-    assert_eq!(spec.curve_labels[1], "THRESHOLD");
-    assert_eq!(spec.curve_labels[2], "SPEED");
-    assert_eq!(spec.curve_labels[3], "REACH");
-    assert_eq!(spec.curve_labels[4], "MIX");
+    assert_eq!(spec.curve_labels[0], "Amount");
+    assert_eq!(spec.curve_labels[1], "Threshold");
+    assert_eq!(spec.curve_labels[2], "Speed");
+    assert_eq!(spec.curve_labels[3], "Reach");
+    assert_eq!(spec.curve_labels[4], "Mix");
     assert!(!spec.wants_sidechain, "Life is not a sidechain-driven module");
     assert!(spec.writes_bin_physics, "Life writes crystallization/bias/displacement");
 }
@@ -559,7 +559,7 @@ fn circuit_spec_has_5_curves_with_spread_and_writes_bin_physics() {
     use spectral_forge::dsp::modules::{module_spec, ModuleType};
     let spec = module_spec(ModuleType::Circuit);
     assert_eq!(spec.num_curves, 5);
-    assert_eq!(spec.curve_labels, &["AMOUNT", "THRESH", "SPREAD", "RELEASE", "MIX"]);
+    assert_eq!(spec.curve_labels, &["Amount", "Threshold", "Spread", "Release", "Mix"]);
     assert!(spec.writes_bin_physics, "Phase 5c retrofit opts into BinPhysics writer schedule");
     assert!(!spec.supports_sidechain, "Circuit v1 has no sidechain modes");
     assert!(!spec.wants_sidechain);
@@ -1462,7 +1462,7 @@ fn past_module_spec_present() {
     let spec = module_spec(ModuleType::Past);
     assert_eq!(spec.display_name, "PAST");
     assert_eq!(spec.num_curves, 5);
-    assert_eq!(spec.curve_labels, &["AMOUNT", "TIME", "THRESHOLD", "SPREAD", "MIX"]);
+    assert_eq!(spec.curve_labels, &["Amount", "Time", "Threshold", "Spread", "Mix"]);
     assert!(!spec.supports_sidechain, "Past v1 does not consume sidechain");
 }
 
@@ -1474,11 +1474,11 @@ fn kinetics_module_spec_present() {
     assert_eq!(spec.display_name, "KINETICS");
     assert_eq!(spec.num_curves, 5);
     assert_eq!(spec.curve_labels.len(), 5);
-    assert_eq!(spec.curve_labels[0], "STRENGTH");
-    assert_eq!(spec.curve_labels[1], "MASS");
-    assert_eq!(spec.curve_labels[2], "REACH");
-    assert_eq!(spec.curve_labels[3], "DAMPING");
-    assert_eq!(spec.curve_labels[4], "MIX");
+    assert_eq!(spec.curve_labels[0], "Strength");
+    assert_eq!(spec.curve_labels[1], "Mass");
+    assert_eq!(spec.curve_labels[2], "Reach");
+    assert_eq!(spec.curve_labels[3], "Damping");
+    assert_eq!(spec.curve_labels[4], "Mix");
     assert!(spec.supports_sidechain, "Kinetics declares supports_sidechain");
     assert!(!spec.wants_sidechain, "Kinetics opt-in via mode/source");
     assert!(spec.writes_bin_physics, "Kinetics writes mass/displacement/velocity/temperature/phase_momentum");
@@ -2773,7 +2773,7 @@ fn harmony_module_type_exists_and_specs() {
     assert_eq!(spec.num_curves, 6);
     assert_eq!(
         spec.curve_labels,
-        &["AMOUNT", "THRESHOLD", "STABILITY", "SPREAD", "COEFFICIENT", "MIX"]
+        &["Amount", "Threshold", "Stability", "Spread", "Coefficient", "Mix"]
     );
     let m = create_module(ModuleType::Harmony, 48_000.0, 2048);
     assert_eq!(m.module_type(), ModuleType::Harmony);

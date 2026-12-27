@@ -462,51 +462,68 @@ When adding a new mode-bearing module:
 - [ ] Verify the active set matches what the DSP actually consumes — a curve listed as active but ignored by DSP, or read by DSP but not in `active`, is the *same kind* of bug the legacy "always show 5 tabs" approach produced. The whole point of `active` is that it tells the truth.
 - [ ] Add a `tests/<module>_layout.rs` regression assertion: every visible curve in every layout has non-empty `help_for(idx)`.
 
-### Mode-specific curve names — required, mostly missing (Kim, 2026-12-27)
+### Mode-specific curve names (Kim, 2026-12-27) — implemented 2026-12-27
 
-**Rule.** Every curve tab in the top bar is named for what that curve does *in the current
-mode*, not with the module's generic slot name. Example: Harmony › Chordification's AMOUNT
-should read something like "Pull Strength", and its SPREAD something like "Snap Radius".
-The names follow the `active_layout` mode switch exactly as the tab set already does.
+**Rule.** Every curve tab is named for what that curve does *in the current mode*, not with the
+module's generic slot name (Harmony › Chordification: AMOUNT → "Pull Strength"). Names follow the
+`active_layout` mode switch exactly as the tab set does.
 
 **Consistency across modules.**
-- The same meaning gets the same word in every module. Pick one term per concept and reuse it.
-  For example, use "Mix" everywhere for wet/dry, and "Threshold" only for a level gate in dB.
-- A different meaning gets a different word, even when it sits on the same curve index.
-- Keep names short enough for the tab button at the narrowest editor width: aim for 14 characters or fewer.
-- The curve's axis unit and hover text (§1, §3) must agree with the new name. If a mode reuses a
-  curve with a different physical meaning, the display config needs that mode's range and unit as
-  well, not only a new label. Treat that as part of the same change.
-- The per-curve help text (`help_for`) is written at the same time, using the same term.
+- The same meaning gets the same word in every module (glossary below); a different meaning gets a
+  different word, even on the same curve index.
+- Names are Title Case, at most 14 characters. Module base `curve_labels` are Title Case too.
+- Every active curve of every mode has an override, so no generic name shows through.
+- The name is used everywhere a curve is named: tab, graph header, Offset row, hover help. Code:
+  `editor::curve::visible_curve_label` (override, else `curve_labels`, plus Gain's Pull/Match "Mix").
+- Help text uses the same name: table entries read "Mode · Name — …".
+- Open: the axis unit and range (§1) are still per curve index, not per mode. Where a mode gives a
+  curve a different physical meaning, the display range can disagree with the name (see the range
+  note below).
 
-**Current state (audit 2026-12-27).** The mechanism exists and works. `label_overrides` in
-`CurveLayout` is read by the top bar in `editor_ui.rs`, and Past is the only module that uses
-it. Every other mode-bearing module ships empty `label_overrides: &[]`, so the tabs show the
-generic names. Per-mode help text mostly exists already. It lives either in the layout's
-`help_for` (Past, Future) or in the central `multi_mode_curve_help` table in
-`editor/help_box.rs` (all the others). It uses the generic names too, for example
-"Phase Phaser · AMOUNT — …".
+**Glossary.**
 
-| Module | Modes | Name overrides | Per-mode help |
-|---|---|---|---|
-| Past | 5 | done | `help_for` |
-| Future | 2 | none | `help_for` |
-| Harmony | 8 | none | help_box table |
-| Circuit | 11 | none | help_box table |
-| Life | 10 | none | help_box table |
-| Kinetics | 8 | none | help_box table |
-| Modulate | 8 | none | help_box table |
-| Rhythm | 3 | none | help_box table |
-| Geometry | 2 | none | help_box table |
-| Punch | 2 | none | help_box table |
+| Word | Meaning |
+|---|---|
+| Mix | wet/dry blend |
+| Threshold | level gate: quieter bins or peaks are left alone |
+| Depth | how strongly the effect is applied (generic, when nothing more specific fits) |
+| Strength | force of a pull, push or spring |
+| Drive | input level into a saturator or clipper |
+| Reach | how far, in bins, energy moves, swaps or leaks |
+| Width | width of a notch, well or window |
+| Decay | fall-off between successive generated partials |
+| Release | recovery time |
+| Rate / Speed | speed of a periodic or time-driven process |
+| Damping | friction / settling |
+| Level | level of added (generated) content |
+| Count | number of generated items |
 
-**To do when this is picked up.**
-1. Write one glossary table here: concept, then the chosen term.
-2. Fill `label_overrides` for every mode, starting with Harmony, and rename the curve in its
-   help text to match ("Chordification · Pull Strength — …").
-3. Check each name against what the DSP actually reads.
-4. Add a test asserting non-empty help for every active curve (the checklist item above) and
-   no tab label over the length limit.
+**Done.** Overrides for all 10 mode-bearing modules (Harmony, Modulate, Kinetics, Life, Circuit,
+Rhythm, Geometry, Punch, Future, Past), each checked against the curves the kernel reads. Test
+`editor::help_box::curve_name_tests` asserts a name of 14 characters or fewer and matching help
+for every active curve of every mode.
+
+**Found while doing it.**
+- The Circuit help table had modes 0 and 2 swapped, and wrong meanings for BBD, Schmitt and Slew
+  curves. Rewritten from the kernels.
+- Chordification SPREAD is not a radius: it multiplies AMOUNT (`snap = amt · s`, both 0..1), so it
+  is named "Snap Depth".
+- Harmony at default curves (measured through the pipeline, `tests/harmony_modes_effect.rs`):
+  Formant Rotation makes no change at all, Lifter effectively none, and Companding is very faint
+  (its maximum cut is 2.5 dB). Lifter's Envelope Gain at 2.0 makes the output 27 dB louder.
+  Decisions on defaults and safe ranges are with Kim.
+
+**Offset slider range.** For natural-at-max curves (§C-1 of the 2026-05-07 sweep: offset default
++1), the positive offset half is a no-op in both display and audio. The slider covers only −1..0
+for them (`curve_config::offset_slider_range`); stored values above 0 read as 0, which sounds the same.
+
+**Range note (open, Kim 2026-12-27).** Bells can be drawn far above the visible area (node range
+−2..+2). Some mode curves really use gains above the displayed maximum: Undertone, Harmonic
+Generator and Inharmonic Depth up to 4×; Lifter gains up to 4×; Harmony SPREAD-slot curves up to 2×
+in Shuffler, Undertone and Harmonic Generator. Other modules have such curves too (e.g. Modulate
+Phase Depth 0..2×, Swap Reach 0..4×), while every Mix and Chordification's curves clamp at the
+displayed 100 %. Not yet surveyed curve by curve. Options under discussion: per-mode display ranges
+matched to what the kernel reads, or a 2×/4× zoom.
 
 ## 9. Lessons learned (2026-05-08)
 

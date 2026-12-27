@@ -223,6 +223,8 @@ pub const AMP_DOT_RADIUS: f32 = 2.5;
 // ─── Help-box panel (right of FX matrix) ─────────────────────────────────────
 
 pub const HELP_BOX_WIDTH:        f32     = 240.0;
+/// Left margin of the control strip under the curve graph (IN / OUT / MIX row and the rows below).
+pub const CONTROL_STRIP_LEFT_PAD: f32 = 5.0;
 pub const HELP_BOX_PADDING:      f32     = 8.0;
 pub const FONT_SIZE_HELP_HEAD:   f32     = 12.0;
 pub const FONT_SIZE_HELP_BODY:   f32     = 10.0;
