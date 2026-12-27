@@ -6,9 +6,17 @@ use super::{ModuleContext, ModuleType, SpectralModule};
 pub const MAX_PEAKS:        usize = 32;
 pub const MAX_DRIFT_SITES:  usize = 64;
 /// Direct: carve depth at Carve Depth 100 % (gain 1.0), the share of a bin's level cut at a
-/// sidechain peak. Gain 2.0 reaches a full mute. (Direct finds up to 32 peaks in the loud part of
-/// the spectrum, so a full mute at 100 % took most of the signal with it.)
+/// sidechain peak. Gain 2.0 still reaches a full mute. (Direct finds up to 32 peaks in the loud
+/// part of the spectrum, so a full mute at 100 % took most of the signal with it.)
 const DIRECT_CARVE_AT_100: f32 = 0.3;
+
+/// Carve depth (0..1) for a Carve Depth curve gain. Inverse: the gain itself. Direct: 0 .. 0.3 over
+/// gain 0..1, then 0.3 .. 1.0 over gain 1..2.
+fn carve_depth(amount_g: f32, direct: bool) -> f32 {
+    let g = amount_g.clamp(0.0, 2.0);
+    if !direct { return g.min(1.0); }
+    if g <= 1.0 { g * DIRECT_CARVE_AT_100 } else { DIRECT_CARVE_AT_100 + (g - 1.0) * (1.0 - DIRECT_CARVE_AT_100) }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PunchMode {
@@ -161,17 +169,14 @@ impl SpectralModule for PunchModule {
         let width_g = width_curve.get(probe_k).copied().unwrap_or(1.0).clamp(0.0, 2.0);
         let half_w  = ((width_g * 4.0).round() as usize).max(1).min(16);
         // Inverse carves at the sidechain's troughs (mostly empty spectrum): full depth at 100 %.
-        let carve_scale = match self.mode {
-            PunchMode::Direct  => DIRECT_CARVE_AT_100,
-            PunchMode::Inverse => 1.0,
-        };
+        let direct = self.mode == PunchMode::Direct;
 
         let hop_dt   = ctx.fft_size as f32 / ctx.sample_rate / 4.0; // OVERLAP=4
         let smooth_a = (-hop_dt / 0.005).exp(); // 5 ms attack
 
         for k in 0..n {
             let amount_g = amount_curve.get(k).copied().unwrap_or(1.0).clamp(0.0, 2.0);
-            let depth    = (amount_g * carve_scale).clamp(0.0, 1.0);
+            let depth    = carve_depth(amount_g, direct);
             let ampfl_g  = ampfl_curve.get(k).copied().unwrap_or(1.0).clamp(0.0, 4.0);
             let amp_fill = ampfl_g; // neutral=1.0
             let heal_g   = heal_curve.get(k).copied().unwrap_or(1.0).clamp(0.0067, 2.0);  // 0.0067 * 150 ≈ 1 ms

@@ -690,15 +690,15 @@ fn all_offset_fns_are_neutral_at_zero() {
 }
 
 #[test]
-fn future_print_through_amount_default_probes_50_pct() {
+fn future_print_through_amount_default_probes_80_pct() {
     let mut m = create_module(ModuleType::Future, SAMPLE_RATE, FFT_SIZE);
     let nc = m.num_curves();
     // Mode defaults to PrintThrough.
     let probe = run_case(&mut m, nc, 0, 1.0);  // AMOUNT_gain=1.0
     let observed = probe.amount_pct.expect("future must probe amount_pct");
     assert!(
-        (observed - 50.0).abs() < 0.5,
-        "PrintThrough AMOUNT=1.0 should give amount_pct≈50.0, got {}", observed,
+        (observed - 80.0).abs() < 0.5,
+        "PrintThrough AMOUNT=1.0 should give amount_pct≈80.0, got {}", observed,
     );
 }
 
