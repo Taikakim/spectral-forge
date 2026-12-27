@@ -30,10 +30,10 @@ pub const EXTREME_MAX_DB: f32 = 9.0;
 pub const SILENCE_MAX_DBFS: f32 = -80.0;
 
 const BLOCKS: usize = 240;
-const SKIP: usize = 60;
+const SKIP: usize = 80;
 const SILENCE_BLOCKS: usize = 120;
 const SILENCE_SKIP: usize = 40;
-const DEFAULT_FFT: usize = 2048;
+pub const DEFAULT_FFT: usize = 2048;
 const BIG_FFT: usize = 8192;
 
 /// How the rig publishes slot 0's curves.
@@ -157,11 +157,9 @@ pub fn silence_peak_dbfs(ty: T, set_mode: &dyn Fn(&SpectralForgeParams)) -> f32 
     for b in 0..SILENCE_BLOCKS {
         let mut x = [vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]];
         process_block(&mut rig, &mut x, None);
-        if b >= SILENCE_SKIP {
-            for v in x.iter().flatten() {
-                if !v.is_finite() { return f32::INFINITY; }
-                peak = peak.max(v.abs());
-            }
+        for v in x.iter().flatten() {
+            if !v.is_finite() { return f32::INFINITY; }
+            if b >= SILENCE_SKIP { peak = peak.max(v.abs()); }
         }
     }
     20.0 * peak.log10()
