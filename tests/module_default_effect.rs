@@ -13,6 +13,7 @@ use common::module_survey::*;
 use common::pipeline_rig::BLOCK;
 use spectral_forge::dsp::modules::ModuleType as T;
 use spectral_forge::dsp::modules::module_spec;
+use spectral_forge::params::StereoLink;
 
 /// Runs `f` on a thread with a 256 MB stack (the pipeline and its modules are large).
 fn big_stack(f: impl FnOnce() + Send + 'static) {
@@ -301,6 +302,42 @@ fn life_level_does_not_pump_per_block() {
                 if v.is_finite() && !(*v >= -6.0 && *v <= 3.0) {
                     fails.push(format!("{mode}: block {i} level {v:.1} dB (want -6..3)"));
                     break;
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// Life's velocity modes (Non-Newtonian, Stiction) must see each channel's own change over time,
+/// not the difference between the two channels: with clearly different left and right (hard-panned
+/// quiet right, unrelated content, Mid/Side with a quiet side) the steady-state level of each channel stays in -6..+3 dB.
+#[test]
+fn life_velocity_modes_ignore_the_other_channel() {
+    big_stack(|| {
+        // (name, stereo mode, right-channel gain, right-channel seed)
+        let cases: [(&str, StereoLink, f32, u32); 5] = [
+            ("Linked, right 20 dB down", StereoLink::Linked, 0.1, 1),
+            ("Linked, unrelated right", StereoLink::Linked, 1.0, 5),
+            ("Independent, right 20 dB down", StereoLink::Independent, 0.1, 1),
+            ("Mid/Side, side about M/8", StereoLink::MidSide, 0.6, 1),
+            ("Mid/Side, unrelated right", StereoLink::MidSide, 0.8, 5),
+        ];
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Life) {
+            if !matches!(mode.as_str(), "NonNewtonian" | "Stiction") { continue; }
+            for &(name, link, rg, rseed) in &cases {
+                let input = |b: usize| {
+                    let l = rich(b * BLOCK, BLOCK, 1);
+                    let r = rich(b * BLOCK, BLOCK, rseed);
+                    [l[0].clone(), r[1].iter().map(|v| v * rg).collect::<Vec<f32>>()]
+                };
+                let lv = measure_channels(T::Life, &*f, link, &input);
+                eprintln!("{mode}, {name}: L {:.1} dB, R {:.1} dB", lv[0], lv[1]);
+                for (ch, v) in lv.iter().enumerate() {
+                    if !(*v >= -6.0 && *v <= 3.0) {
+                        fails.push(format!("{mode}, {name}: channel {ch} level {v:.1} dB (want -6..3)"));
+                    }
                 }
             }
         }

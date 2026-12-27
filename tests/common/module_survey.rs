@@ -19,7 +19,8 @@ use spectral_forge::bridge::SharedState;
 use spectral_forge::dsp::modules::ModuleType as T;
 use spectral_forge::dsp::modules::*;
 use spectral_forge::dsp::pipeline::{Pipeline, MAX_NUM_BINS};
-use nih_plug::prelude::Params;
+use nih_plug::prelude::{EnumParam, Params};
+use spectral_forge::params::StereoLink;
 use spectral_forge::params::SpectralForgeParams;
 
 pub const SLOT: usize = 0;
@@ -47,7 +48,13 @@ enum Curves {
 }
 
 fn make_rig(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), fft: usize, curves: Curves) -> Rig {
-    let params = SpectralForgeParams::default();
+    make_rig_linked(ty, set_mode, fft, curves, StereoLink::Linked)
+}
+
+fn make_rig_linked(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), fft: usize, curves: Curves, link: StereoLink) -> Rig {
+    let mut params = SpectralForgeParams::default();
+    // The only way to set an enum param without a host is to build it with the value.
+    params.stereo_link = EnumParam::new("Stereo Link", link);
     let mut types = [T::Empty; 9];
     types[SLOT] = ty;
     types[8] = T::Master;
@@ -228,6 +235,32 @@ pub fn block_levels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), blocks: usiz
         out.push(if er > 1e-12 { (10.0 * (ew.max(1e-30) / er).log10()) as f32 } else { f32::NAN });
     }
     out
+}
+
+/// Per-channel level (wet / empty-slot energy, dB) of `ty` + mode over blocks `SKIP..BLOCKS` for a
+/// stereo input of your own (`input(block)` returns that block's L and R), with the given stereo
+/// mode (the empty-slot reference stays Linked: Linked and Mid/Side are transparent when the slot
+/// is empty). For checks that the two channels do not influence each other.
+pub fn measure_channels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), link: StereoLink, input: &dyn Fn(usize) -> [Vec<f32>; 2]) -> [f32; 2] {
+    let mut wet = make_rig_linked(ty, set_mode, DEFAULT_FFT, Curves::Defaults, link);
+    let mut dry = make_rig(T::Empty, &|_| {}, DEFAULT_FFT, Curves::Defaults);
+    let (mut ew, mut er) = ([0.0f64; 2], [0.0f64; 2]);
+    for b in 0..BLOCKS {
+        let x = input(b);
+        let mut a = x.clone();
+        let mut c = x;
+        process_block(&mut wet, &mut a, None);
+        process_block(&mut dry, &mut c, None);
+        if b >= SKIP {
+            for ch in 0..2 {
+                for (p, q) in a[ch].iter().zip(&c[ch]) {
+                    er[ch] += (*q as f64).powi(2);
+                    ew[ch] += (*p as f64).powi(2);
+                }
+            }
+        }
+    }
+    [0, 1].map(|ch| (10.0 * (ew[ch].max(1e-30) / er[ch].max(1e-30)).log10()) as f32)
 }
 
 /// Every curve of slot 0 flat at `gain`: (all output finite, level dB against the empty slot).

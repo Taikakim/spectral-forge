@@ -866,8 +866,8 @@ fn life_non_newtonian_limits_fast_transients() {
     );
 
     // Expected math: relative velocity = 1.5 / (2.0 + 1.5 + 0.05 * 5.12) = 0.40, rate limit =
-    // 0.25 * 0.2 = 0.05, excess 0.35, depth = 2.0 * 8 = 16, gain = 1 / (1 + 16 * 0.35) = 0.15
-    // (full wet) → bins[100] ends at about 0.3. Bound at 1.0 catches a regression that fails to
+    // 0.25 * 0.2 = 0.05, excess 0.35, depth = 2.0 * 5 = 10, gain = 1 / (1 + 10 * 0.35) = 0.22
+    // (full wet) → bins[100] ends at about 0.45. Bound at 1.0 catches a regression that fails to
     // apply meaningful attenuation.
     assert!(bins[100].norm() < 1.0,
         "Non-Newtonian did not limit transient (mag = {})", bins[100].norm());

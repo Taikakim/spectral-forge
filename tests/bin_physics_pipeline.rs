@@ -416,3 +416,82 @@ fn circuit_bias_fuzz_roundtrips_bias_field() {
     let total_bias: f32 = physics.bias[..num_bins].iter().sum();
     assert!(total_bias > 200.0, "Bias Fuzz should write substantial bias; total = {}", total_bias);
 }
+
+// ── Auto-velocity is per channel ──────────────────────────────────────────────
+//
+// FxMatrix runs channel 0 then channel 1 every hop. The previous-frame magnitudes the velocity is
+// computed from must be kept per channel: with one history per slot a steady stereo signal with
+// different left and right would read as a velocity of |L - R| on both channels.
+
+static OBSERVED_VELOCITY_BITS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+struct VelocityProbe;
+impl spectral_forge::dsp::modules::SpectralModule for VelocityProbe {
+    fn process(
+        &mut self,
+        channel: usize,
+        _stereo_link: StereoLink,
+        _target: FxChannelTarget,
+        _bins: &mut [Complex<f32>],
+        _sidechain: Option<&[f32]>,
+        _curves: &[&[f32]],
+        suppression_out: &mut [f32],
+        physics: Option<&mut BinPhysics>,
+        _ctx: &ModuleContext<'_>,
+    ) {
+        let p = physics.expect("writer receives physics");
+        OBSERVED_VELOCITY_BITS[channel].store(p.velocity[PROBE_BIN].to_bits(), Ordering::SeqCst);
+        suppression_out.fill(0.0);
+    }
+    fn reset(&mut self, _sample_rate: f32, _fft_size: usize) {}
+    fn module_type(&self) -> ModuleType { ModuleType::Gain }
+    fn num_curves(&self) -> usize { 0 }
+}
+
+#[test]
+fn velocity_is_per_channel_and_zero_for_a_steady_stereo_signal() {
+    let n = 1025usize;
+    let fft_size = 2048usize;
+    let sample_rate = 48000.0_f32;
+    let mut types = [ModuleType::Empty; 9];
+    types[8] = ModuleType::Master;
+    let mut fm = FxMatrix::new(sample_rate, fft_size, &types);
+    fm.slots[0] = Some(Box::new(VelocityProbe));
+    fm.test_force_writer(0);
+
+    let mut rm = RouteMatrix::default();
+    rm.send = [[0.0f32; MAX_SLOTS]; MAX_MATRIX_ROWS];
+    rm.send[0][8] = 1.0;
+    let curves: Vec<Vec<Vec<f32>>> = (0..9)
+        .map(|_| (0..7).map(|_| vec![1.0f32; MAX_NUM_BINS]).collect())
+        .collect();
+    let sc: [Option<&[f32]>; 9] = [None; 9];
+    let targets = [FxChannelTarget::All; 9];
+    let ctx = ModuleContext::new(sample_rate, fft_size, n, 10.0, 100.0, 0.0, 0.0, false, false);
+    let mut supp = vec![0.0f32; n];
+
+    // Left 3.0, right 1.0 on every hop, steady.
+    for hop in 0..6 {
+        for (ch, mag) in [(0usize, 3.0f32), (1, 1.0)] {
+            let mut bins: Vec<Complex<f32>> = vec![Complex::new(mag, 0.0); n];
+            fm.process_hop(ch, StereoLink::Linked, &mut bins, &sc, &targets, &curves, &rm, &ctx, &mut supp, n, true);
+        }
+        if hop >= 1 {
+            for ch in 0..2 {
+                let v = f32::from_bits(OBSERVED_VELOCITY_BITS[ch].load(Ordering::SeqCst));
+                assert!(v.abs() < 1e-6, "hop {hop} channel {ch}: velocity {v} for a steady signal");
+            }
+        }
+    }
+
+    // A real change on the right only shows on the right.
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(3.0, 0.0); n];
+    fm.process_hop(0, StereoLink::Linked, &mut bins, &sc, &targets, &curves, &rm, &ctx, &mut supp, n, true);
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(2.0, 0.0); n];
+    fm.process_hop(1, StereoLink::Linked, &mut bins, &sc, &targets, &curves, &rm, &ctx, &mut supp, n, true);
+    let (vl, vr) = (
+        f32::from_bits(OBSERVED_VELOCITY_BITS[0].load(Ordering::SeqCst)),
+        f32::from_bits(OBSERVED_VELOCITY_BITS[1].load(Ordering::SeqCst)),
+    );
+    assert!(vl.abs() < 1e-6 && (vr - 1.0).abs() < 1e-5, "left {vl}, right {vr}");
+}

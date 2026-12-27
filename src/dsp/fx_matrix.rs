@@ -36,8 +36,10 @@ pub struct FxMatrix {
     /// being copied into slot_phys[s] at end of each slot's iteration).
     mix_phys: crate::dsp::bin_physics::BinPhysics,
 
-    /// Per-slot previous-frame |mix_buf[k]| magnitudes for auto-velocity. SoA:
-    /// `prev_mags[slot * MAX_NUM_BINS + k]`. Zeroed at reset.
+    /// Per-channel, per-slot previous-frame |mix_buf[k]| magnitudes for auto-velocity. SoA:
+    /// `prev_mags[(ch * MAX_SLOTS + slot) * MAX_NUM_BINS + k]`. Each channel keeps its own history:
+    /// `process_hop` runs channel 0 then channel 1 every hop, so a shared history would make the
+    /// velocity the difference between the two channels. Zeroed at reset.
     prev_mags: Vec<f32>,
 
     /// True if any slot in 0..8 (or Master) opts in via spec.writes_bin_physics. When
@@ -80,7 +82,7 @@ impl FxMatrix {
             amp_scratch: vec![Complex::new(0.0, 0.0); MAX_NUM_BINS],
             slot_phys:   (0..MAX_SLOTS).map(|_| crate::dsp::bin_physics::BinPhysics::new()).collect(),
             mix_phys:    crate::dsp::bin_physics::BinPhysics::new(),
-            prev_mags:   vec![0.0; MAX_SLOTS * MAX_NUM_BINS],
+            prev_mags:   vec![0.0; 2 * MAX_SLOTS * MAX_NUM_BINS],
             bin_physics_in_use: false,
             writer_bits: [false; MAX_SLOTS],
         };
@@ -728,7 +730,7 @@ impl FxMatrix {
                 }
 
                 // Auto-velocity: |curr_mag[k] - prev_mag[k]| written into mix_phys.velocity.
-                let prev_off = s * MAX_NUM_BINS;
+                let prev_off = (channel.min(1) * MAX_SLOTS + s) * MAX_NUM_BINS;
                 for k in 0..num_bins {
                     let curr_mag = self.mix_buf[k].norm();
                     self.mix_phys.velocity[k] = (curr_mag - self.prev_mags[prev_off + k]).abs();
@@ -874,7 +876,7 @@ impl FxMatrix {
                 self.mix_phys.mix_from(&self.slot_phys[u], send, num_bins);
             }
             // Auto-velocity for Master input.
-            let prev_off = 8 * MAX_NUM_BINS;
+            let prev_off = (channel.min(1) * MAX_SLOTS + 8) * MAX_NUM_BINS;
             for k in 0..num_bins {
                 let curr_mag = self.mix_buf[k].norm();
                 self.mix_phys.velocity[k] = (curr_mag - self.prev_mags[prev_off + k]).abs();

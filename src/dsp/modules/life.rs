@@ -106,7 +106,7 @@ const STICTION_HOLD: f32 = 0.5;
 
 /// Non-Newtonian — gain reduction per unit of relative velocity over the Rate Limit, at Limit
 /// Depth 100 % (`gain = 1 / (1 + depth * excess)`).
-const NON_NEWTONIAN_DEPTH: f32 = 8.0;
+const NON_NEWTONIAN_DEPTH: f32 = 5.0;
 
 /// Stiction — minimum hop-to-hop decay of `is_moving`. Even at speed=0 a bin
 /// re-locks within ~20 hops after velocity drops below threshold.
@@ -603,7 +603,7 @@ fn apply_non_newtonian(
 
         if let Some(d) = displacement.as_deref_mut() {
             let cap = NON_NEWTONIAN_DISPLACEMENT_CAP * non_newtonian_scale;
-            d[k] = (d[k] + excess).min(cap);
+            d[k] = (d[k] + excess * mag / unit).min(cap);
         }
     }
 }

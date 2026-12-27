@@ -576,7 +576,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Life, 3, 1) => "Archimedes · Capacity — overall level (RMS) where ducking starts. 100 % = -32 dBFS RMS; 200 % = -26. Under it nothing is ducked.",
         (ModuleType::Life, 3, 4) => "Archimedes · Mix — wet/dry of ducked vs raw.",
         // 4=NonNewtonian  active = [0=AMOUNT, 1=THRESHOLD, 4=MIX]
-        (ModuleType::Life, 4, 0) => "Non-Newtonian · Limit Depth — how hard fast-changing bins are turned down. 100 % = a bin changing 10 % of its size per hop faster than the Rate Limit loses about 45 % of its level. Slow bins pass.",
+        (ModuleType::Life, 4, 0) => "Non-Newtonian · Limit Depth — how hard fast-changing bins are turned down. 100 % = a bin changing 10 % of its size per hop faster than the Rate Limit loses about a third of its level. Slow bins pass.",
         (ModuleType::Life, 4, 1) => "Non-Newtonian · Rate Limit — share of its own size a bin may change per hop before it solidifies. 100 % = 10 % per hop. Independent of level and FFT size.",
         (ModuleType::Life, 4, 4) => "Non-Newtonian · Mix — wet/dry.",
         // 5=Stiction  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 4=MIX]
@@ -590,7 +590,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Life, 6, 2) => "Yield · Heal Rate — heal rate. Torn bins gradually restore over this time.",
         (ModuleType::Life, 6, 4) => "Yield · Mix — wet/dry.",
         // 7=Capillary  active = [0=AMOUNT, 1=THRESHOLD, 2=SPEED, 3=REACH, 4=MIX]
-        (ModuleType::Life, 7, 0) => "Capillary · Wick Strength — share of a sustained bin that wicks upward per hop. 100 % = 25 % moves to the bin Harmonic Count above it, 200 % = 50 %.",
+        (ModuleType::Life, 7, 0) => "Capillary · Wick Strength — share of a sustained bin that wicks upward per hop. 100 % = 25 % moves up to the bin Harmonic Count sets, 200 % = 50 %.",
         (ModuleType::Life, 7, 1) => "Capillary · Threshold — wicking gate. Bins below this don't act as donors.",
         (ModuleType::Life, 7, 2) => "Capillary · Wick Rate — wicking rate. Sets how fast donors drain into receivers.",
         (ModuleType::Life, 7, 3) => "Capillary · Harmonic Count — number of harmonic destinations above each source bin.",
