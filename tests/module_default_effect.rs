@@ -76,15 +76,43 @@ fn defaults_ts_split() {
 }
 
 #[test]
-#[ignore = "pending: Task 6: Future, Geometry and Punch"]
 fn defaults_future() {
     big_stack(|| check_module(T::Future));
 }
 
 #[test]
-#[ignore = "pending: Task 6: Future, Geometry and Punch"]
 fn defaults_punch() {
     big_stack(|| check_module(T::Punch));
+}
+
+/// Future, Geometry and Punch: the default level stays within -6..+3 dB of the dry output when the
+/// input is 20 dB quieter or 10 dB louder (none of the three has a level-matching gain; Punch is
+/// checked with a sidechain, whose level stays normal), and Punch with a sidechain also holds the
+/// rule at FFT 8192 (its peak search must not collapse or explode with the bin count).
+#[test]
+fn future_geometry_punch_level_holds_across_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for ty in [T::Future, T::Geometry, T::Punch] {
+            for (mode, f) in modes_of(ty) {
+                let sc = ty == T::Punch;
+                if sc && mode == "Direct" {
+                    let (_, level) = measure(ty, &*f, true, 8192);
+                    if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
+                        fails.push(format!("{ty:?} {mode} with a sidechain at FFT 8192: level {level:.1} dB"));
+                    }
+                }
+                for db in [-20.0f32, 10.0] {
+                    let (_, level) = if sc { measure_scaled_sc(ty, &*f, db, DEFAULT_FFT) } else { measure_scaled(ty, &*f, db, DEFAULT_FFT) };
+                    eprintln!("{ty:?} {mode} at {db:+} dB: level {level:.1}");
+                    if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
+                        fails.push(format!("{ty:?} {mode} at {db:+} dB: level {level:.1} dB"));
+                    }
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
 }
 
 #[test]
@@ -93,7 +121,6 @@ fn defaults_rhythm() {
 }
 
 #[test]
-#[ignore = "pending: Task 6: Future, Geometry and Punch"]
 fn defaults_geometry() {
     big_stack(|| check_module(T::Geometry));
 }

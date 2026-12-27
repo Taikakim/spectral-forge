@@ -115,7 +115,7 @@ impl SpectralModule for FutureModule {
                 // without losing the original dry phase.
                 for k in 0..n {
                     let amount_gain = amount_curve.get(k).copied().unwrap_or(1.0).clamp(0.0, 4.0);
-                    let leak_pct    = (amount_gain * 0.05).clamp(0.0, 0.20);
+                    let leak_pct    = (amount_gain * 0.8).clamp(0.0, 1.0);
                     let spread_gain = spread_curve.get(k).copied().unwrap_or(0.0).clamp(0.0, 2.0);
                     let spread_pct  = (spread_gain * 0.20).clamp(0.0, 0.50);
                     let mix_gain    = mix_curve.get(k).copied().unwrap_or(1.0).clamp(0.0, 2.0);
@@ -123,7 +123,9 @@ impl SpectralModule for FutureModule {
 
                     let dry = bins[k];
                     let wet = self.ring[ch][read_pos][k];
-                    bins[k] = dry * (1.0 - mix) + wet * mix;
+                    // Print-through is additive: the dry signal stays and the delayed leak
+                    // is laid over it. Mix scales the leak that is heard.
+                    bins[k] = dry + wet * mix;
 
                     #[cfg(any(test, feature = "probe"))]
                     if k == probe_k {
@@ -263,10 +265,10 @@ pub fn active_layout(mode_byte: u8) -> super::CurveLayout {
 
 fn print_through_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Leak: per-bin leak fraction written into the delay ring. 0 = silence, 1 = 5% leak (nominal).",
+        0 => "Leak: per-bin level of the delayed print-through added to the dry signal. 0 = none, 100% = 80% of the dry level (before Smear).",
         1 => "Delay: delay length in hops (read at Nyquist/2). 1.0 = 8 hops.",
-        3 => "Smear: per-bin frequency spread of the leaked signal into neighbouring bins. 0 = no spread.",
-        4 => "Mix: per-bin wet/dry crossfade between current bin and delayed ring read.",
+        3 => "Smear: per-bin spread of the leaked signal into neighbouring bins. 0 = none, 100% = 20% of it to each neighbour.",
+        4 => "Mix: per-bin share of the delayed print-through laid over the dry signal. 0 = dry only, 100% = the full leak.",
         _ => "",
     }
 }

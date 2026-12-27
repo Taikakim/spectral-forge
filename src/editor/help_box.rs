@@ -648,7 +648,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Circuit, 9, 4) => "Bias Fuzz · Mix — wet/dry.",
         // ── Punch (SC: yes — both modes carve at sidechain peaks/troughs) ──
         // Punch curves: AMOUNT(0), WIDTH(1), FILL_MODE(2), AMP_FILL(3), HEAL(4), MIX(5)
-        (ModuleType::Punch, 0, 0) => "Punch · Direct · Carve Depth — notch depth at sidechain spectral peaks. Carves room for the sidechain's loudest frequencies in this signal.",
+        (ModuleType::Punch, 0, 0) => "Punch · Direct · Carve Depth — cut at sidechain spectral peaks. 100% = 30% off at each peak, fading out over the width; 200% mutes it. Carves room for the sidechain.",
         (ModuleType::Punch, 0, 1) => "Punch · Direct · Width — notch width per peak in bins. Wider = deeper carved valley.",
         (ModuleType::Punch, 0, 2) => "Punch · Direct · Fill Shape — selects the fill kernel for neighbours: 0 = Gaussian, 1 = triangle, 2 = boxcar, etc.",
         (ModuleType::Punch, 0, 3) => "Punch · Direct · Fill Boost — boost depth applied to neighbours of carved bins. Compensates the carved energy by pushing it sideways.",
@@ -679,11 +679,11 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
 
         // ── Geometry (SC: no) ──
         // Curves: AMOUNT(0), MODE_CAP(1), DAMP_REL(2), THRESH(3), MIX(4)
-        (ModuleType::Geometry, 0, 0) => "Chladni · Settle Force — emphasis depth at the plate's nodal-line frequencies. Carves the spectrum along the chosen Chladni pattern.",
+        (ModuleType::Geometry, 0, 0) => "Chladni · Settle Force — how much the plate's antinode bins give up. 100% = half their level, moved to the nodal lines. The pattern follows frequency, not FFT size.",
         (ModuleType::Geometry, 0, 1) => "Chladni · Plate Mode — maximum modal mode index. Higher = denser nodal pattern.",
         (ModuleType::Geometry, 0, 2) => "Chladni · Damping — modal damping. Low = sharp resonances; high = blurred pattern.",
         (ModuleType::Geometry, 0, 4) => "Chladni · Mix — wet/dry.",
-        (ModuleType::Geometry, 1, 0) => "Helmholtz · Depth — resonator strength on a single tuned cavity-frequency band.",
+        (ModuleType::Geometry, 1, 0) => "Helmholtz · Depth — how deeply each of the 8 octave-wide traps notches its band. 100% = 6 dB off at the trap centre; the trapped energy can re-emerge an octave up.",
         (ModuleType::Geometry, 1, 1) => "Helmholtz · Capacity — neck length / cavity volume — sets the resonant frequency.",
         (ModuleType::Geometry, 1, 2) => "Helmholtz · Release — Q-control on the resonator. Low damping = ringing tone; high = subtle bump.",
         (ModuleType::Geometry, 1, 3) => "Helmholtz · Threshold — overflow trigger. Energy above this threshold drives the cavity into resonance.",
