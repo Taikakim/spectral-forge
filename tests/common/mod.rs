@@ -362,3 +362,4 @@ pub fn voice(
 }
 
 pub mod pipeline_rig;
+pub mod module_survey;
