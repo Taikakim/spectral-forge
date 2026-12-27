@@ -78,6 +78,33 @@ fn apply_gain(bins: &mut [Complex<f32>], unwrapped: Option<&[Cell<f32>]>, k: usi
     }
 }
 
+/// Bin `k` as the pipeline will see it: with PLPV its magnitude at the phase of the trajectory (the
+/// phase in `bins` is discarded, and an earlier slot's rotation lives only on the trajectory), without
+/// it the bin itself.
+#[inline]
+fn bin_on_trajectory(bins: &[Complex<f32>], unwrapped: Option<&[Cell<f32>]>, k: usize) -> Complex<f32> {
+    match unwrapped.and_then(|u| u.get(k)) {
+        Some(c) => Complex::from_polar(bins[k].norm(), c.get()),
+        None => bins[k],
+    }
+}
+
+/// Adds the complex value `add` (a tone with a phase of its own) to bin `k`: the sum is formed on the
+/// trajectory (`bin_on_trajectory`), its magnitude goes into `bins` and, with PLPV, its phase onto the
+/// trajectory. Nothing is written where `add` is zero (the pipeline's damping of low-energy bins
+/// and other slots' rotations stay as they are).
+#[inline]
+fn add_tone(bins: &mut [Complex<f32>], unwrapped: Option<&[Cell<f32>]>, k: usize, add: Complex<f32>) {
+    if add.norm_sqr() <= 0.0 {
+        return;
+    }
+    let sum = bin_on_trajectory(bins, unwrapped, k) + add;
+    bins[k] = sum;
+    if let Some(c) = unwrapped.and_then(|u| u.get(k)) {
+        c.set(sum.arg());
+    }
+}
+
 /// The gain of `dry * (1 - mix) + rotate(dry, dphi) * mix` as a complex number.
 #[inline]
 fn rotate_blend(dphi: f32, mix: f32) -> Complex<f32> {
@@ -394,12 +421,8 @@ fn apply_ground_loop(
         let rot = Complex::from_polar(0.5 * a, hum_phase[h - 1]);
         for k in lo..=hi {
             let hum = rot * hann_kernel(k as f32 - nu, n) * mix_c[k].clamp(0.0, 1.0);
-            let sum = bins[k] + hum;
             // Absolute phase: the hum is a tone of its own, not a rotation of the signal's bin.
-            if let Some(c) = unwrapped.and_then(|u| u.get(k)) {
-                c.set(sum.arg());
-            }
-            bins[k] = sum;
+            add_tone(bins, unwrapped, k, hum);
         }
     }
 }
@@ -526,11 +549,11 @@ fn apply_gravity_phaser_sc_positioned(
     let sign: f32 = if repel { -1.0 } else { 1.0 };
 
     if nodes.is_empty() {
-        // No peaks found — pure momentum decay; the accumulators keep their offsets.
-        for m in phase_momentum.iter_mut().take(num_bins) {
-            *m *= 0.95;
-        }
+        // No peaks found — the momentum decays and keeps carrying the phase (the shift fades out
+        // instead of stopping at once).
         for k in 0..num_bins {
+            phase_momentum[k] *= 0.95;
+            phase_acc[k] = wrap_phase(phase_acc[k] + phase_momentum[k] * rate);
             apply_gain(bins, unwrapped, k, rotate_blend(phase_acc[k], mix_c[k].clamp(0.0, 1.0)));
         }
         return;
@@ -1042,8 +1065,8 @@ impl ModulateModule {
             if carrier_freq <= 0.0 || mod_freq <= 0.0 { continue; }
 
             let rel = (modulator.mag / carrier.mag.max(1e-9)).min(1.0);
-            let carrier_phase = bins[carrier.bin].arg();
-            let mod_phase     = bins[modulator.bin].arg();
+            let carrier_phase = bin_on_trajectory(bins, unwrapped, carrier.bin).arg();
+            let mod_phase     = bin_on_trajectory(bins, unwrapped, modulator.bin).arg();
 
             // AM-modulate carrier amplitude by the modulator's relative level × depth.
             let am_factor = 1.0 + depth * rel * mod_phase.cos();
@@ -1058,14 +1081,10 @@ impl ModulateModule {
             let lower_bin = (lower_freq / bin_freq + 0.5) as usize;
             let sb_mag = index * depth * carrier.mag * rel * 0.5 * mix_v;
             if upper_bin > 0 && upper_bin + 1 < n {
-                let sum = bins[upper_bin] + Complex::from_polar(sb_mag, carrier_phase + mod_phase);
-                bins[upper_bin] = sum;
-                if let Some(c) = unwrapped.and_then(|u| u.get(upper_bin)) { c.set(sum.arg()); }
+                add_tone(bins, unwrapped, upper_bin, Complex::from_polar(sb_mag, carrier_phase + mod_phase));
             }
             if lower_bin > 0 && lower_bin + 1 < n && lower_bin != carrier.bin {
-                let sum = bins[lower_bin] + Complex::from_polar(sb_mag, carrier_phase - mod_phase);
-                bins[lower_bin] = sum;
-                if let Some(c) = unwrapped.and_then(|u| u.get(lower_bin)) { c.set(sum.arg()); }
+                add_tone(bins, unwrapped, lower_bin, Complex::from_polar(sb_mag, carrier_phase - mod_phase));
             }
         }
     }

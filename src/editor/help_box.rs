@@ -437,7 +437,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Modulate, 0, 0) => "Phase Phaser · Phase Depth — how far the LFO swings each bin's phase. 100 % = ±45°, 200 % = ±90°; 0 = no rotation.",
         (ModuleType::Modulate, 0, 2) => "Phase Phaser · LFO Rate — speed of the per-bin phase LFO, in Hz: 100 % = 0.5 Hz, 200 % = 1 Hz, 0 holds the phases still. Sets how quickly the phase comb sweeps.",
         (ModuleType::Modulate, 0, 3) => "Phase Phaser · Threshold — gate level, about -54 dBFS at 100 %. With Gate Depth up, bins quieter than this are rotated less; louder bins take the full rotation.",
-        (ModuleType::Modulate, 0, 4) => "Phase Phaser · Gate Depth — how much Threshold gates the rotation. 0 = every bin rotates fully; 100 % = bins under Threshold rotate in proportion to their level.",
+        (ModuleType::Modulate, 0, 4) => "Phase Phaser · Gate Depth — scales the rotation of every bin (100 % = full) and makes bins under Threshold rotate in proportion to their level. 0 = gate off: every bin rotates fully.",
         (ModuleType::Modulate, 0, 5) => "Phase Phaser · Mix — blend of the rotated and the original bin. Partial mixes comb the spectrum, as a phaser does; 100 % is a pure phase rotation.",
         // 1=BinSwapper  curves: AMOUNT(0), REACH(1), THRESH(3), MIX(5)
         (ModuleType::Modulate, 1, 0) => "Bin Swapper · Swap Amount — fraction of bin energy displaced to its REACH-offset partner. 0 = no swap, 1 = full swap.",
@@ -464,7 +464,7 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Modulate, 5, 0) => "Gravity Phaser · Pull Strength — phase momentum the pull builds on each bin. 100 % shifts a bin's frequency by about 1 Hz (Repel: down), 200 % by 2 Hz; 0 = no pull.",
         (ModuleType::Modulate, 5, 1) => "Gravity Phaser · Well Width — scales the pull (100 % = 1×, 200 % = 2×). With SC-pos it is the width of each sidechain well: 12 bins per 100 %.",
         (ModuleType::Modulate, 5, 3) => "Gravity Phaser · Threshold — gate level, about -54 dBFS at 100 %. With Gate Depth up, bins quieter than this are pulled less.",
-        (ModuleType::Modulate, 5, 4) => "Gravity Phaser · Gate Depth — how much Threshold gates the pull. 0 = every bin is pulled equally; 100 % = bins under Threshold are pulled in proportion to their level. Repel pushes the other way.",
+        (ModuleType::Modulate, 5, 4) => "Gravity Phaser · Gate Depth — scales the pull of every bin (100 % = full) and makes bins under Threshold get pulled in proportion to their level. 0 = gate off: all pulled fully. Repel reverses it.",
         (ModuleType::Modulate, 5, 5) => "Gravity Phaser · Mix — blend of the pulled and the original bin (complex blend).",
         // 6=PllTear  curves: AMOUNT(0), REACH(1), RATE(2), THRESH(3), MIX(5)
         (ModuleType::Modulate, 6, 0) => "PLL Tear · Tear Amount — size of the random phase kick a bin that lost lock gets: 100 % = up to ±90°, 200 % = ±180°. 0 = no tear.",

@@ -990,3 +990,96 @@ fn modulate_ground_loop_hum_follows_the_programme_and_is_phase_coherent() {
         assert!(adv.abs() < 0.05, "hum phase advance off by {} rad per hop", adv);
     }
 }
+
+// ── Tones added after another slot's trajectory-only rotation ────────────────────────
+
+/// With PLPV on, an earlier slot's rotation (Phase Phaser, ...) exists only on `ctx.unwrapped_phase`. The
+/// tone-adding modes must add to the bin at the trajectory's phase and leave bins they do not touch alone.
+#[test]
+fn modulate_ground_loop_keeps_an_earlier_slots_rotation() {
+    use std::cell::Cell;
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::modulate::{ModulateMode, ModulateModule};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let n = 1025;
+    let one = vec![1.0_f32; n];
+    let rate = vec![0.5_f32; n];
+    let curves: Vec<&[f32]> = vec![&one, &one, &rate, &one, &one, &one];
+    let ctx = ModuleContext::new(48_000.0, 2048, n, 10.0, 100.0, 1.0, 0.5, false, false);
+    let input: Vec<Complex<f32>> = (0..n).map(|k| Complex::from_polar(2.0, (k as f32 * 0.9).sin() * 3.0)).collect();
+    let rot = 1.0_f32; // the earlier slot's rotation, only on the trajectory
+    let mut sup = vec![0.0_f32; n];
+
+    let mut plain = ModulateModule::new();
+    plain.reset(48_000.0, 2048);
+    plain.set_mode(ModulateMode::GroundLoop);
+    let mut on_traj = ModulateModule::new();
+    on_traj.reset(48_000.0, 2048);
+    on_traj.set_mode(ModulateMode::GroundLoop);
+
+    for _ in 0..30 {
+        // Reference without PLPV: the hum is `output - input` (it does not depend on the phase).
+        let mut b_plain = input.clone();
+        plain.process(0, StereoLink::Linked, FxChannelTarget::All, &mut b_plain, None, &curves, &mut sup, None, &ctx);
+
+        let cells: Vec<Cell<f32>> = input.iter().map(|b| Cell::new(b.arg() + rot)).collect();
+        let mut ctx_p = ctx;
+        ctx_p.unwrapped_phase = Some(&cells[..]);
+        let mut b = input.clone();
+        on_traj.process(0, StereoLink::Linked, FxChannelTarget::All, &mut b, None, &curves, &mut sup, None, &ctx_p);
+
+        // A bin far from the hum: untouched, its rotated trajectory intact.
+        let k = 400;
+        assert!((cells[k].get() - (input[k].arg() + rot)).abs() < 1e-5, "bin {k}: the trajectory was rewritten where there is no hum");
+        // A hum bin: the sum of the rotated bin and the hum.
+        let k = 2;
+        let hum = b_plain[k] - input[k];
+        let expect = Complex::from_polar(input[k].norm(), input[k].arg() + rot) + hum;
+        assert!((b[k] - expect).norm() < 1e-3 * expect.norm().max(1.0), "bin {k}: {} vs expected {}", b[k], expect);
+        let d = (cells[k].get() - expect.arg() + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+        assert!(d.abs() < 1e-3, "bin {k}: trajectory phase off by {d} rad");
+    }
+}
+
+#[test]
+fn modulate_fm_network_keeps_an_earlier_slots_rotation() {
+    use std::cell::Cell;
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::modulate::{ModulateMode, ModulateModule};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let n = 1025;
+    let mut m = ModulateModule::new();
+    m.reset(48_000.0, 2048);
+    m.set_mode(ModulateMode::FmNetwork);
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); n];
+    bins[100] = Complex::new(1.0, 0.0);
+    bins[50] = Complex::new(0.5, 0.0);
+    let if_buf: Vec<f32> = (0..n).map(|k| (k as f32) * 48_000.0 / 2048.0).collect();
+    let if_static: &'static [f32] = Box::leak(if_buf.into_boxed_slice());
+    let one = vec![1.0_f32; n];
+    let curves: Vec<&[f32]> = vec![&one, &one, &one, &one, &one, &one];
+    let mut sup = vec![0.0_f32; n];
+    let mut ctx = ModuleContext::new(48_000.0, 2048, n, 10.0, 100.0, 1.0, 0.5, false, false);
+    ctx.instantaneous_freq = Some(if_static);
+
+    // The earlier slot rotated the trajectory (not `bins`) of the partials by 1 rad each.
+    let cells: Vec<Cell<f32>> = (0..n).map(|_| Cell::new(0.0)).collect();
+    cells[100].set(1.0);
+    cells[50].set(1.0);
+    cells[700].set(0.7);
+    ctx.unwrapped_phase = Some(&cells[..]);
+    m.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut sup, None, &ctx);
+
+    // The upper sideband at bin 150 has the phase of carrier + modulator on the trajectory (1 + 1 rad).
+    assert!(bins[150].norm() > 0.05, "no sideband at 150");
+    // (Within 0.2 rad: the first pair's lower sideband lands on the second pair's carrier and shifts its phase.
+    // `bins` themselves have phase 0, so without the trajectory the phase would be about 0.)
+    assert!((cells[150].get() - 2.0).abs() < 0.2, "sideband phase {} (expected about 2.0 = carrier + modulator trajectory)", cells[150].get());
+    // Bins it does not touch keep their trajectory.
+    assert_eq!(cells[700].get(), 0.7);
+    assert_eq!(cells[300].get(), 0.0);
+}
