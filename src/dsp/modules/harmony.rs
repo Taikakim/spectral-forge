@@ -441,10 +441,12 @@ impl HarmonyModule {
     /// Lifter mode: cepstrum-domain envelope/pitch shaping.
     ///
     /// Reads `ctx.cepstrum_buf` (Phase 6.4 lazy infra). Edits the cepstrum
-    /// by gating low-quefrency samples with SPREAD (envelope shaping) and
-    /// high-quefrency samples with COEFFICIENT (pitch shaping). Forward-FFTs
-    /// the edited cepstrum back to log-magnitude, exponentiates, and re-applies
-    /// with the original phase. Wet/dry blend by AMOUNT × MIX.
+    /// by scaling low-quefrency samples with SPREAD (envelope shaping) and
+    /// high-quefrency samples with COEFFICIENT (pitch shaping), through `lifter_gain`
+    /// (quefrency 0, the mean level, is left alone). Forward-FFTs the edited cepstrum back to
+    /// log-magnitude, exponentiates, rescales to the hop's input energy, and re-applies with the
+    /// original phase (magnitude-only: the PLPV trajectory is not touched). Wet/dry blend by
+    /// AMOUNT × MIX.
     ///
     /// RT-safe: uses pre-allocated `fwd_input`, `fwd_output`, `fwd_scratch`
     /// buffers. `Arc::clone` on `fwd_fft` only increments a refcount — no heap.
@@ -472,15 +474,17 @@ impl HarmonyModule {
         // the rest (mirrored) = pitch. This is a coarse v1 split; future tasks can
         // expose env_cutoff as a curve.
         let env_cutoff = self.fft_size / 8;
-        // SPREAD and COEFFICIENT sampled at spectrum centre — scalar gains for v1.
-        let env_gain   = spread.get(n / 2).copied().unwrap_or(1.0).clamp(0.0, 4.0);
-        let pitch_gain = coef.get(n / 2).copied().unwrap_or(1.0).clamp(0.0, 4.0);
+        // SPREAD and COEFFICIENT sampled at spectrum centre, mapped to cepstral gains (see
+        // `lifter_gain`: a flat 1.0 curve already emphasises both regions; 0.75 leaves them alone).
+        let env_gain   = lifter_gain(spread.get(n / 2).copied().unwrap_or(1.0));
+        let pitch_gain = lifter_gain(coef.get(n / 2).copied().unwrap_or(1.0));
 
         // Edit cepstrum into fwd_input directly — no clone of the Vec.
-        // qf is the folded quefrency index (symmetric for real signals).
+        // qf is the folded quefrency index (symmetric for real signals). Quefrency 0 is the
+        // mean log level: it is left alone, so the gains reshape the spectrum, not its loudness.
         for q in 0..self.fft_size {
             let qf = if q <= self.fft_size / 2 { q } else { self.fft_size - q };
-            let g = if qf < env_cutoff { env_gain } else { pitch_gain };
+            let g = if qf == 0 { 1.0 } else if qf < env_cutoff { env_gain } else { pitch_gain };
             self.fwd_input[q] = cepstrum[q] * g;
         }
 
@@ -499,15 +503,46 @@ impl HarmonyModule {
             self.log_mag_edited[k] = self.fwd_output[k].re * inv_n;
         }
 
-        // Re-apply: target_mag = exp(log_mag_edited[k]); preserve original phase.
+        // Re-apply: target_mag = exp(log_mag_edited[k]), kept within LIFTER_MAX_BOOST of the
+        // bin's own magnitude (the edit reshapes what is there; it never invents sound from
+        // a floor-level bin), then scaled so the hop keeps its energy.
+        let (mut e_in, mut e_out) = (0.0f32, 0.0f32);
+        for k in 0..n {
+            let m = bins[k].norm();
+            let t = self.log_mag_edited[k].exp().min(m * LIFTER_MAX_BOOST);
+            self.scratch_mag[k] = t;
+            e_in += m * m;
+            e_out += t * t;
+        }
+        if !(e_out > 1e-20) || !(e_in > 1e-20) { return; }
+        let norm = (e_in / e_out).sqrt();
         let mix_centre = mix.get(n / 2).copied().unwrap_or(1.0).clamp(0.0, 1.0);
         let blend = (amt_centre * mix_centre).clamp(0.0, 1.0);
         for k in 0..n {
-            let target_mag = self.log_mag_edited[k].exp();
-            let phase = bins[k].arg();
-            let edited = Complex::from_polar(target_mag, phase);
-            bins[k] = edited * blend + bins[k] * (1.0 - blend);
+            // Same phase in and out, so the blend is a magnitude blend (phase-handling spec, 3).
+            let m = bins[k].norm();
+            if m < 1e-30 { continue; }
+            let target = self.scratch_mag[k] * norm;
+            bins[k] = bins[k] * ((1.0 - blend) + blend * target / m);
         }
+    }
+}
+
+/// Lifter: the largest gain, relative to the bin's own magnitude, the edited cepstrum may ask for
+/// (+30 dB). Keeps a flat-2.0 curve and floor-level bins from blowing up.
+const LIFTER_MAX_BOOST: f32 = 31.6;
+
+/// Lifter: curve value (0..2, clamped) -> gain on a cepstrum region. 0 = flatten the region away,
+/// 0.75 = 1.0 (unchanged, the same neutral point as Formant Rotation's Shift Ratio), 1.0 = 1.4
+/// (what a fresh slot loads with: the region's contour is exaggerated by 40 %), 2.0 = 1.8.
+fn lifter_gain(c: f32) -> f32 {
+    let c = c.clamp(0.0, 2.0);
+    if c <= 0.75 {
+        c / 0.75
+    } else if c <= 1.0 {
+        1.0 + 1.6 * (c - 0.75)
+    } else {
+        1.4 + 0.4 * (c - 1.0)
     }
 }
 
@@ -905,8 +940,9 @@ impl HarmonyModule {
     /// Formant Rotation mode: cepstrum-domain envelope preservation + harmonic shift.
     ///
     /// Extracts the spectral envelope from the low-quefrency portion of the cepstrum,
-    /// computes the residual (log_mag - envelope), shifts the residual by COEFFICIENT
-    /// ratio (clamped [0.5, 2.0]), then recombines shifted-residual + original envelope.
+    /// computes the residual (log_mag - envelope), shifts the residual by the COEFFICIENT
+    /// ratio (`formant_ratio`, [0.5, 2.0]), then recombines shifted-residual + original envelope.
+    /// Magnitude-only: the PLPV trajectory is not touched.
     /// This preserves formants while shifting harmonics.
     ///
     /// RT-safe: reuses `fwd_input`, `fwd_output`, `fwd_scratch` pre-allocated in Task 8.
@@ -930,8 +966,9 @@ impl HarmonyModule {
         let amt_centre = amount.get(n / 2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         if amt_centre < 1e-9 { return; }
 
-        // COEFFICIENT curve: 1.0 = identity (no rotation). Clamp to [0.5, 2.0].
-        let ratio = coefficient.get(n / 2).copied().unwrap_or(1.0).clamp(0.5, 2.0);
+        // COEFFICIENT curve -> shift ratio in [0.5, 2.0] (see `formant_ratio`). A flat 1.0 curve
+        // is a major third up; the identity sits at 0.75.
+        let ratio = formant_ratio(coefficient.get(n / 2).copied().unwrap_or(1.0));
         if (ratio - 1.0).abs() < 1e-3 {
             // Identity rotation; nothing to do.
             return;
@@ -965,11 +1002,13 @@ impl HarmonyModule {
         // Step 4: log_mag_target[k] = log_envelope[k] + residual'[k].
         let mix_centre = mix.get(n / 2).copied().unwrap_or(1.0).clamp(0.0, 1.0);
         let blend = (amt_centre * mix_centre).clamp(0.0, 1.0);
+        // Read the source magnitudes from a copy: bins below k are rewritten as the loop goes.
+        for k in 0..n { self.scratch_mag[k] = bins[k].norm(); }
         for k in 0..n {
             let env = self.log_mag_edited[k];
             let src_k = ((k as f32) / ratio).round() as usize;
             let src_full = if src_k < n {
-                bins[src_k].norm().max(1e-10).ln()
+                self.scratch_mag[src_k].max(1e-10).ln()
             } else {
                 env // no source → use envelope only (residual = 0)
             };
@@ -982,6 +1021,15 @@ impl HarmonyModule {
             bins[k] = edited * blend + bins[k] * (1.0 - blend);
         }
     }
+}
+
+/// Formant Rotation: curve value (0..2, clamped) -> harmonic shift ratio. Piecewise linear in
+/// octaves: 0 -> 0.5x, 0.75 -> 1.0x (identity), 1.0 -> 2^(1/3) (a major third up, what a fresh
+/// slot loads with), 2.0 -> 2.0x. The whole 0.5x..2.0x range stays reachable.
+fn formant_ratio(c: f32) -> f32 {
+    let c = c.clamp(0.0, 2.0);
+    let octaves = if c <= 1.0 { -1.0 + c * (4.0 / 3.0) } else { 1.0 / 3.0 + (c - 1.0) * (2.0 / 3.0) };
+    octaves.exp2()
 }
 
 impl HarmonyModule {
@@ -1023,11 +1071,12 @@ impl HarmonyModule {
         let coefficient = curves.get(4).copied().unwrap_or(&[]);
         let mix         = curves.get(5).copied().unwrap_or(&[]);
 
-        // COEFFICIENT sampled at centre bin in [0,2].
-        // Max 25% attenuation for harmonics, 10% for fundamentals.
+        // COEFFICIENT sampled at centre bin in [0,2]: cut = 1 - 0.4^c, so 1.0 takes the
+        // overtones down by 60 % (-8 dB) and 2.0 by 84 %; fundamentals get 40 % of that.
+        // Always in [0, 1), so the factor below never goes negative.
         let coef_centre = coefficient.get(n / 2).copied().unwrap_or(0.0).clamp(0.0, 2.0);
-        let harm_attn = 0.25 * coef_centre;
-        let fund_attn = 0.10 * coef_centre;
+        let harm_attn = 1.0 - 0.4_f32.powf(coef_centre);
+        let fund_attn = 0.4 * harm_attn;
 
         for k in 0..n {
             let amt = amount.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);

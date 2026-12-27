@@ -216,9 +216,41 @@ fn defaults_kinetics() {
 }
 
 #[test]
-#[ignore = "pending: Task 7: Harmony"]
 fn defaults_harmony() {
     big_stack(|| check_module(T::Harmony));
+}
+
+/// Harmony's Formant Rotation, Lifter and Companding keep their level when the input is 20 dB
+/// quieter or 10 dB louder (Lifter rescales each hop to its input energy, Companding and Formant
+/// Rotation are fixed per-bin maps), and recover their level after a loud-to-quiet step (none of
+/// the three keeps state between hops, so nothing may hold on to the loud passage). Prints every
+/// Harmony mode's default numbers (run with `--nocapture`).
+#[test]
+fn harmony_level_holds_across_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Harmony) {
+            let (c0, l0) = measure(T::Harmony, &*f, false, DEFAULT_FFT);
+            let (_, l8) = measure(T::Harmony, &*f, false, 8192);
+            let (_, lq) = measure_scaled(T::Harmony, &*f, -20.0, DEFAULT_FFT);
+            let (_, lh) = measure_scaled(T::Harmony, &*f, 10.0, DEFAULT_FFT);
+            let (early, settled) = measure_step(T::Harmony, &*f, 10.0, -20.0);
+            eprintln!("{mode:<18} change {c0:>6.1} level {l0:>5.1} | @8192 {l8:>5.1} | -20 dB {lq:>5.1} +10 dB {lh:>5.1} | step early {early:>5.1} settled {settled:>5.1}");
+            let (f0, x0) = measure_flat(T::Harmony, &*f, 0.0, DEFAULT_FFT);
+            let (f2, x2) = measure_flat(T::Harmony, &*f, 2.0, DEFAULT_FFT);
+            eprintln!("{mode:<18} extremes flat 0: finite {f0} level {x0:.1} | flat 2: finite {f2} level {x2:.1} | silence {:.1} dBFS", silence_peak_dbfs(T::Harmony, &*f));
+            if !matches!(mode.as_str(), "FormantRotation" | "Lifter" | "Companding") { continue; }
+            for (db, level) in [(-20.0f32, lq), (10.0, lh)] {
+                if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
+                    fails.push(format!("{mode} at {db:+} dB: level {level:.1} dB"));
+                }
+            }
+            if !((early - lq).abs() <= 3.0 && (settled - lq).abs() <= 3.0) {
+                fails.push(format!("{mode}: after the loud-to-quiet step early {early:.1}, settled {settled:.1}, steady at -20 dB {lq:.1}"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
 }
 
 /// Circuit's default level must not depend on how loud the input is (the survey signal peaks at

@@ -1,9 +1,11 @@
 //! How much each Harmony mode changes the sound, measured through the real `Pipeline::process`
 //! against the same pipeline with the slot empty. `harmony_modes_at_default_curves` prints the
-//! table at default curves (every curve at neutral gain 1.0; run with `--nocapture`). Measured
-//! 2026-12-27: Formant Rotation is bit-identical and Lifter -120 dB at defaults (their neutral
-//! curves mean "no change"), Companding about -21 dB. `every_mode_changes_the_sound_once_moved`
-//! asserts each mode does something once its main curve is moved.
+//! table at default curves (every curve at neutral gain 1.0; run with `--nocapture`). Since
+//! 2026-12-27 (audible defaults) Formant Rotation, Lifter and Companding are audible at those
+//! curves too (Formant Rotation 1.0 = a major third up, Lifter 1.0 = envelope and pitch gains
+//! 1.4, Companding 1.0 = overtones -8 dB); the full rules live in `module_default_effect.rs`.
+//! `every_mode_changes_the_sound_once_moved` asserts each mode does something once its main curve
+//! is moved, and `formant_rotation_shift_ratio_mapping` pins the Shift Ratio mapping.
 
 mod common;
 
@@ -92,12 +94,28 @@ fn every_mode_changes_the_sound_once_moved() {
         let moved: &[(HarmonyMode, &[(usize, f32)])] = &[
             (HarmonyMode::Chordification, &[]), (HarmonyMode::Undertone, &[]),
             (HarmonyMode::Companding, &[(4, 2.0)]), (HarmonyMode::FormantRotation, &[(4, 2.0)]),
-            (HarmonyMode::Lifter, &[(4, 0.0)]), (HarmonyMode::Inharmonic, &[]),
+            (HarmonyMode::Lifter, &[(3, 0.0)]), (HarmonyMode::Inharmonic, &[]),
             (HarmonyMode::HarmonicGenerator, &[]), (HarmonyMode::Shuffler, &[]),
         ];
         for (m, set) in moved {
             let db = change_db_with(*m, S, set);
             assert!(db > -20.0, "{m:?} with {set:?}: change {db:.1} dB, expected an audible change");
+        }
+    }).unwrap().join().unwrap();
+}
+
+/// Formant Rotation's Shift Ratio curve: 0.75 is the identity (ratio 1.0, bit-identical output),
+/// and both ends of the 0.5x..2.0x range stay reachable (curve 0 and curve 2), as does the default
+/// 1.0 (a major third up).
+#[test]
+fn formant_rotation_shift_ratio_mapping() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        use HarmonyInharmonicSubmode::Stiffness as S;
+        let at = |c: f32| change_db_with(HarmonyMode::FormantRotation, S, &[(4, c)]);
+        assert_eq!(at(0.75), f32::NEG_INFINITY, "curve 0.75 must be the identity");
+        for c in [0.0, 1.0, 2.0] {
+            let db = at(c);
+            assert!(db > -20.0, "Shift Ratio curve {c}: change {db:.1} dB, expected an audible shift");
         }
     }).unwrap().join().unwrap();
 }

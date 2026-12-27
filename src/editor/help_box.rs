@@ -529,16 +529,16 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Harmony, 1, 5) => "Undertone · Mix — wet/dry of sub-rich vs original.",
         // 2=Companding  active = [0=AMOUNT, 4=COEFFICIENT, 5=MIX]
         (ModuleType::Harmony, 2, 0) => "Companding · Depth — per-bin gate strength on harmonic-overtone bins relative to fundamentals (uses ctx.harmonic_groups).",
-        (ModuleType::Harmony, 2, 4) => "Companding · Overtone Cut — attenuation depth applied to overtones. 0 = leave overtones alone; 1 = silence them.",
+        (ModuleType::Harmony, 2, 4) => "Companding · Overtone Cut — how far overtones are pulled down (fundamentals get 40 % of it). 0 % = untouched, 100 % = overtones -8 dB, 200 % = -16 dB.",
         (ModuleType::Harmony, 2, 5) => "Companding · Mix — wet/dry.",
         // 3=FormantRotation  active = [0=AMOUNT, 4=COEFFICIENT, 5=MIX]
         (ModuleType::Harmony, 3, 0) => "Formant Rotation · Depth — overall depth of harmonic shift while preserving the spectral envelope (formants).",
-        (ModuleType::Harmony, 3, 4) => "Formant Rotation · Shift Ratio — harmonic-shift ratio between 0.5× and 2.0×. 1.0 = no shift.",
+        (ModuleType::Harmony, 3, 4) => "Formant Rotation · Shift Ratio — harmonic shift, formants stay put. 0 % = 0.5×, 75 % = no shift, 100 % = major third up (1.26×), 200 % = 2.0×.",
         (ModuleType::Harmony, 3, 5) => "Formant Rotation · Mix — wet/dry.",
         // 4=Lifter  active = [0=AMOUNT, 3=SPREAD, 4=COEFFICIENT, 5=MIX]
         (ModuleType::Harmony, 4, 0) => "Lifter · Depth — overall blend depth of cepstrum-shaped vs original.",
-        (ModuleType::Harmony, 4, 3) => "Lifter · Envelope Gain — low-quefrency window scaling (the envelope/formant region of the cepstrum).",
-        (ModuleType::Harmony, 4, 4) => "Lifter · Pitch Gain — high-quefrency window scaling (the pitch region of the cepstrum). Independent envelope/pitch shaping.",
+        (ModuleType::Harmony, 4, 3) => "Lifter · Envelope Gain — scales the cepstrum's envelope (formant) region. 0 % flattens the envelope, 75 % = unchanged, 100 % exaggerates it by 40 %, 200 % by 80 %.",
+        (ModuleType::Harmony, 4, 4) => "Lifter · Pitch Gain — scales the cepstrum's pitch (fine-structure) region. 0 % smooths the harmonics away, 75 % = unchanged, 100 % exaggerates them by 40 %, 200 % by 80 %.",
         (ModuleType::Harmony, 4, 5) => "Lifter · Mix — wet/dry.",
         // 5=Inharmonic  active = [0=AMOUNT, 1=THRESHOLD, 4=COEFFICIENT, 5=MIX]
         (ModuleType::Harmony, 5, 0) => "Inharmonic · Depth — strength of partial detuning toward the chosen frequency grid.",

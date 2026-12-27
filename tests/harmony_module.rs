@@ -309,12 +309,12 @@ fn lifter_mode_unity_when_curves_neutral() {
     let mut ctx = ctx_default();
     ctx.cepstrum_buf = Some(&cep_owned);
 
-    // Curves: AMOUNT=1, all others neutral (1.0).
+    // Curves: AMOUNT=1, both gains at their neutral point (0.75).
     let amount      = vec![1.0_f32; n];
     let threshold   = vec![0.0_f32; n];
     let stability   = vec![0.0_f32; n];
-    let spread      = vec![1.0_f32; n];      // envelope curve at unity
-    let coefficient = vec![1.0_f32; n];      // pitch curve at unity
+    let spread      = vec![0.75_f32; n];     // envelope gain 1.0 (unchanged) is at 0.75
+    let coefficient = vec![0.75_f32; n];     // pitch gain 1.0 (unchanged) is at 0.75
     let mix         = vec![1.0_f32; n];
     let curves: Vec<&[f32]> = vec![
         &amount, &threshold, &stability, &spread, &coefficient, &mix,
@@ -336,7 +336,7 @@ fn lifter_mode_unity_when_curves_neutral() {
 }
 
 #[test]
-fn formant_rotation_passthrough_when_coefficient_one() {
+fn formant_rotation_passthrough_at_the_neutral_curve() {
     let mut m = HarmonyModule::new();
     m.reset(48_000.0, 2048);
     m.set_mode(HarmonyMode::FormantRotation);
@@ -357,7 +357,7 @@ fn formant_rotation_passthrough_when_coefficient_one() {
     let threshold = vec![0.0_f32; n];
     let stability = vec![0.0_f32; n];
     let spread = vec![0.0_f32; n];
-    let coefficient = vec![1.0_f32; n]; // ratio = 1.0 = no rotation
+    let coefficient = vec![0.75_f32; n]; // curve 0.75 = ratio 1.0 = no rotation
     let mix = vec![1.0_f32; n];
     let curves: Vec<&[f32]> = vec![
         &amount, &threshold, &stability, &spread, &coefficient, &mix,
