@@ -59,7 +59,6 @@ fn defaults_contrast() {
 }
 
 #[test]
-#[ignore = "pending: triage"]
 fn defaults_gain() {
     big_stack(|| check_module(T::Gain));
 }

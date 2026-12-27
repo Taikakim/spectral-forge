@@ -225,6 +225,14 @@ pub fn exempt_from_audibility(ty: T, mode: &str, sc: bool) -> bool {
     }
 }
 
+/// Sidechain runs exempt from the level rule too. Gain Add/Subtract mix the sidechain in by
+/// design, so its level with a sidechain says nothing (spec 2026-12-27-audible-defaults-design.md,
+/// "Calls made by Claude": Gain > Add with a sidechain is outside this work). Gain's no-sidechain
+/// level, extreme and silence rules still apply.
+pub fn exempt_from_level(ty: T, sc: bool) -> bool {
+    sc && ty == T::Gain
+}
+
 /// Runs every rule for every mode of `ty` and panics once with a table of all failures:
 /// default change + level at FFT 2048 (and with a sidechain when the module supports one),
 /// level at FFT 8192, extremes (every curve flat at 0.0 and at 2.0, FFT 2048), silence.
@@ -238,7 +246,7 @@ pub fn check_module(ty: T) {
             if !exempt_from_audibility(ty, &mode, sc) && !(change >= CHANGE_MIN_DB) {
                 note(&format!("change{tag} >= {CHANGE_MIN_DB} dB"), format!("{change:.1} dB"));
             }
-            if !in_range(level, LEVEL_MIN_DB, LEVEL_MAX_DB) {
+            if !exempt_from_level(ty, sc) && !in_range(level, LEVEL_MIN_DB, LEVEL_MAX_DB) {
                 note(&format!("level{tag} in {LEVEL_MIN_DB}..{LEVEL_MAX_DB} dB"), format!("{level:.1} dB"));
             }
         };
