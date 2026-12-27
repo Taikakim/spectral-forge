@@ -169,6 +169,14 @@ pub fn measure_scaled(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), input_db: 
     (change, level)
 }
 
+/// Like `measure_scaled` with the sidechain (a different signal, at its normal level) connected as
+/// aux input 1: only the main input is scaled. For sidechain modes' -20/+10 dB level checks.
+pub fn measure_scaled_sc(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), input_db: f32, fft: usize) -> (f32, f32) {
+    let g = 10f32.powf(input_db / 20.0);
+    let (change, level, _) = run(ty, set_mode, true, fft, Curves::Defaults, g);
+    (change, level)
+}
+
 /// Loud-to-quiet step: 1 s of the rich signal at `hi_db`, then 4.5 s of it at `lo_db`. Returns the
 /// level (wet / empty-slot energy, dB) as the mean of the per-block levels over the 0.3 s that start
 /// after the pipeline latency (`fft / BLOCK` blocks plus one: until then the output is still the

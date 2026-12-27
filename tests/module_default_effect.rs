@@ -99,9 +99,73 @@ fn defaults_geometry() {
 }
 
 #[test]
-#[ignore = "pending: Task 5: Modulate"]
 fn defaults_modulate() {
     big_stack(|| check_module(T::Modulate));
+}
+
+/// Modulate's default level must not depend on how loud the input is (the survey signal peaks at
+/// -10 dBFS; here -30 dBFS and 0 dBFS): every mode stays within -6..+3 dB of the dry output, with and
+/// without a sidechain (the sidechain stays at its normal level; the carrier-driven modes read it
+/// relative to its own peak and RMS, the hum and the partial detection relative to the programme).
+#[test]
+fn modulate_level_holds_across_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Modulate) {
+            for db in [-20.0f32, 10.0] {
+                let (_, level) = measure_scaled(T::Modulate, &*f, db, DEFAULT_FFT);
+                if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
+                    fails.push(format!("{mode} at {db:+} dB: level {level:.1} dB"));
+                }
+                let (_, level_sc) = measure_scaled_sc(T::Modulate, &*f, db, DEFAULT_FFT);
+                if !(level_sc >= LEVEL_MIN_DB && level_sc <= LEVEL_MAX_DB) {
+                    fails.push(format!("{mode} at {db:+} dB with a sidechain: level {level_sc:.1} dB"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// After a drop from loud (+10 dB) to quiet (-20 dB) every Modulate mode's level within the first
+/// 0.3 s must be within 3 dB of its steady level at -20 dB: Ground Loop's hum is sized by the
+/// programme's level and must not hold on to the loud passage's.
+#[test]
+fn modulate_level_recovers_quickly_after_a_loud_to_quiet_step() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Modulate) {
+            let (early, settled) = measure_step(T::Modulate, &*f, 10.0, -20.0);
+            let (_, steady) = measure_scaled(T::Modulate, &*f, -20.0, DEFAULT_FFT);
+            if !((early - steady).abs() <= 3.0 && (settled - steady).abs() <= 3.0) {
+                fails.push(format!("{mode}: first 0.3 s after the drop {early:.1} dB, settled {settled:.1} dB, steady state at -20 dB {steady:.1} dB"));
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// The channels keep their own state (phase LFOs and offsets, hum history, PLL banks): with a loud left
+/// and a quiet, different right channel (the survey's right is nearly the left, which hides a
+/// comparison between channels) each channel's level stays within -6..+3 dB of its own dry output.
+#[test]
+fn modulate_channels_keep_their_own_state() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for (mode, f) in modes_of(T::Modulate) {
+            let lv = measure_channels(T::Modulate, &*f, StereoLink::Linked, &|b| {
+                let l = rich(b * BLOCK, BLOCK, 1)[0].clone();
+                let r: Vec<f32> = rich(b * BLOCK + 3000, BLOCK, 5)[1].iter().map(|v| v * 0.1).collect();
+                [l, r]
+            });
+            for (ch, &level) in lv.iter().enumerate() {
+                if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
+                    fails.push(format!("{mode}: channel {ch} level {level:.1} dB"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
 }
 
 #[test]

@@ -1,15 +1,22 @@
 //! Modulate module — spectral modulation / ring-mod / cross-synthesis effects.
 //!
-//! Five modes ship across Phase 2f tasks:
-//! - **PhasePhaser**  — per-bin animated phase rotation driven by a RATE curve.
+//! Eight modes:
+//! - **PhasePhaser**  — per-bin phase LFO (rate in Hz) rotating the unwrapped phase trajectory.
 //! - **BinSwapper**   — displaces bin energy by a REACH offset with wet/dry blend.
-//! - **RmFmMatrix**   — ring-mod (magnitude) and frequency-mod (bin-shift) from sidechain.
-//! - **DiodeRm**      — amplitude-gated leaky ring mod (AMPGATE curve controls threshold).
-//! - **GroundLoop**   — mains-hum injection + sag-gated harmonic spray.
+//! - **RmFmMatrix**   — ring-mod (bin weights) and FM (per-bin frequency shift) by the sidechain's
+//!   spectrum, relative to the sidechain's peak.
+//! - **DiodeRm**      — amplitude-gated leaky ring mod against the sidechain's relative levels.
+//! - **GroundLoop**   — mains hum (windowed sines at the mains harmonics) following the programme.
+//! - **GravityPhaser** — per-bin phase momentum as a frequency shift (about 1 Hz at 100 %).
+//! - **PllTear**      — per-bin PLL bank; bins that lose lock get random phase kicks.
+//! - **FmNetwork**    — pairwise AM and sidebands between the loudest partials.
 //!
-//! Kernel implementations are added in Tasks 3–7 of Phase 2f. This skeleton
-//! provides the enum, struct, and stub `process()` that passes audio through
-//! unmodified and zeroes suppression_out.
+//! Levels are relative (to the programme, the sidechain's peak or RMS, or in reference amplitudes via
+//! `unit_mag`), so a mode behaves the same at any input level and FFT size. Rotations of phase go onto
+//! `ctx.unwrapped_phase` (`apply_gain`): with PLPV on, the pipeline rebuilds every bin's phase from
+//! that trajectory and discards what a module writes into `bins`.
+
+use std::cell::Cell;
 
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
@@ -26,14 +33,83 @@ use crate::params::StereoLink;
 /// Stack-allocated in SmallVec — no heap alloc in the hot path.
 const MAX_GP_NODES: usize = 32;
 
+// ── Shared helpers ─────────────────────────────────────────────────────────
+
+/// Reference amplitude of the level scales in this module: a -40 dBFS sine. The raw magnitude of a
+/// Hann-windowed sine grows with the FFT size (A * N / 4), so `unit_mag` converts reference
+/// amplitudes to raw bin units.
+const REF_AMP: f32 = 0.01;
+
+/// Raw bin magnitude of a sine at `REF_AMP`.
+#[inline]
+fn unit_mag(fft_size: usize) -> f32 {
+    REF_AMP * fft_size as f32 * 0.25
+}
+
+/// Seconds between two hops (hop = fft_size / 4).
+#[inline]
+fn hop_seconds(sample_rate: f32, fft_size: usize) -> f32 {
+    (fft_size / 4) as f32 / sample_rate
+}
+
+/// Multiplies bin `k` by the complex gain `g`: the magnitude by `|g|`, the phase by `arg g`. With
+/// PLPV on the pipeline discards the phase of `bins` and rebuilds it from `ctx.unwrapped_phase`, so
+/// the rotation goes onto that trajectory as an offset (the pipeline recomputes the trajectory from
+/// the input every hop, so offsets do not compound); without it the bin is multiplied. `g` is
+/// built by the caller as a complex blend of unit vectors (spec 2026-05-06-phase-handling.md,
+/// section 3), never as a blend of angles. DC and Nyquist stay real, silent bins are left alone
+/// (the trajectory is shared with every other slot's signal).
+#[inline]
+fn apply_gain(bins: &mut [Complex<f32>], unwrapped: Option<&[Cell<f32>]>, k: usize, g: Complex<f32>) {
+    let b = bins[k];
+    if b.norm_sqr() <= 1e-20 {
+        return;
+    }
+    if k == 0 || k + 1 >= bins.len() {
+        bins[k] = b * g.norm();
+        return;
+    }
+    match unwrapped.and_then(|u| u.get(k)) {
+        Some(c) => {
+            bins[k] = b * g.norm();
+            c.set(c.get() + g.arg());
+        }
+        None => bins[k] = b * g,
+    }
+}
+
+/// The gain of `dry * (1 - mix) + rotate(dry, dphi) * mix` as a complex number.
+#[inline]
+fn rotate_blend(dphi: f32, mix: f32) -> Complex<f32> {
+    let (s, c) = dphi.sin_cos();
+    Complex::new(1.0 - mix + mix * c, mix * s)
+}
+
 // ── Phase Phaser kernel ────────────────────────────────────────────────────
 
+/// LFO speed at RATE 100 %: 0.5 Hz (the curve is clamped to 0..4, so 2 Hz at the top).
+const PHASER_LFO_HZ: f32 = 0.5;
+/// Rotation at Phase Depth 100 % and the LFO at its peak: 45 degrees.
+const PHASER_DEPTH_RAD: f32 = std::f32::consts::FRAC_PI_4;
+/// Phase the LFO is offset by across the whole spectrum, so neighbouring bins rotate differently
+/// (independent of the FFT size).
+const PHASER_SPREAD_RAD: f32 = 4.0;
+/// Gate level at Threshold 100 %, in units of `unit_mag` (a sine of 0.002 amplitude, -54 dBFS).
+const PHASER_GATE_UNITS: f32 = 0.2;
+
+/// Per-bin phase LFO. `lfo[k]` is an accumulator in `(-pi, pi]` advanced by `2 pi f dt` every hop
+/// (f from the RATE curve in Hz, `dt` the hop length), so the speed does not depend on the FFT size.
+/// The rotation goes onto the unwrapped trajectory (see `apply_gain`).
 fn apply_phase_phaser(
     bins: &mut [Complex<f32>],
-    hop_count: u64,
+    unwrapped: Option<&[Cell<f32>]>,
+    lfo: &mut [f32],
+    hop_dt: f32,
+    unit: f32,
     curves: &[&[f32]],
 ) {
-    use std::f32::consts::PI;
+    use crate::dsp::physics_helpers::wrap_phase;
+    use std::f32::consts::TAU;
 
     let amount_c  = curves[0];
     let rate_c    = curves[2];
@@ -42,14 +118,16 @@ fn apply_phase_phaser(
     let mix_c     = curves[5];
 
     let num_bins = bins.len();
-    let hop_phase_base = hop_count as f32 * 0.01;
+    let spread = PHASER_SPREAD_RAD / num_bins as f32;
 
     for k in 0..num_bins {
-        let amount       = amount_c[k].clamp(0.0, 2.0);
-        let rate         = rate_c[k].clamp(0.0, 4.0);
-        let thresh       = thresh_c[k].clamp(0.01, 4.0);
+        let amount        = amount_c[k].clamp(0.0, 2.0);
+        let rate          = rate_c[k].clamp(0.0, 4.0);
+        let thresh        = thresh_c[k].clamp(0.01, 4.0) * PHASER_GATE_UNITS * unit;
         let gate_strength = ampgate_c[k].clamp(0.0, 2.0);
-        let mix          = mix_c[k].clamp(0.0, 1.0);
+        let mix           = mix_c[k].clamp(0.0, 1.0);
+
+        lfo[k] = wrap_phase(lfo[k] + TAU * rate * PHASER_LFO_HZ * hop_dt);
 
         let mag = bins[k].norm();
         let gate_factor = if gate_strength > 0.001 {
@@ -57,15 +135,8 @@ fn apply_phase_phaser(
         } else {
             1.0
         };
-        let rotation = amount * PI * (hop_phase_base * rate + k as f32 * 0.001).sin() * gate_factor;
-        let cos_r = rotation.cos();
-        let sin_r = rotation.sin();
-        let dry = bins[k];
-        let wet = Complex::new(
-            dry.re * cos_r - dry.im * sin_r,
-            dry.re * sin_r + dry.im * cos_r,
-        );
-        bins[k] = dry * (1.0 - mix) + wet * mix;
+        let rotation = amount * PHASER_DEPTH_RAD * (lfo[k] + k as f32 * spread).sin() * gate_factor;
+        apply_gain(bins, unwrapped, k, rotate_blend(rotation, mix));
     }
 }
 
@@ -109,12 +180,32 @@ fn apply_bin_swapper(
 
 // ── RM/FM Matrix kernel ────────────────────────────────────────────────────
 
+/// The sidechain's level is taken relative to its loudest bin (so the effect does not depend on
+/// how loud the sidechain is or on the FFT size), but never below this many `unit_mag` units: a
+/// silent sidechain must not be amplified into a carrier.
+const SC_FLOOR_UNITS: f32 = 0.01;
+/// Frequency shift of a bin whose sidechain bin is the loudest one, at Mod Depth 100 %, in Hz.
+const RMFM_FM_HZ: f32 = 2.0;
+/// Threshold at 100 %: sidechain bins below this share of the sidechain's peak are left alone.
+const RMFM_THRESH_REL: f32 = 0.05;
+
+/// Ring-mod and FM of the signal by the sidechain's spectrum. `rel` is the sidechain bin's level
+/// relative to the sidechain's peak (0..1). Ring-mod weights the bin by `reach * rel` (capped at
+/// 2, so the sidechain's loudest bin passes at Mod Depth 100 % and the rest is carved away). FM
+/// advances a per-bin phase accumulator (wrapped to `(-pi, pi]` every hop) by `reach * rel * 2 Hz`,
+/// a frequency shift of the bin that follows the sidechain's level; it goes onto the unwrapped
+/// trajectory. The two are combined as complex gains and the Mix curve blends that with the dry.
 fn apply_rm_fm_matrix(
     bins: &mut [Complex<f32>],
+    unwrapped: Option<&[Cell<f32>]>,
     sidechain: &[f32],
+    fm_acc: &mut [f32],
+    hop_dt: f32,
+    unit: f32,
     curves: &[&[f32]],
 ) {
-    use std::f32::consts::PI;
+    use crate::dsp::physics_helpers::wrap_phase;
+    use std::f32::consts::TAU;
 
     let amount_c = curves[0];
     let reach_c  = curves[1];
@@ -122,47 +213,52 @@ fn apply_rm_fm_matrix(
     let mix_c    = curves[5];
 
     let num_bins = bins.len().min(sidechain.len());
+    let sc_peak = sidechain[..num_bins].iter().fold(0.0_f32, |a, &b| a.max(b)).max(SC_FLOOR_UNITS * unit);
+    let fm_step = TAU * RMFM_FM_HZ * hop_dt;
 
     for k in 0..num_bins {
         let fm_blend = amount_c[k].clamp(0.0, 1.0); // 0=pure RM, 1=pure FM
         let reach    = reach_c[k].clamp(0.0, 4.0);
-        let thresh   = thresh_c[k].clamp(0.0, 4.0) * 0.1;
+        let thresh   = thresh_c[k].clamp(0.0, 4.0) * RMFM_THRESH_REL;
         let mix      = mix_c[k].clamp(0.0, 1.0);
 
-        let sc = sidechain[k].max(0.0);
-        if sc <= thresh {
-            // At or below threshold: leave bin untouched (passthrough).
-            continue;
+        let rel = sidechain[k].max(0.0) / sc_peak;
+        let driven = rel > thresh;
+        let mut rm = 1.0_f32;
+        if driven {
+            rm = (reach * rel).min(2.0);
+            fm_acc[k] = wrap_phase(fm_acc[k] + fm_step * reach * rel);
         }
-
-        let dry = bins[k];
-
-        // Ring-mod output: complex scale by real sidechain magnitude.
-        let rm_out = dry * sc * reach;
-
-        // FM output: phase rotation by sc·π radians, magnitude-preserving.
-        // The plan body computes  (rotate dry) * dry.norm()  which gives
-        // magnitude = dry.norm()² — wrong.  The corrected form is simply
-        // rotate dry by the phase angle; since rotation is unitary the
-        // magnitude stays exactly dry.norm().
-        let phase = sc * PI;
-        let cos_p = phase.cos();
-        let sin_p = phase.sin();
-        let fm_out = Complex::new(
-            dry.re * cos_p - dry.im * sin_p,
-            dry.re * sin_p + dry.im * cos_p,
-        ); // magnitude = dry.norm() (no extra scaling needed)
-
-        let wet = rm_out * (1.0 - fm_blend) + fm_out * fm_blend;
-        bins[k] = dry * (1.0 - mix) + wet * mix;
+        let (s, c) = fm_acc[k].sin_cos();
+        let wet = Complex::new(rm * (1.0 - fm_blend) + c * fm_blend, s * fm_blend);
+        let g = Complex::new(1.0 - mix, 0.0) + wet * mix;
+        apply_gain(bins, unwrapped, k, g);
     }
 }
 
 // ── Diode RM kernel ───────────────────────────────────────────────────────
 
+/// Smallest frame RMS (in `unit_mag` units) of the signal or the carrier that the diode ring mod
+/// reacts to: below it (silence) the bins pass untouched.
+const DIODE_FLOOR_UNITS: f32 = 0.01;
+/// The diode closes above this many times the signal's own RMS bin level at Threshold 100 %.
+const DIODE_CLOSE_RMS: f32 = 2.0;
+/// Ring gain at Ring Depth 100 % for a carrier bin well above the carrier's RMS level.
+const DIODE_RING_GAIN: f32 = 2.0;
+/// Carrier bleed at Carrier Leak 100 %: this share of (signal RMS * tanh(carrier level in carrier RMS)).
+const DIODE_LEAK_GAIN: f32 = 1.0;
+
+/// Amplitude-gated leaky ring mod. Levels are relative: `cn` is the carrier (sidechain) bin in
+/// units of the carrier's RMS bin level (squashed by tanh, so a carrier partial counts at most as one
+/// RMS level), so neither the sidechain's level nor the FFT size matter.
+/// The ring path weights the signal bin by `Ring Depth * tanh(cn)`: bins where the carrier is
+/// present pass, the rest is carved away. Bins below the diode's closure level (`mismatch`) also
+/// let carrier through, scaled to the signal's RMS and by Carrier Leak. Only magnitudes change
+/// (the leak takes the signal bin's phase), so there is no phase to rotate.
 fn apply_diode_rm(
     bins: &mut [Complex<f32>],
     sidechain: &[f32],
+    unit: f32,
     curves: &[&[f32]],
 ) {
     let amount_c = curves[0];
@@ -171,42 +267,86 @@ fn apply_diode_rm(
     let mix_c    = curves[5];
 
     let num_bins = bins.len().min(sidechain.len());
+    let rms = |it: &mut dyn Iterator<Item = f32>| -> f32 {
+        let (mut sum, mut n) = (0.0_f32, 0usize);
+        for v in it { sum += v * v; n += 1; }
+        (sum / n.max(1) as f32).sqrt()
+    };
+    let dry_rms = rms(&mut bins[..num_bins].iter().map(|b| b.norm()));
+    let sc_rms  = rms(&mut sidechain[..num_bins].iter().map(|v| v.max(0.0)));
+    if dry_rms < DIODE_FLOOR_UNITS * unit || sc_rms < DIODE_FLOOR_UNITS * unit {
+        return;
+    }
 
     for k in 0..num_bins {
-        // AMOUNT is a ring-mod gain multiplier (not wet/dry), so it keeps the 0..2 range.
-        // Stability requires amount * sc < 1 at neutral; * 0.5 ensures this for sc ≤ 1.
+        // Ring Depth: 0..2 curve -> 0..1.
         let amount = amount_c[k].clamp(0.0, 2.0) * 0.5;
-        let reach  = reach_c[k].clamp(0.0, 4.0);
-        let thresh = thresh_c[k].clamp(0.01, 4.0) * 0.5; // input level above which diode closes
+        let leak   = reach_c[k].clamp(0.0, 4.0);
+        let thresh = thresh_c[k].clamp(0.01, 4.0) * DIODE_CLOSE_RMS * dry_rms;
         let mix    = mix_c[k].clamp(0.0, 1.0);
 
-        let sc        = sidechain[k].max(0.0);
-        let dry       = bins[k];
+        let cn  = sidechain[k].max(0.0) / sc_rms;
+        let dry = bins[k];
         let input_amp = dry.norm();
 
-        // Mismatch coefficient: 0 = perfect match (no leak), 1 = max leak.
+        // Mismatch coefficient: 0 = diode closed (no leak), 1 = fully open (max leak).
         let mismatch = (1.0 - input_amp / thresh).clamp(0.0, 1.0);
 
-        // RM path: scaled product.
-        let rm_path   = dry * sc * reach * amount;
-        // Leak path: carrier passes through with phase preserved (real → real).
-        let leak_path = Complex::new(sc * mismatch, 0.0);
-
-        let wet   = rm_path + leak_path;
-        bins[k]   = dry * (1.0 - mix) + wet * mix;
+        let carrier  = cn.tanh();
+        let ring_mag = input_amp * amount * DIODE_RING_GAIN * carrier;
+        let leak_mag = dry_rms * carrier * mismatch * leak * DIODE_LEAK_GAIN;
+        let wet_mag  = ring_mag + leak_mag;
+        let out_mag  = input_amp * (1.0 - mix) + wet_mag * mix;
+        bins[k] = if input_amp > 1e-9 {
+            dry * (out_mag / input_amp)
+        } else {
+            Complex::new(out_mag, 0.0)
+        };
     }
 }
 
 // ── Ground Loop kernel ────────────────────────────────────────────────────
 
+/// Hum level at Hum Level 100 %: the fundamental's amplitude as a share of the frame's RMS
+/// amplitude (about -10 dB; the harmonics follow at 1/h). Relative to the programme, so the hum
+/// follows it and silence stays silent.
+const HUM_REL: f32 = 0.3;
+/// The sag gate at Threshold 100 %: a programme RMS of 0.003 (-50 dBFS) and above carries the full
+/// hum, below it the hum fades out in proportion.
+const HUM_GATE_AMP: f32 = 0.003;
+/// Sample count the gate's RMS history keeps (hops).
+const HUM_HISTORY: usize = 16;
+
+/// Hann-window transform of a unit sine at `nu` bins evaluated at bin `k`, for an N-point
+/// periodic Hann window: `0.5 D(x) - 0.25 D(x-1) - 0.25 D(x+1)` with `x = k - nu` and the
+/// Dirichlet kernel `D(x) = exp(-i pi x (N-1)/N) sin(pi x) / sin(pi x / N)`.
+fn hann_kernel(x: f32, n: f32) -> Complex<f32> {
+    use std::f32::consts::PI;
+    let d = |x: f32| -> Complex<f32> {
+        let den = (PI * x / n).sin();
+        let amp = if den.abs() < 1e-7 { n } else { (PI * x).sin() / den };
+        Complex::from_polar(amp, -PI * x * (n - 1.0) / n)
+    };
+    d(x) * 0.5 - d(x - 1.0) * 0.25 - d(x + 1.0) * 0.25
+}
+
+/// Mains hum: sinusoids at the mains frequency and its harmonics, added to the spectrum as
+/// correctly windowed sines (the Hann main lobe, 4 bins) whose phase is an accumulator per harmonic
+/// (wrapped to `(-pi, pi]` every hop), so the hum is a steady tone. Their level follows the
+/// programme's RMS (`HUM_REL`), gated off in quiet passages by Threshold.
 fn apply_ground_loop(
     bins: &mut [Complex<f32>],
-    rms_history: &mut [f32; 16],
+    unwrapped: Option<&[Cell<f32>]>,
+    rms_history: &mut [f32; HUM_HISTORY],
     rms_idx: &mut usize,
+    hum_phase: &mut [f32; 5],
     sample_rate: f32,
     fft_size: usize,
     curves: &[&[f32]],
 ) {
+    use crate::dsp::physics_helpers::wrap_phase;
+    use std::f32::consts::TAU;
+
     let amount_c = curves[0];
     let reach_c  = curves[1];
     let rate_c   = curves[2];
@@ -214,62 +354,78 @@ fn apply_ground_loop(
     let mix_c    = curves[5];
 
     let num_bins = bins.len();
+    let n = fft_size as f32;
 
-    // Step 1 — record RMS.
-    let mut sum_sq = 0.0_f32;
-    for b in bins.iter() {
-        sum_sq += b.norm_sqr();
-    }
-    let rms = (sum_sq / num_bins as f32).sqrt();
+    // Step 1 — record the frame's RMS amplitude (time-domain equivalent: a sine of amplitude A
+    // gives 0.5 A^2 = 16 sum|X|^2 / (3 N^2) over the half spectrum).
+    let sum_sq: f32 = bins.iter().map(|b| b.norm_sqr()).sum();
+    let rms = (16.0 * sum_sq / (3.0 * n * n)).sqrt();
     rms_history[*rms_idx] = rms;
-    *rms_idx = (*rms_idx + 1) % 16;
+    *rms_idx = (*rms_idx + 1) % HUM_HISTORY;
 
-    // Step 2 — sag detection.
-    let avg_rms: f32 = rms_history.iter().sum::<f32>() / 16.0;
-    let thresh = thresh_c[0].clamp(0.001, 4.0);
-    let sag_factor = (avg_rms / thresh).min(2.0);
-
-    if sag_factor < 0.05 {
-        return; // Below sag threshold: no hum injection.
-    }
+    // Step 2 — sag gate.
+    // The level rises with the programme's average over 16 hops but falls with the current frame (a
+    // drop to a quiet passage must not keep a hum sized for the loud one).
+    let avg_rms: f32 = (rms_history.iter().sum::<f32>() / HUM_HISTORY as f32).min(rms * 2.0);
+    let gate = (avg_rms / (thresh_c[0].clamp(0.001, 4.0) * HUM_GATE_AMP)).min(1.0);
 
     // Step 3 — mains frequency: RATE < 1.0 → 50 Hz, RATE >= 1.0 → 60 Hz.
     let mains_hz = if rate_c[0] >= 1.0 { 60.0_f32 } else { 50.0_f32 };
-    let mains_bin = ((mains_hz * fft_size as f32 / sample_rate).round() as usize).max(1);
 
     // Step 4 — harmonic count (1..5).
-    let harmonics = (1.0_f32 + reach_c[0].clamp(0.0, 2.0) * 2.0).round() as usize;
-    let harmonics = harmonics.clamp(1, 5);
+    let harmonics = ((1.0_f32 + reach_c[0].clamp(0.0, 2.0) * 2.0).round() as usize).clamp(1, 5);
 
     // Step 5 — global amount.
     let amount = amount_c[0].clamp(0.0, 2.0);
+    let hop_dt = hop_seconds(sample_rate, fft_size);
 
-    // Step 6 — inject hum at mains_bin × h with 1/h falloff.
-    for h in 1..=harmonics {
-        let target = mains_bin * h;
-        if target >= num_bins {
-            break;
+    // Step 6 — advance every harmonic's phase (also when gated off, so the hum stays continuous),
+    // then add the sines at their mains harmonic with 1/h falloff.
+    for h in 1..=5usize {
+        let f = mains_hz * h as f32;
+        hum_phase[h - 1] = wrap_phase(hum_phase[h - 1] + TAU * f * hop_dt);
+        let a = amount * HUM_REL * avg_rms * gate / h as f32;
+        if h > harmonics || a <= 0.0 {
+            continue;
         }
-        let harmonic_amp = amount * sag_factor / h as f32;
-        let mix          = mix_c[target].clamp(0.0, 1.0);
-        let cur_mag      = bins[target].norm().max(1e-9);
-        let new_mag      = cur_mag + harmonic_amp;
-        let scale        = new_mag / cur_mag;
-        let dry          = bins[target];
-        let wet          = bins[target] * scale;
-        bins[target]     = dry * (1.0 - mix) + wet * mix;
+        let nu = f * n / sample_rate;
+        let lo = (nu.floor() as isize - 1).max(1) as usize;
+        let hi = ((nu.floor() as usize) + 2).min(num_bins.saturating_sub(2));
+        let rot = Complex::from_polar(0.5 * a, hum_phase[h - 1]);
+        for k in lo..=hi {
+            let hum = rot * hann_kernel(k as f32 - nu, n) * mix_c[k].clamp(0.0, 1.0);
+            let sum = bins[k] + hum;
+            // Absolute phase: the hum is a tone of its own, not a rotation of the signal's bin.
+            if let Some(c) = unwrapped.and_then(|u| u.get(k)) {
+                c.set(sum.arg());
+            }
+            bins[k] = sum;
+        }
     }
 }
 
 // ── Gravity Phaser kernel ─────────────────────────────────────────────────
 
+/// Frequency shift of a bin at a phase momentum of 1.0 (Pull Strength 100 % over a loud bin), in Hz.
+const GRAVITY_SHIFT_HZ: f32 = 1.0;
+/// Gate level at Threshold 100 %, in units of `unit_mag` (a sine of 0.002 amplitude, -54 dBFS).
+const GRAVITY_GATE_UNITS: f32 = 0.2;
+
+/// Per-bin phase momentum is a phase velocity: a bin with momentum `m` advances its phase accumulator
+/// by `m * 2 pi * 1 Hz * dt` per hop, which is a frequency shift of `m` Hz. The accumulator is
+/// wrapped to `(-pi, pi]` every hop and goes onto the unwrapped trajectory as an offset (see
+/// `apply_gain`). `rate` is that per-hop advance for a momentum of 1.
 fn apply_gravity_phaser(
     bins: &mut [Complex<f32>],
+    unwrapped: Option<&[Cell<f32>]>,
     smoothed: &[&[f32]; 6],
     phase_momentum: &mut [f32],
+    phase_acc: &mut [f32],
+    rate: f32,
+    unit: f32,
     repel: bool,
 ) {
-    use std::f32::consts::PI;
+    use crate::dsp::physics_helpers::wrap_phase;
 
     let amount_c  = smoothed[0];
     let reach_c   = smoothed[1];
@@ -287,7 +443,7 @@ fn apply_gravity_phaser(
         let amount  = amount_c[k].clamp(0.0, 2.0);
         let reach   = reach_c[k].clamp(0.0, 4.0);
         // 0.01 floor prevents div-by-zero in gate_factor when thresh_c[k] is 0.
-        let thresh  = thresh_c[k].clamp(0.01, 4.0);
+        let thresh  = thresh_c[k].clamp(0.01, 4.0) * GRAVITY_GATE_UNITS * unit;
         let ampgate = ampgate_c[k].clamp(0.0, 2.0);
         let mix     = mix_c[k].clamp(0.0, 1.0);
 
@@ -301,45 +457,43 @@ fn apply_gravity_phaser(
 
         // Force = sign * amount * (reach * 0.05) — `reach` widens the per-bin influence.
         // 5%/hop momentum decay prevents unbounded growth. Steady-state at max
-        // params (force=0.4) is ±8.0; ±10.0 clamp gives headroom and caps the
-        // sin/cos arg-reduction precision loss above ~2^20 rad regardless of
-        // any future parameter-range widening.
+        // params (force=0.4) is ±8.0; ±10.0 clamp gives headroom.
         let force = sign * amount * reach * 0.05 * gate_factor;
         phase_momentum[k] = (phase_momentum[k] * 0.95 + force).clamp(-10.0, 10.0);
 
-        let rotation = phase_momentum[k] * PI;
-        let cos_r = rotation.cos();
-        let sin_r = rotation.sin();
-        let dry = bins[k];
-        let wet = Complex::new(
-            dry.re * cos_r - dry.im * sin_r,
-            dry.re * sin_r + dry.im * cos_r,
-        );
-        bins[k] = dry * (1.0 - mix) + wet * mix;
+        phase_acc[k] = wrap_phase(phase_acc[k] + phase_momentum[k] * rate);
+        apply_gain(bins, unwrapped, k, rotate_blend(phase_acc[k], mix));
     }
 }
 
 // ── SidechainPositioned helpers ───────────────────────────────────────────
 
-/// Locate local maxima in `sc` that exceed `thresh` and write them into
-/// `out` as `(bin_index, normalised_magnitude)`. `out` is cleared before
-/// writing. At most `MAX_GP_NODES` peaks are recorded; extras are silently
-/// dropped (stack limit). No allocation is performed.
+/// Locate local maxima in `sc` that exceed `thresh` (a share of the sidechain's loudest bin,
+/// `0..1`) and write them into `out` as `(bin_index, magnitude)`, the magnitude being the bin's
+/// level relative to the loudest bin times 2 (so the loudest peak is 2.0, the force's cap). Levels
+/// relative to the sidechain's peak keep the wells independent of the sidechain's loudness and the
+/// FFT size; a sidechain below `floor` (raw units) has no peaks. `out` is cleared before writing.
+/// At most `MAX_GP_NODES` peaks are recorded; extras are silently dropped (stack limit). No
+/// allocation is performed.
 fn find_sidechain_peaks(
     sc: &[f32],
     thresh: f32,
+    floor: f32,
     out: &mut SmallVec<[(usize, f32); MAX_GP_NODES]>,
 ) {
     out.clear();
     let n = sc.len();
     if n < 3 { return; }
+    let peak = sc.iter().fold(0.0_f32, |a, &b| a.max(b));
+    if peak <= floor { return; }
     for k in 1..(n - 1) {
-        if sc[k] > thresh
+        let rel = sc[k] / peak;
+        if rel > thresh
             && sc[k] > sc[k - 1]
             && sc[k] > sc[k + 1]
             && out.len() < MAX_GP_NODES
         {
-            out.push((k, sc[k]));
+            out.push((k, rel * 2.0));
         }
     }
 }
@@ -354,12 +508,15 @@ fn find_sidechain_peaks(
 /// SmallVec slice. `phase_momentum` is a pre-allocated caller-owned slice.
 fn apply_gravity_phaser_sc_positioned(
     bins: &mut [Complex<f32>],
+    unwrapped: Option<&[Cell<f32>]>,
     smoothed: &[&[f32]; 6],
     nodes: &[(usize, f32)],
     phase_momentum: &mut [f32],
+    phase_acc: &mut [f32],
+    rate: f32,
     repel: bool,
 ) {
-    use std::f32::consts::PI;
+    use crate::dsp::physics_helpers::wrap_phase;
     let amount_c = smoothed[0];
     let reach_c  = smoothed[1];
     let mix_c    = smoothed[5];
@@ -369,9 +526,12 @@ fn apply_gravity_phaser_sc_positioned(
     let sign: f32 = if repel { -1.0 } else { 1.0 };
 
     if nodes.is_empty() {
-        // No peaks found — pure momentum decay; bins pass through unchanged.
+        // No peaks found — pure momentum decay; the accumulators keep their offsets.
         for m in phase_momentum.iter_mut().take(num_bins) {
             *m *= 0.95;
+        }
+        for k in 0..num_bins {
+            apply_gain(bins, unwrapped, k, rotate_blend(phase_acc[k], mix_c[k].clamp(0.0, 1.0)));
         }
         return;
     }
@@ -390,15 +550,8 @@ fn apply_gravity_phaser_sc_positioned(
         }
         phase_momentum[k] = (phase_momentum[k] * 0.95 + force).clamp(-10.0, 10.0);
 
-        let rotation = phase_momentum[k] * PI;
-        let cos_r = rotation.cos();
-        let sin_r = rotation.sin();
-        let dry = bins[k];
-        let wet = Complex::new(
-            dry.re * cos_r - dry.im * sin_r,
-            dry.re * sin_r + dry.im * cos_r,
-        );
-        bins[k] = dry * (1.0 - mix) + wet * mix;
+        phase_acc[k] = wrap_phase(phase_acc[k] + phase_momentum[k] * rate);
+        apply_gain(bins, unwrapped, k, rotate_blend(phase_acc[k], mix));
     }
 }
 
@@ -433,6 +586,7 @@ fn xorshift32_signed(state: &mut u32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn apply_pll_tear(
     bins: &mut [Complex<f32>],
+    unwrapped: Option<&[Cell<f32>]>,
     smoothed: &[&[f32]; 6],
     target_phase: &[f32],
     pll_phase: &mut [f32],
@@ -445,8 +599,7 @@ fn apply_pll_tear(
     damping: f32,
     tear_angle_rad: f32,
 ) {
-    use crate::dsp::physics_helpers::pll_bank_step;
-    use std::f32::consts::PI;
+    use crate::dsp::physics_helpers::{pll_bank_step, wrap_phase};
 
     let amount_c = smoothed[0];
     let reach_c  = smoothed[1];
@@ -489,6 +642,14 @@ fn apply_pll_tear(
             beta,
             &mut pll_err[stepped_lo..stepped_hi],
         );
+        // The loop's phase and frequency (rad per hop) are accumulators: keep them in (-pi, pi] (the error is
+        // measured modulo 2 pi).
+        for p in pll_phase[stepped_lo..stepped_hi].iter_mut() {
+            *p = wrap_phase(*p);
+        }
+        for f in pll_freq[stepped_lo..stepped_hi].iter_mut() {
+            *f = wrap_phase(*f);
+        }
     }
 
     for k in 0..num_bins {
@@ -523,15 +684,8 @@ fn apply_pll_tear(
         if pll_torn[k] {
             // Emit chaotic noise: random phase rotation, magnitude preserved.
             let r        = xorshift32_signed(rng_state);
-            let rotation = r * PI * amount;
-            let cos_r    = rotation.cos();
-            let sin_r    = rotation.sin();
-            let dry      = bins[k];
-            let wet      = Complex::new(
-                dry.re * cos_r - dry.im * sin_r,
-                dry.re * sin_r + dry.im * cos_r,
-            );
-            bins[k] = dry * (1.0 - mix) + wet * mix;
+            let rotation = r * TEAR_ROTATION_RAD * amount;
+            apply_gain(bins, unwrapped, k, rotate_blend(rotation, mix));
             // Kick phase momentum proportional to excess error beyond tear threshold.
             phase_momentum[k] += 0.1 * err.signum() * (err.abs() - tear_thresh).max(0.0);
         }
@@ -591,8 +745,17 @@ impl Default for ModulateScalars {
 /// PhasePhaser, BinSwapper, RmFmMatrix, DiodeRm, GroundLoop, GravityPhaser, PllTear, FmNetwork.
 const MOD_HEAVY: [bool; 8] = [false, false, false, false, false, false, true /* [6] PllTear */, false /* [7] FmNetwork */];
 
+// ── FM Network constants ───────────────────────────────────────────────────
+
+/// Partials quieter than this many `unit_mag` units (-80 dBFS) are not detected.
+const FM_FLOOR_UNITS: f32 = 0.01;
+/// Detection threshold at Threshold 100 %: this share of the loudest bin (-20 dB).
+const FM_THRESH_REL: f32 = 0.1;
+
 // ── PLL Tear constants ─────────────────────────────────────────────────────
 
+/// Largest random rotation of a torn bin at Tear Amount 100 %: 90 degrees either way (200 %: 180).
+const TEAR_ROTATION_RAD: f32 = std::f32::consts::FRAC_PI_2;
 /// Skip sub-100 Hz bins (research finding 3) — avoids DC/sub-bass PLL instability.
 const PLL_MIN_BIN: usize = 16;
 /// Number of consecutive hops with |err| < PLL_RELOCK_THRESHOLD required to re-lock.
@@ -632,8 +795,12 @@ pub struct ModulateModule {
     /// Per-channel SmallVec of `(bin_index, magnitude)` tuples produced by
     /// `find_sidechain_peaks`. Stack-allocated up to `MAX_GP_NODES` per channel.
     gp_nodes: [SmallVec<[(usize, f32); MAX_GP_NODES]>; 2],
-    /// Accumulated hop count per channel (used by phase animation kernels).
-    hop_count: [u64; 2],
+    /// Per-channel per-bin phase accumulator in `(-pi, pi]`, one mode at a time (cleared when the
+    /// mode changes): Phase Phaser's LFO phase, Gravity Phaser's phase offset, RM/FM Matrix's FM
+    /// offset.
+    phase_acc: [Vec<f32>; 2],
+    /// Per-channel phase of the five Ground Loop harmonics, wrapped to `(-pi, pi]` every hop.
+    hum_phase: [[f32; 5]; 2],
     /// Per-channel scratch buffer for BinSwapper (length = num_bins after reset).
     swap_scratch: [Vec<Complex<f32>>; 2],
     /// Per-channel RMS history ring buffers (16 frames each).
@@ -692,7 +859,8 @@ impl ModulateModule {
             repel:         false,
             sc_positioned: false,
             gp_nodes:      [SmallVec::new(), SmallVec::new()],
-            hop_count:     [0; 2],
+            phase_acc:     [Vec::new(), Vec::new()],
+            hum_phase:     [[0.0; 5]; 2],
             swap_scratch: [Vec::<Complex<f32>>::new(), Vec::<Complex<f32>>::new()],
             rms_history:  [[0.0; 16]; 2],
             rms_idx:      [0; 2],
@@ -725,7 +893,10 @@ impl ModulateModule {
     /// Test/UI helper — update the operating mode and clear transient state.
     pub fn set_mode(&mut self, mode: ModulateMode) {
         if mode != self.mode {
-            self.hop_count    = [0; 2];
+            self.hum_phase    = [[0.0; 5]; 2];
+            for ch in 0..2 {
+                self.phase_acc[ch].fill(0.0);
+            }
             self.rms_history  = [[0.0; 16]; 2];
             self.rms_idx      = [0; 2];
             for ch in 0..2 {
@@ -747,14 +918,6 @@ impl ModulateModule {
     /// assert that v1 modes never feed the smoother.
     pub fn smoothed_primed_for_test(&self, channel: usize) -> bool {
         self.smoothed_primed[channel]
-    }
-
-    /// Borrow the 6 smoothed curves for `channel` as a fixed-size array.
-    /// Used by retrofit-mode kernels.
-    fn smoothed_curves_for(&self, channel: usize) -> [&[f32]; 6] {
-        debug_assert!(channel < 2, "channel must be 0 or 1, got {}", channel);
-        let c = &self.smoothed_curves[channel];
-        [&c[0], &c[1], &c[2], &c[3], &c[4], &c[5]]
     }
 
     /// Refresh `smoothed_curves[channel]` from the raw input curves. Called only
@@ -781,15 +944,20 @@ impl ModulateModule {
 
     // ── FM Network kernel (Phase 6.6) ──────────────────────────────────────
 
-    /// FM Network — stable-partial detection pass (Phase 6.6 Task 2).
+    /// FM Network — partial detection, then pairwise modulation of the partials.
     ///
-    /// Finds up to 16 loudest spectral peaks above the REACH curve threshold,
-    /// caches their instantaneous frequencies, and stores detection results in
-    /// `self.fm_partial_*` for consumption by the Task-3 modulation pass.
+    /// Finds up to 16 loudest spectral peaks above the Threshold (a share of the loudest bin,
+    /// `Threshold * 10 %`, so the detection follows the programme and not the FFT size), caches
+    /// their instantaneous frequencies, and pairs each partial (carrier) with the next louder one
+    /// (modulator, the loudest wraps round). The modulator's level counts relative to the
+    /// carrier's, capped at 1 (`rel`):
+    /// - AM: the carrier's magnitude is scaled by `1 + AM Depth * rel * cos(modulator phase)`.
+    /// - Sidebands at carrier +- modulator frequency of magnitude `FM Index/2 * AM Depth * rel *
+    ///   carrier * 0.5`, with the phase `carrier phase +- modulator phase` (the phase of a product
+    ///   of two sines), added as complex values; the pipeline's phase for those bins is set to the
+    ///   sum's.
     ///
-    /// With AMPGATE (coefficient) = 0 the detection runs but no modulation is
-    /// applied, so bins pass through unmodified. This satisfies both the Task-1
-    /// passthrough contract and the Task-2 regression guard.
+    /// With AMOUNT (FM Index) = 0 nothing is detected or modulated, so bins pass through unmodified.
     ///
     /// # Allocation contract
     /// No heap allocation. `self.scratch_mag` is pre-sized to at least `num_bins`
@@ -815,23 +983,31 @@ impl ModulateModule {
             _ => return,
         };
 
-        // REACH curve (index 1) carries the magnitude threshold for partial detection.
+        // REACH curve (index 1) carries the detection threshold (centre bin), as a share of the
+        // loudest bin: 100 % is -20 dB below it.
         let thr_centre = curves.get(1)
             .and_then(|c| c.get(n / 2))
             .copied()
-            .unwrap_or(0.1);
+            .unwrap_or(1.0)
+            .clamp(0.0, 4.0);
 
         // Fill magnitude scratch — no allocation (Vec is pre-sized in reset()).
         self.scratch_mag.resize(n, 0.0);
+        let mut peak = 0.0_f32;
         for k in 0..n {
-            self.scratch_mag[k] = bins[k].norm();
+            let m = bins[k].norm();
+            self.scratch_mag[k] = m;
+            peak = peak.max(m);
         }
+        // Silence (or a programme under -80 dBFS) has no partials to modulate.
+        let floor = FM_FLOOR_UNITS * unit_mag(ctx.fft_size);
+        if peak <= floor { return; }
 
-        // Detect top-16 loudest peaks above threshold.
+        // Detect top-16 loudest peaks above the threshold.
         self.fm_partials.fill(PeakRecord::default());
         let n_partials = find_top_k_peaks(
             &self.scratch_mag[..n],
-            thr_centre,
+            (thr_centre * FM_THRESH_REL * peak).max(floor),
             &mut self.fm_partials,
         );
         self.fm_partial_count = n_partials;
@@ -842,11 +1018,11 @@ impl ModulateModule {
             self.fm_partial_freq[p] = if_buf.get(bin).copied().unwrap_or(0.0);
         }
 
-        // ── Task 3: partial-pair AM modulation + sideband emission ────────────
-
+        let index_c     = curves[0];
         let coefficient = curves.get(4).copied().unwrap_or(&[]);
         let mix_curve   = curves.get(5).copied().unwrap_or(&[]);
         let bin_freq    = ctx.sample_rate / ctx.fft_size as f32;
+        let unwrapped   = ctx.unwrapped_phase;
 
         if self.fm_partial_count < 2 { return; }
 
@@ -858,17 +1034,19 @@ impl ModulateModule {
             if carrier.bin == modulator.bin { continue; }
 
             let depth = coefficient.get(carrier.bin).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let index = index_c.get(carrier.bin).copied().unwrap_or(0.0).clamp(0.0, 2.0) * 0.5;
             let mix_v = mix_curve.get(carrier.bin).copied().unwrap_or(1.0).clamp(0.0, 1.0);
 
             let mod_freq     = self.fm_partial_freq[j];
             let carrier_freq = self.fm_partial_freq[i];
             if carrier_freq <= 0.0 || mod_freq <= 0.0 { continue; }
 
+            let rel = (modulator.mag / carrier.mag.max(1e-9)).min(1.0);
             let carrier_phase = bins[carrier.bin].arg();
             let mod_phase     = bins[modulator.bin].arg();
 
-            // AM-modulate carrier amplitude using modulator's magnitude × depth.
-            let am_factor = 1.0 + depth * modulator.mag * mod_phase.cos();
+            // AM-modulate carrier amplitude by the modulator's relative level × depth.
+            let am_factor = 1.0 + depth * rel * mod_phase.cos();
             let new_carrier_mag = carrier.mag * am_factor.max(0.0);
             let new_carrier = Complex::from_polar(new_carrier_mag, carrier_phase);
             bins[carrier.bin] = bins[carrier.bin] * (1.0 - mix_v) + new_carrier * mix_v;
@@ -878,12 +1056,16 @@ impl ModulateModule {
             let lower_freq = (carrier_freq - mod_freq).abs();
             let upper_bin = (upper_freq / bin_freq + 0.5) as usize;
             let lower_bin = (lower_freq / bin_freq + 0.5) as usize;
-            let sb_mag = depth * carrier.mag * modulator.mag * 0.5 * mix_v;
-            if upper_bin > 0 && upper_bin < bins.len() {
-                bins[upper_bin] += Complex::from_polar(sb_mag, carrier_phase);
+            let sb_mag = index * depth * carrier.mag * rel * 0.5 * mix_v;
+            if upper_bin > 0 && upper_bin + 1 < n {
+                let sum = bins[upper_bin] + Complex::from_polar(sb_mag, carrier_phase + mod_phase);
+                bins[upper_bin] = sum;
+                if let Some(c) = unwrapped.and_then(|u| u.get(upper_bin)) { c.set(sum.arg()); }
             }
-            if lower_bin > 0 && lower_bin < bins.len() && lower_bin != carrier.bin {
-                bins[lower_bin] += Complex::from_polar(sb_mag, carrier_phase);
+            if lower_bin > 0 && lower_bin + 1 < n && lower_bin != carrier.bin {
+                let sum = bins[lower_bin] + Complex::from_polar(sb_mag, carrier_phase - mod_phase);
+                bins[lower_bin] = sum;
+                if let Some(c) = unwrapped.and_then(|u| u.get(lower_bin)) { c.set(sum.arg()); }
             }
         }
     }
@@ -912,10 +1094,13 @@ impl SpectralModule for ModulateModule {
         #[cfg(any(test, feature = "probe"))]
         let probe_mix_pct = curves[5].get(0).copied().unwrap_or(0.0).clamp(0.0, 2.0) * 50.0;
 
+        let hop_dt = hop_seconds(ctx.sample_rate, ctx.fft_size);
+        let unit   = unit_mag(ctx.fft_size);
+
         match self.mode {
             ModulateMode::PhasePhaser => {
-                apply_phase_phaser(bins, self.hop_count[channel], curves);
-                self.hop_count[channel] = self.hop_count[channel].wrapping_add(1);
+                let n = bins.len();
+                apply_phase_phaser(bins, ctx.unwrapped_phase, &mut self.phase_acc[channel][..n], hop_dt, unit, curves);
             }
             ModulateMode::BinSwapper => {
                 let scratch = &mut self.swap_scratch[channel];
@@ -923,46 +1108,68 @@ impl SpectralModule for ModulateModule {
             }
             ModulateMode::RmFmMatrix => {
                 if let Some(sc) = sidechain {
-                    apply_rm_fm_matrix(bins, sc, curves);
+                    let n = bins.len().min(sc.len());
+                    apply_rm_fm_matrix(bins, ctx.unwrapped_phase, sc, &mut self.phase_acc[channel][..n], hop_dt, unit, curves);
                 }
                 // No sidechain → passthrough (bins unchanged).
             }
             ModulateMode::DiodeRm => {
                 if let Some(sc) = sidechain {
-                    apply_diode_rm(bins, sc, curves);
+                    apply_diode_rm(bins, sc, unit, curves);
                 }
                 // No sidechain → passthrough (bins unchanged).
             }
             ModulateMode::GroundLoop => {
                 let history = &mut self.rms_history[channel];
                 let idx     = &mut self.rms_idx[channel];
-                apply_ground_loop(bins, history, idx, self.sample_rate, self.fft_size, curves);
+                apply_ground_loop(bins, ctx.unwrapped_phase, history, idx, &mut self.hum_phase[channel],
+                                  self.sample_rate, self.fft_size, curves);
             }
             ModulateMode::GravityPhaser => {
                 let num_bins = bins.len();
                 self.refresh_smoothed(channel, curves, num_bins);
+                let rate = std::f32::consts::TAU * GRAVITY_SHIFT_HZ * hop_dt;
                 if let Some(p) = physics.as_mut() {
                     let momentum = &mut p.phase_momentum[..num_bins];
                     if self.sc_positioned {
                         // Populate gp_nodes before borrowing smoothed_curves.
                         // Global threshold from THRESH curve at bin 0 (intentional simplification:
                         // SC-positioned mode tests the sidechain peaks against a single threshold,
-                        // not per-bin). Direct field access sidesteps a borrow conflict between
-                        // `smoothed_curves_for(channel)` and `&mut self.gp_nodes[channel]`.
+                        // not per-bin), as a share of the sidechain's loudest bin. Direct field
+                        // access sidesteps a borrow conflict between `smoothed_curves_for(channel)`
+                        // and `&mut self.gp_nodes[channel]`.
                         let thresh = self.smoothed_curves[channel][3]
-                            .first().copied().unwrap_or(1.0).clamp(0.01, 4.0) * 0.5;
+                            .first().copied().unwrap_or(1.0).clamp(0.01, 4.0) * RMFM_THRESH_REL;
                         if let Some(sc) = sidechain {
-                            find_sidechain_peaks(sc, thresh, &mut self.gp_nodes[channel]);
+                            find_sidechain_peaks(sc, thresh, SC_FLOOR_UNITS * unit, &mut self.gp_nodes[channel]);
                         } else {
                             self.gp_nodes[channel].clear();
                         }
                         // Now take the smoothed borrow and a shared ref to gp_nodes.
-                        let smoothed = self.smoothed_curves_for(channel);
+                        let smoothed = [
+                            &self.smoothed_curves[channel][0][..num_bins],
+                            &self.smoothed_curves[channel][1][..num_bins],
+                            &self.smoothed_curves[channel][2][..num_bins],
+                            &self.smoothed_curves[channel][3][..num_bins],
+                            &self.smoothed_curves[channel][4][..num_bins],
+                            &self.smoothed_curves[channel][5][..num_bins],
+                        ];
                         let nodes = &self.gp_nodes[channel][..];
-                        apply_gravity_phaser_sc_positioned(bins, &smoothed, nodes, momentum, self.repel);
+                        apply_gravity_phaser_sc_positioned(
+                            bins, ctx.unwrapped_phase, &smoothed, nodes, momentum,
+                            &mut self.phase_acc[channel][..num_bins], rate, self.repel);
                     } else {
-                        let smoothed = self.smoothed_curves_for(channel);
-                        apply_gravity_phaser(bins, &smoothed, momentum, self.repel);
+                        let smoothed = [
+                            &self.smoothed_curves[channel][0][..num_bins],
+                            &self.smoothed_curves[channel][1][..num_bins],
+                            &self.smoothed_curves[channel][2][..num_bins],
+                            &self.smoothed_curves[channel][3][..num_bins],
+                            &self.smoothed_curves[channel][4][..num_bins],
+                            &self.smoothed_curves[channel][5][..num_bins],
+                        ];
+                        apply_gravity_phaser(
+                            bins, ctx.unwrapped_phase, &smoothed, momentum,
+                            &mut self.phase_acc[channel][..num_bins], rate, unit, self.repel);
                     }
                 } else {
                     debug_assert!(false,
@@ -1017,6 +1224,7 @@ impl SpectralModule for ModulateModule {
                     let target   = &self.unwrap_local[channel][..num_bins];
                     apply_pll_tear(
                         bins,
+                        ctx.unwrapped_phase,
                         &smoothed,
                         target,
                         &mut self.pll_phase[channel][..num_bins],
@@ -1083,6 +1291,8 @@ impl SpectralModule for ModulateModule {
             self.swap_scratch[ch].resize(num_bins, Complex::new(0.0, 0.0));
             self.rms_history[ch] = [0.0; 16];
             self.rms_idx[ch]     = 0;
+            self.phase_acc[ch].clear();
+            self.phase_acc[ch].resize(num_bins, 0.0);
             for c in 0..6 {
                 self.smoothed_curves[ch][c].clear();
                 self.smoothed_curves[ch][c].resize(num_bins, 0.0);
@@ -1109,7 +1319,7 @@ impl SpectralModule for ModulateModule {
             // Seed RNG distinctly per channel (wrapping_mul to avoid debug-mode overflow).
             self.tear_rng[ch] = 0xC0FFEE_u32 ^ (ch as u32 + 1).wrapping_mul(0xDEAD_BEEF_u32);
         }
-        self.hop_count = [0; 2];
+        self.hum_phase = [[0.0; 5]; 2];
         // FM Network scratch — resized once per reset; no-op if already at num_bins.
         self.scratch_mag.resize(num_bins, 0.0);
         self.fm_partials      = [crate::dsp::modules::harmony_helpers::PeakRecord::default(); 16];

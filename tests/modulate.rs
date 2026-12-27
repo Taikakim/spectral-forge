@@ -225,39 +225,44 @@ fn modulate_rm_fm_matrix_amplifies_at_sidechain_spike() {
     use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
     use spectral_forge::params::{FxChannelTarget, StereoLink};
 
-    let mut module = ModulateModule::new();
-    module.reset(48_000.0, 2048);
-    module.set_mode(ModulateMode::RmFmMatrix);
+    // Pure RM weights each bin by REACH x (the sidechain bin relative to the sidechain's loudest
+    // bin), capped at 2: the loudest sidechain bin is boosted, whatever the sidechain's level.
+    for sc_level in [4.0_f32, 0.4, 400.0] {
+        let mut module = ModulateModule::new();
+        module.reset(48_000.0, 2048);
+        module.set_mode(ModulateMode::RmFmMatrix);
 
-    let num_bins = 1025;
-    let mut bins: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
-    let dry: Vec<Complex<f32>> = bins.clone();
+        let num_bins = 1025;
+        let mut bins: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
+        let dry: Vec<Complex<f32>> = bins.clone();
 
-    // Sidechain: spike at bin 200, magnitude 4.
-    let mut sc = vec![0.0_f32; num_bins];
-    sc[200] = 4.0;
+        // Sidechain: spike at bin 200.
+        let mut sc = vec![0.0_f32; num_bins];
+        sc[200] = sc_level;
 
-    // AMOUNT=0 (pure RM), REACH=2, RATE=1, THRESH=0, MIX=2 (full wet).
-    let amount = vec![0.0_f32; num_bins];
-    let reach  = vec![2.0_f32; num_bins];
-    let rate   = vec![1.0_f32; num_bins];
-    let thresh = vec![0.0_f32; num_bins];
-    let zeros  = vec![0.0_f32; num_bins];
-    let mix    = vec![2.0_f32; num_bins];
-    let curves: Vec<&[f32]> = vec![&amount, &reach, &rate, &thresh, &zeros, &mix];
+        // AMOUNT=0 (pure RM), REACH=2, RATE=1, THRESH=0, MIX=2 (full wet).
+        let amount = vec![0.0_f32; num_bins];
+        let reach  = vec![2.0_f32; num_bins];
+        let rate   = vec![1.0_f32; num_bins];
+        let thresh = vec![0.0_f32; num_bins];
+        let zeros  = vec![0.0_f32; num_bins];
+        let mix    = vec![2.0_f32; num_bins];
+        let curves: Vec<&[f32]> = vec![&amount, &reach, &rate, &thresh, &zeros, &mix];
 
-    let mut suppression = vec![0.0_f32; num_bins];
-    let ctx = ModuleContext::new(48_000.0, 2048, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
+        let mut suppression = vec![0.0_f32; num_bins];
+        let ctx = ModuleContext::new(48_000.0, 2048, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
 
-    module.process(0, StereoLink::Linked, FxChannelTarget::All,
-                   &mut bins, Some(&sc), &curves, &mut suppression, None, &ctx);
+        module.process(0, StereoLink::Linked, FxChannelTarget::All,
+                       &mut bins, Some(&sc), &curves, &mut suppression, None, &ctx);
 
-    // Bin 200: RM = dry × sc × reach = 1 × 4 × 2 = 8. With THRESH=0 and MIX=1.
-    assert!(bins[200].norm() > 6.0, "bin 200 = {} (expected ≈ 8 from RM)", bins[200].norm());
+        // Bin 200: RM = dry x min(reach x 1, 2) = 2, at any sidechain level.
+        assert!((bins[200].norm() - 2.0).abs() < 0.05,
+            "sidechain level {}: bin 200 = {} (expected 2 from RM)", sc_level, bins[200].norm());
 
-    // Bin 50: sc[50] = 0 → THRESH guard skips. With MIX > 0, bin should remain near dry.
-    let dist = (bins[50] - dry[50]).norm();
-    assert!(dist < 0.1, "bin 50 drifted by {} (sidechain was 0)", dist);
+        // Bin 50: sc[50] = 0 → THRESH guard skips. With MIX > 0, bin should remain near dry.
+        let dist = (bins[50] - dry[50]).norm();
+        assert!(dist < 0.1, "sidechain level {}: bin 50 drifted by {} (sidechain was 0)", sc_level, dist);
+    }
 }
 
 #[test]
@@ -349,19 +354,20 @@ fn modulate_diode_rm_leaks_carrier_when_input_quiet() {
     module_loud.reset(48_000.0, 2048);
     module_loud.set_mode(ModulateMode::DiodeRm);
 
-    // Same sidechain (carrier) for both: spike at bin 300, magnitude 2.
+    // Same sidechain (carrier) for both: spike at bin 300, far above the carrier's RMS level.
     let mut sc = vec![0.0_f32; num_bins];
     sc[300] = 2.0;
 
-    // Quiet input: bin 300 magnitude = 0.05 (well below threshold = 0.5).
-    let mut bins_quiet: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
+    // Both inputs sit at magnitude 1 (RMS ~1), the diode closes at 2x the input's RMS level.
+    // Quiet input: bin 300 magnitude = 0.05, well below the closure level.
+    let mut bins_quiet: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
     bins_quiet[300] = Complex::new(0.05, 0.0);
 
-    // Loud input: bin 300 magnitude = 1.5 (well above threshold).
-    let mut bins_loud: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); num_bins];
-    bins_loud[300] = Complex::new(1.5, 0.0);
+    // Loud input: bin 300 magnitude = 6, well above the closure level.
+    let mut bins_loud: Vec<Complex<f32>> = vec![Complex::new(1.0, 0.0); num_bins];
+    bins_loud[300] = Complex::new(6.0, 0.0);
 
-    // AMOUNT=2 (max RM), REACH=1, RATE=neutral, THRESH=1 (= 0.5 absolute), AMPGATE=0, MIX=2.
+    // AMOUNT=2 (max RM), REACH=1, RATE=neutral, THRESH=1, AMPGATE=0, MIX=2.
     let amount  = vec![2.0_f32; num_bins];
     let reach   = vec![1.0_f32; num_bins];
     let rate    = vec![1.0_f32; num_bins];
@@ -381,14 +387,13 @@ fn modulate_diode_rm_leaks_carrier_when_input_quiet() {
     let quiet_out = bins_quiet[300].norm();
     let loud_out  = bins_loud[300].norm();
 
-    // Quiet input → diode "open" → carrier leaks through. Output dominated by sc·mismatch.
-    // mismatch ≈ 1 - 0.05/0.5 = 0.9. Leak ≈ 2·0.9 = 1.8. RM = 0.05·2·1·1 = 0.1.
-    // Total ≈ 1.9. Must be > 1.0.
-    assert!(quiet_out > 1.0, "quiet path bin 300 = {} (expected leak-dominant > 1.0)", quiet_out);
+    // Quiet input → diode "open" → carrier leaks through, in units of the input's RMS level:
+    // leak ≈ 1 x 0.975 ≈ 1.0 plus RM = 0.05 x 2 = 0.1, from an input of 0.05.
+    assert!(quiet_out > 0.8, "quiet path bin 300 = {} (expected leak-dominant > 0.8)", quiet_out);
 
-    // Loud input → diode "closed" → carrier leak = 0. Output ≈ pure RM = 1.5·2·1·1 = 3.0.
-    // Must be > 2.0 (leak-only would give ~0).
-    assert!(loud_out > 2.0, "loud path bin 300 = {} (expected RM-dominant > 2.0)", loud_out);
+    // Loud input → diode "closed" → carrier leak = 0. Output = pure RM = 6 x 1 x 2 = 12 (the carrier
+    // is far above its own RMS, so tanh is 1). Leak-only would give ~1.
+    assert!(loud_out > 10.0 && loud_out < 13.0, "loud path bin 300 = {} (expected RM-dominant ≈ 12)", loud_out);
 }
 
 #[test]
@@ -622,7 +627,17 @@ fn modulate_finite_bounded_all_modes_dual_channel() {
             physics.reset_active(num_bins, 48_000.0, 2048);
         }
 
+        // The pristine spectra: DiodeRm's gain exceeds 1 at AMOUNT 1.5 (a stateless gain, +3.5 dB at the
+        // loudest carrier bins), so feeding its output back in as the next hop's input would compound
+        // that gain 200 times, which no signal path does. It is re-seeded every hop; the modes with
+        // state (Gravity, PLL, Ground Loop, ...) keep running on their own output as before.
+        let pristine = (bins_l.clone(), bins_r.clone());
+
         for hop in 0..200 {
+            if mode == ModulateMode::DiodeRm {
+                bins_l.copy_from_slice(&pristine.0);
+                bins_r.copy_from_slice(&pristine.1);
+            }
             for ch in 0..2_usize {
                 // PllTear: provide unwrapped_phase so the PLPV consumer branch is
                 // taken rather than the local-unwrap fallback.
@@ -878,4 +893,100 @@ fn fm_network_emits_sidebands_when_coefficient_nonzero() {
         "carrier at bin 100 must be modulated, delta {}",
         (bins[100] - snapshot[100]).norm(),
     );
+}
+
+// ── Audible defaults (2026-12-27): phase goes onto the unwrapped trajectory ──────────
+
+/// With PLPV on, the pipeline rebuilds every bin's phase from `ctx.unwrapped_phase` and discards what a
+/// module wrote into `bins`. The phase-rotating modes must therefore put their rotation on that
+/// trajectory and leave the bins' own phase and magnitude alone.
+#[test]
+fn modulate_phase_modes_rotate_the_unwrapped_trajectory_not_the_bins() {
+    use std::cell::Cell;
+    use num_complex::Complex;
+    use spectral_forge::dsp::bin_physics::BinPhysics;
+    use spectral_forge::dsp::modules::modulate::{ModulateMode, ModulateModule};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let num_bins = 1025;
+    for mode in [ModulateMode::PhasePhaser, ModulateMode::GravityPhaser, ModulateMode::PllTear, ModulateMode::RmFmMatrix] {
+        let mut module = ModulateModule::new();
+        module.reset(48_000.0, 2048);
+        module.set_mode(mode);
+        let mut physics = BinPhysics::new();
+        physics.reset_active(num_bins, 48_000.0, 2048);
+
+        let orig: Vec<Complex<f32>> = (0..num_bins)
+            .map(|k| Complex::from_polar(20.0 + (k % 7) as f32, (k as f32 * 0.37).sin() * 3.0))
+            .collect();
+        // A sidechain with a different level per bin (RM/FM follows its level).
+        let sc: Vec<f32> = (0..num_bins).map(|k| 1.0 + (k % 11) as f32).collect();
+        let ones = vec![1.0_f32; num_bins];
+        let curves: Vec<&[f32]> = vec![&ones, &ones, &ones, &ones, &ones, &ones];
+        let mut suppression = vec![0.0_f32; num_bins];
+        let ctx_base = ModuleContext::new(48_000.0, 2048, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
+
+        let mut moved = 0usize;
+        for hop in 0..40 {
+            // The trajectory as the pipeline hands it out: it differs from hop to hop and bin to bin
+            // (PLL Tear needs the target to move), and is recomputed from the input every hop.
+            let cells: Vec<Cell<f32>> = (0..num_bins).map(|k| Cell::new(((k as f32) * 0.37 + hop as f32 * 1.9).sin() * 3.0)).collect();
+            let before: Vec<f32> = cells.iter().map(|c| c.get()).collect();
+            let mut ctx = ctx_base;
+            ctx.unwrapped_phase = Some(&cells[..]);
+            let mut bins = orig.clone();
+            module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins,
+                           if mode == ModulateMode::RmFmMatrix { Some(&sc[..]) } else { None },
+                           &curves, &mut suppression, Some(&mut physics), &ctx);
+            for k in 0..num_bins {
+                assert!((bins[k] - orig[k]).norm() < 1e-3,
+                    "{:?} hop {}: bin {} was rewritten ({} -> {}); with PLPV only the trajectory may change", mode, hop, k, orig[k], bins[k]);
+                if hop >= 20 && (cells[k].get() - before[k]).abs() > 1e-3 { moved += 1; }
+            }
+        }
+        assert!(moved > 20 * num_bins / 20, "{:?}: the trajectory moved on only {} bin-hops of {}", mode, moved, 20 * num_bins);
+    }
+}
+
+/// The hum is a steady tone: its level follows the programme (so silence stays silent and a quiet
+/// passage gets a quiet hum) and its phase advances by 2 pi f dt every hop.
+#[test]
+fn modulate_ground_loop_hum_follows_the_programme_and_is_phase_coherent() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::modulate::{ModulateModule, ModulateMode};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let num_bins = 1025;
+    let one = vec![1.0_f32; num_bins];
+    let rate = vec![0.5_f32; num_bins]; // 50 Hz
+    let curves: Vec<&[f32]> = vec![&one, &one, &rate, &one, &one, &one];
+    let ctx = ModuleContext::new(48_000.0, 2048, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
+    let mut suppression = vec![0.0_f32; num_bins];
+
+    let mut hum_at_level = |level: f32| -> Vec<Complex<f32>> {
+        let mut module = ModulateModule::new();
+        module.reset(48_000.0, 2048);
+        module.set_mode(ModulateMode::GroundLoop);
+        let input: Vec<Complex<f32>> = (0..num_bins).map(|_| Complex::new(level, 0.0)).collect();
+        let mut hums = Vec::new();
+        for hop in 0..40 {
+            let mut bins = input.clone();
+            module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut suppression, None, &ctx);
+            if hop >= 30 { hums.push(bins[2] - input[2]); }
+        }
+        hums
+    };
+    let loud = hum_at_level(10.0);
+    let quiet = hum_at_level(1.0);
+    let ratio = loud[0].norm() / quiet[0].norm();
+    assert!((ratio - 10.0).abs() < 0.5, "hum should scale with the programme (10x), got {}x", ratio);
+
+    // 50 Hz at a hop of 512 samples / 48 kHz: 2 pi * 50 * 0.010667 = 3.351 rad per hop.
+    let expected = 2.0 * std::f32::consts::PI * 50.0 * 512.0 / 48_000.0;
+    for w in loud.windows(2) {
+        let adv = (w[1].arg() - w[0].arg() - expected + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+        assert!(adv.abs() < 0.05, "hum phase advance off by {} rad per hop", adv);
+    }
 }
