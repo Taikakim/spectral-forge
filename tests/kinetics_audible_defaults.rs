@@ -155,3 +155,29 @@ fn diamagnet_default_hollows_peaks_into_the_gaps() {
     assert!(b[80].norm() < 0.8 * dry[80].norm(), "peak {}", b[80].norm());
     assert!(b[84].norm() > dry[84].norm(), "gap {}", b[84].norm());
 }
+
+#[test]
+fn thermal_heat_after_a_silent_intro_stays_in_the_calibrated_range() {
+    let mut m = module(KineticsMode::ThermalExpansion);
+    let one = vec![1.0_f32; NB];
+    let curves: Vec<&[f32]> = vec![&one; 5];
+    let mut supp = vec![0.0_f32; NB];
+    let mut phys = BinPhysics::new();
+    phys.reset_active(NB, SR, FFT);
+    let c = ctx();
+    // ~2 s of silence first, then the rich spectrum.
+    for _ in 0..200 {
+        let mut b = vec![Complex::new(0.0, 0.0); NB];
+        m.process(0, StereoLink::Linked, FxChannelTarget::All, &mut b, None, &curves, &mut supp, Some(&mut phys), &c);
+    }
+    let dry = comb();
+    let mut hottest = 0.0_f32;
+    for _ in 0..60 {
+        let mut b = dry.clone();
+        m.process(0, StereoLink::Linked, FxChannelTarget::All, &mut b, None, &curves, &mut supp, Some(&mut phys), &c);
+        hottest = phys.temperature[..NB].iter().cloned().fold(hottest, f32::max);
+    }
+    // The loudest bin settles at about 3 (HEAT_RATE / COOL_RATE_SCALE); the ceiling is 10.
+    assert!(hottest > 0.5, "nothing heated: {hottest}");
+    assert!(hottest < 4.5, "heat pinned near the ceiling after a silent intro: {hottest}");
+}

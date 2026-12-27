@@ -181,10 +181,12 @@ const THERMAL_COOL_RATE_SCALE: f32 = 2.0;
 /// `heat_in = HEATING * (mag / loudest)^2 * THERMAL_HEAT_RATE * dt`. At Cooling 100 % the loudest
 /// bin settles at `THERMAL_HEAT_RATE / THERMAL_COOL_RATE_SCALE` = 3.
 const THERMAL_HEAT_RATE: f32 = 6.0;
+/// Smallest "loudest bin" magnitude heat is normalised by (about -80 dBFS at FFT 2048).
+const THERMAL_LOUDEST_FLOOR: f32 = 1e-3;
 /// Maximum temperature per bin. Prevents unbounded accumulation on loud sustained signals.
 const THERMAL_TEMP_CEILING: f32 = 10.0;
 /// Frequency detune per unit temperature: `detune_hz = THERMAL_DETUNE_HZ_PER_TEMP * temp`.
-/// The hottest bin of a default slot (temp 3) detunes by 1.5 Hz.
+/// The hottest bin of a default slot (temp 3) detunes by 0.9 Hz.
 const THERMAL_DETUNE_HZ_PER_TEMP: f32 = 0.3;
 /// 50/50 blend weight when mirroring local temperature into `BinPhysics.temperature`.
 /// `p.temperature[k] = (1 - BLEND) * p.temperature[k] + BLEND * temp[k]`.
@@ -206,7 +208,7 @@ const TUNING_FORK_REACH_CLAMP_HI: f32 = 4.0;
 /// At neutral REACH=1.0 → 8 bins radius; at max REACH=4.0 → 32 bins radius.
 const TUNING_FORK_REACH_BIN_SCALE: f32 = 8.0;
 /// Converts STRENGTH to phase modulation depth per unit carrier: `modulation_depth = strength *
-/// DEPTH_SCALE`. At 100 % the bin next to a fork swings ±0.3 rad; at 200 % ±0.6 rad.
+/// DEPTH_SCALE`. At 100 % the bin next to a fork swings ±0.8 rad; at 200 % ±1.6 rad.
 const TUNING_FORK_DEPTH_SCALE: f32 = 0.8;
 /// Minimum fractional phase advance per hop for the fork carrier.
 /// When `phase_advance rem_euclid(2π)` is exactly zero (bin at an integer-overlap-multiple
@@ -247,7 +249,7 @@ pub struct KineticsModule {
     /// - Reused inside `process()` as the KE+PE scratch for the energy-rise hysteresis
     ///   step, then restored to the dry magnitude before the suppression delta runs.
     mag_prev: [Vec<f32>; 2],
-    /// Phase at previous hop (OrbitalPhase / Ferromagnetism / ThermalExpansion).
+    /// Per-bin accumulated phase offset (ThermalExpansion detune), wrapped to (-π, π] every hop.
     prev_phase: [Vec<f32>; 2],
 
     /// Energy-rise hysteresis: previous hop KE+PE per bin.
@@ -865,7 +867,7 @@ impl KineticsModule {
 
         // -- Pass B: Apply phase rotation to satellites around each peak. --
         for &(km, m_amp) in peaks.iter() {
-            let alpha = ORBITAL_ANGLE * strength_curve[km].clamp(0.0, 4.0) * (m_amp / m_max);
+            let alpha = ORBITAL_ANGLE * strength_curve[km].clamp(0.0, 2.0) * (m_amp / m_max);
             // Upper bound for d: stay within the array AND respect orbital_sat_half_window.
             let d_max = orbital_sat_half_window.min(
                 num_bins.saturating_sub(km).max(1) - 1
@@ -980,8 +982,12 @@ impl KineticsModule {
         let damping_curve  = &self.smoothed_curves[channel][3][..num_bins];
         let mix_curve      = &self.smoothed_curves[channel][4][..num_bins];
         let dry_mag        = &self.dry_mag_scratch[channel][..num_bins];
-        // Heat is measured against the loudest bin so it does not depend on FFT size or level.
-        let inv_loudest    = 1.0 / self.max_dry_smoothed[channel].max(1e-6);
+        // Heat is measured against this hop's loudest bin so it does not depend on FFT size or
+        // level, nor on how long the slot sat in silence (a slow envelope would leave the
+        // reference near zero and pin the first loud entry at the ceiling). The absolute floor
+        // keeps a near-silent hop from heating as if it were loud.
+        let loudest        = dry_mag.iter().fold(0.0_f32, |a, &b| a.max(b)).max(THERMAL_LOUDEST_FLOOR);
+        let inv_loudest    = 1.0 / loudest;
 
         // 1. Heat update. cool_factor is applied AFTER adding heat_in (plan §10.3).
         let temp = &mut self.temperature_local[channel][..num_bins];
@@ -1112,7 +1118,7 @@ impl KineticsModule {
         }
     }
 
-    /// Fraction of a peak's magnitude carved per unit STRENGTH (Carve Depth 100 % = 30 %).
+    /// Fraction of a peak's magnitude carved per unit STRENGTH (Carve Depth 100 % = 60 %).
     const DIAMAGNET_CARVE_PER_STRENGTH: f32 = 0.6;
     /// Maximum fraction of a bin's magnitude that may be carved per hop.
     const DIAMAGNET_MAX_CARVE_FRAC: f32 = 0.95;
@@ -1132,7 +1138,7 @@ impl KineticsModule {
     /// Diamagnet — energy-conserving spectral carving.
     ///
     /// Every spectral peak (a local maximum above a tenth of the loudest bin) expels a fraction
-    /// `STRENGTH · 0.3` of its magnitude into its neighbours, weighted by 1/distance within the
+    /// `STRENGTH · 0.6` of its magnitude into its neighbours, weighted by 1/distance within the
     /// REACH window, conserving total spectral magnitude: peaks are hollowed out and the space
     /// around them fills. A STRENGTH of 0 leaves a region untouched. (The earlier form carved only
     /// where the curve was above 105 %, so a fresh slot with every curve at 100 % did nothing.)

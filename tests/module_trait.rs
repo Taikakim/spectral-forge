@@ -1847,7 +1847,7 @@ fn kinetics_inertial_mass_static_writes_bin_physics_mass() {
     // InertialMass smooths magnitudes (never above the 0.5 input) and leaves phase alone.
     for k in 0..num_bins {
         assert!(
-            bins[k].re >= 0.0 && bins[k].re <= 0.5 + 1e-4 && bins[k].im.abs() < 1e-4,
+            bins[k].re > 1e-3 && bins[k].re <= 0.5 + 1e-4 && bins[k].im.abs() < 1e-4,
             "InertialMass (Static) must only smooth magnitude (bin {} re={} im={})",
             k, bins[k].re, bins[k].im
         );
@@ -1929,7 +1929,7 @@ fn kinetics_inertial_mass_sidechain_high_when_sc_changing_fast() {
     // InertialMass smooths magnitudes (never above the 0.5 input) and leaves phase alone.
     for k in 0..num_bins {
         assert!(
-            bins[k].re >= 0.0 && bins[k].re <= 0.5 + 1e-4 && bins[k].im.abs() < 1e-4,
+            bins[k].re > 1e-3 && bins[k].re <= 0.5 + 1e-4 && bins[k].im.abs() < 1e-4,
             "InertialMass (Sidechain) must only smooth magnitude (bin {} re={} im={})",
             k, bins[k].re, bins[k].im
         );
