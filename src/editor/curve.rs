@@ -127,9 +127,9 @@ pub fn default_nodes_for_curve(curve_idx: usize) -> [CurveNode; 6] {
     }
 }
 
-/// High-shelf node height of Past's default Threshold: -5.14 dB of curve gain, which
+/// High-shelf node height of the default Past and Freeze Threshold: -5.14 dB of curve gain, which
 /// `curve_to_threshold_db` reads as -60 dBFS.
-const PAST_THRESHOLD_DEFAULT_Y: f32 = -0.286;
+const GATE_THRESHOLD_DEFAULT_Y: f32 = -0.286;
 
 /// Module-aware default nodes for a freshly-assigned slot. Lets per-module
 /// calibrations (e.g. Past's Age and Smear) start from a neutral midpoint so
@@ -172,11 +172,14 @@ pub fn default_nodes_for_module_curve(
         || (module_type == ModuleType::Contrast && curve_idx == 1)
     {
         default_nodes_for_curve(curve_idx)
-    } else if module_type == ModuleType::Past && curve_idx == 2 {
-        // Past's gate at the neutral -20 dBFS passes little but the kick of a full mix, so
-        // every gated mode was close to a no-op. A fresh slot loads it at about -60 dBFS.
+    } else if (module_type == ModuleType::Past && curve_idx == 2)
+        || (module_type == ModuleType::Freeze && curve_idx == 1)
+    {
+        // At the neutral -20 dBFS only the kick of a full mix gets through. Past's gated modes
+        // were close to no-ops, and Freeze held its first snapshot for good (level then depended
+        // on what that one frame contained). A fresh slot loads both at about -60 dBFS.
         let mut nodes = default_nodes();
-        nodes[5] = CurveNode { x: 0.0, y: PAST_THRESHOLD_DEFAULT_Y, q: 0.3 };
+        nodes[5] = CurveNode { x: 0.0, y: GATE_THRESHOLD_DEFAULT_Y, q: 0.3 };
         nodes
     } else {
         default_nodes()

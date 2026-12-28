@@ -2849,3 +2849,53 @@ fn no_module_declares_needs_notes_yet() {
         assert!(!module_spec(ty).needs_notes, "{ty:?} must not declare needs_notes yet");
     }
 }
+
+/// Runs `hops` calls of a fresh Freeze (PLPV off, so `bins` carries the output) on a flat spectrum
+/// of magnitude `mag(channel, hop)`, channels 0 and 1 alternating as the pipeline calls them, with
+/// Length `len_gain` x 500 ms. Returns the output magnitude of bin 100 per (hop, channel).
+fn freeze_two_channels(hops: usize, len_gain: f32, mag: &dyn Fn(usize, usize) -> f32) -> Vec<[f32; 2]> {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::{FreezeModule, ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let n = 1025usize;
+    let mut m = FreezeModule::new();
+    m.reset(48000.0, 2048);
+    m.set_plpv_freeze_enabled(false);
+    // Length, Threshold (about -60 dBFS), Portamento, Resistance 0, Mix.
+    let curves: Vec<Vec<f32>> = [len_gain, 0.553, 0.01, 0.0, 1.0].iter().map(|&g| vec![g; n]).collect();
+    let curves_ref: Vec<&[f32]> = curves.iter().map(|v| &v[..]).collect();
+    let mut supp = vec![0.0f32; n];
+    let ctx = ModuleContext::new(48000.0, 2048, n, 10.0, 80.0, 0.5, 0.0, false, false);
+    (0..hops).map(|h| {
+        [0usize, 1].map(|ch| {
+            let mut bins = vec![Complex::new(mag(ch, h), 0.0); n];
+            m.process(ch, StereoLink::Linked, FxChannelTarget::All,
+                      &mut bins, None, &curves_ref, &mut supp, None, &ctx);
+            bins[100].norm()
+        })
+    }).collect()
+}
+
+/// Each channel freezes its own spectrum, and Length counts hops, not calls: with Length 500 ms
+/// (47 hops at 48 kHz / 2048) neither channel retriggers within 40 hops.
+#[test]
+fn freeze_keeps_state_per_channel() {
+    let out = freeze_two_channels(40, 1.0, &|ch, h| {
+        let base = if ch == 0 { 100.0 } else { 10.0 };
+        if h < 4 { base } else { base * 3.0 }
+    });
+    let last = out[39];
+    assert!((last[0] - 100.0).abs() < 1.0, "left holds its own snapshot: {}", last[0]);
+    assert!((last[1] - 10.0).abs() < 0.1, "right holds its own snapshot: {}", last[1]);
+}
+
+/// The first snapshot is taken after four hops with signal (a full window); silent hops do not
+/// count, and the input passes until then.
+#[test]
+fn freeze_first_capture_waits_for_a_full_window_of_signal() {
+    // 6 silent hops, then a ramp 10, 20, 30, 40, 50...
+    let out = freeze_two_channels(30, 1.0, &|_, h| if h < 6 { 0.0 } else { 10.0 * (h - 5) as f32 });
+    assert!((out[7][0] - 20.0).abs() < 0.1, "passes live before the capture: {}", out[7][0]);
+    assert!((out[29][0] - 40.0).abs() < 0.5, "holds the fourth signal hop: {}", out[29][0]);
+}

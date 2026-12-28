@@ -20,13 +20,54 @@ pub fn curve_gain_to_threshold_lin(curve_gain: f32) -> f32 {
     10.0_f32.powf(curve_to_threshold_db(curve_gain) / 20.0)
 }
 
-pub struct FreezeModule {
+/// Peak amplitude (dBFS -80) below which a hop counts as silent for the first capture.
+const CAPTURE_FLOOR_AMP: f32 = 1e-4;
+
+/// Freeze state of one channel. `process` runs once per channel per hop, so every counter,
+/// snapshot and phase trajectory is kept per channel.
+#[derive(Default)]
+struct FreezeChannel {
     frozen_bins:      Vec<Complex<f32>>,
     freeze_target:    Vec<Complex<f32>>,
     freeze_port_t:    Vec<f32>,
     freeze_hold_hops: Vec<u32>,
     freeze_accum:     Vec<f32>,
     freeze_captured:  bool,
+    /// Consecutive hops with signal seen before the first capture.
+    signal_hops:      usize,
+    /// Captured unwrapped phase, advanced every hop and snapped to the live unwrapped phase on
+    /// first capture and on each per-bin retrigger.
+    frozen_unwrapped: Vec<f32>,
+}
+
+impl FreezeChannel {
+    fn new(n: usize) -> Self {
+        Self {
+            frozen_bins:      vec![Complex::new(0.0, 0.0); n],
+            freeze_target:    vec![Complex::new(0.0, 0.0); n],
+            freeze_port_t:    vec![1.0; n],
+            freeze_hold_hops: vec![0; n],
+            freeze_accum:     vec![0.0; n],
+            freeze_captured:  false,
+            signal_hops:      0,
+            frozen_unwrapped: vec![0.0; n],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frozen_bins.fill(Complex::new(0.0, 0.0));
+        self.freeze_target.fill(Complex::new(0.0, 0.0));
+        self.freeze_port_t.fill(1.0);
+        self.freeze_hold_hops.fill(0);
+        self.freeze_accum.fill(0.0);
+        self.frozen_unwrapped.fill(0.0);
+        self.freeze_captured = false;
+        self.signal_hops = 0;
+    }
+}
+
+pub struct FreezeModule {
+    channels:         [FreezeChannel; 2],
     fft_size:         usize,
     sample_rate:      f32,
     /// Phase 4.3c — per-module PLPV unwrapped-phase advance enable. Mirrors
@@ -35,10 +76,6 @@ pub struct FreezeModule {
     /// param default so a freshly-constructed module behaves identically to
     /// one with the param applied.
     plpv_enabled:     bool,
-    /// Captured unwrapped phase, advanced by 2π·k·hop/N every hop and snapped
-    /// to the live unwrapped phase on first capture and on each per-bin
-    /// retrigger. Allocated to `fft_size/2 + 1` in `reset()`.
-    frozen_unwrapped: Vec<f32>,
     #[cfg(any(test, feature = "probe"))]
     last_probe: crate::dsp::modules::ProbeSnapshot,
 }
@@ -46,16 +83,10 @@ pub struct FreezeModule {
 impl FreezeModule {
     pub fn new() -> Self {
         Self {
-            frozen_bins:      Vec::new(),
-            freeze_target:    Vec::new(),
-            freeze_port_t:    Vec::new(),
-            freeze_hold_hops: Vec::new(),
-            freeze_accum:     Vec::new(),
-            freeze_captured:  false,
+            channels:         Default::default(),
             fft_size:         2048,
             sample_rate:      44100.0,
             plpv_enabled:     true,
-            frozen_unwrapped: Vec::new(),
             #[cfg(any(test, feature = "probe"))]
             last_probe: Default::default(),
         }
@@ -71,18 +102,12 @@ impl SpectralModule for FreezeModule {
         self.sample_rate    = sample_rate;
         self.fft_size       = fft_size;
         let n               = fft_size / 2 + 1;
-        self.frozen_bins      = vec![Complex::new(0.0, 0.0); n];
-        self.freeze_target    = vec![Complex::new(0.0, 0.0); n];
-        self.freeze_port_t    = vec![1.0f32; n];
-        self.freeze_hold_hops = vec![0u32; n];
-        self.freeze_accum     = vec![0.0f32; n];
-        self.frozen_unwrapped = vec![0.0f32; n];
-        self.freeze_captured  = false;
+        self.channels       = [FreezeChannel::new(n), FreezeChannel::new(n)];
     }
 
     fn process(
         &mut self,
-        _channel: usize,
+        channel: usize,
         _stereo_link: StereoLink,
         _target: FxChannelTarget,
         bins: &mut [Complex<f32>],
@@ -92,10 +117,10 @@ impl SpectralModule for FreezeModule {
         _physics: Option<&mut crate::dsp::bin_physics::BinPhysics>,
         ctx: &ModuleContext<'_>,
     ) {
-        debug_assert_eq!(bins.len(), self.frozen_bins.len(),
+        let plpv_enabled = self.plpv_enabled;
+        let ch = &mut self.channels[channel.min(1)];
+        debug_assert_eq!(bins.len(), ch.frozen_bins.len(),
             "FreezeModule: bins/buffer size mismatch — call reset() before process()");
-        debug_assert_eq!(bins.len(), self.frozen_unwrapped.len(),
-            "FreezeModule: frozen_unwrapped/bins size mismatch — call reset() before process()");
 
         use crate::dsp::pipeline::OVERLAP;
         let hop_ms = ctx.fft_size as f32 / (OVERLAP as f32 * self.sample_rate) * 1000.0;
@@ -117,24 +142,37 @@ impl SpectralModule for FreezeModule {
         // v1 simplification: PLPV-on path snaps phase on retrigger (no phase
         // portamento). Magnitude portamento via `freeze_port_t` is unaffected.
         // Full phase-portamento can land in a later phase if needed.
-        let plpv = if self.plpv_enabled { ctx.unwrapped_phase } else { None };
+        let plpv = if plpv_enabled { ctx.unwrapped_phase } else { None };
 
-        if !self.freeze_captured {
-            // First call: capture current frame as initial frozen state.
-            self.frozen_bins.copy_from_slice(bins);
-            self.freeze_target.copy_from_slice(bins);
-            self.freeze_port_t.fill(1.0);
-            self.freeze_hold_hops.fill(0);
-            self.freeze_accum.fill(0.0);
+        // The first capture waits until the analysis window is full of signal: the first hops after
+        // a reset are mostly zeros, and a bin that never crosses the threshold holds its first
+        // capture for good (which cost up to 11 dB at large FFT sizes). Until then the input passes.
+        if !ch.freeze_captured {
+            let floor = CAPTURE_FLOOR_AMP * ctx.fft_size as f32 / 4.0;
+            let has_signal = bins.iter().any(|b| b.norm_sqr() > floor * floor);
+            ch.signal_hops = if has_signal { ch.signal_hops + 1 } else { 0 };
+        }
+        if !ch.freeze_captured && ch.signal_hops < OVERLAP {
+            suppression_out.fill(0.0);
+            return;
+        }
+
+        if !ch.freeze_captured {
+            // Capture the current frame as initial frozen state.
+            ch.frozen_bins.copy_from_slice(bins);
+            ch.freeze_target.copy_from_slice(bins);
+            ch.freeze_port_t.fill(1.0);
+            ch.freeze_hold_hops.fill(0);
+            ch.freeze_accum.fill(0.0);
             // PLPV: capture the unwrapped-phase trajectory at the same moment
             // as the magnitude capture. Subsequent hops will advance it by
             // the canonical 2π·k·hop/N step until a per-bin retrigger.
             if let Some(unwrapped) = plpv {
-                for k in 0..self.frozen_unwrapped.len() {
-                    self.frozen_unwrapped[k] = unwrapped[k].get();
+                for k in 0..ch.frozen_unwrapped.len() {
+                    ch.frozen_unwrapped[k] = unwrapped[k].get();
                 }
             }
-            self.freeze_captured = true;
+            ch.freeze_captured = true;
         }
 
         // Calibrate threshold to raw FFT bin magnitudes.
@@ -193,17 +231,17 @@ impl SpectralModule for FreezeModule {
                 probe_resistance    = resistance;
             }
 
-            if self.freeze_port_t[k] < 1.0 {
+            if ch.freeze_port_t[k] < 1.0 {
                 // Portamento in progress: advance and interpolate.
-                self.freeze_port_t[k] = (self.freeze_port_t[k] + 1.0 / port_hops).min(1.0);
-                let t = self.freeze_port_t[k];
-                self.frozen_bins[k] = Complex::new(
-                    self.frozen_bins[k].re * (1.0 - t) + self.freeze_target[k].re * t,
-                    self.frozen_bins[k].im * (1.0 - t) + self.freeze_target[k].im * t,
+                ch.freeze_port_t[k] = (ch.freeze_port_t[k] + 1.0 / port_hops).min(1.0);
+                let t = ch.freeze_port_t[k];
+                ch.frozen_bins[k] = Complex::new(
+                    ch.frozen_bins[k].re * (1.0 - t) + ch.freeze_target[k].re * t,
+                    ch.frozen_bins[k].im * (1.0 - t) + ch.freeze_target[k].im * t,
                 );
             } else {
                 // Settled: hold and accumulate excess energy toward next transition.
-                self.freeze_hold_hops[k] += 1;
+                ch.freeze_hold_hops[k] += 1;
                 let mag = bins[k].norm();
                 if mag > threshold_lin && threshold_lin > 0.0 {
                     // Per-hop accumulation: log-scaled excess (dB above
@@ -222,24 +260,24 @@ impl SpectralModule for FreezeModule {
                     // longer at any resistance.
                     let excess_db = 20.0 * (mag / threshold_lin).log10();
                     let increment = (excess_db / 20.0).clamp(0.0, 0.1);
-                    self.freeze_accum[k] += increment;
+                    ch.freeze_accum[k] += increment;
                 }
                 // Trigger when hold duration AND accumulated excess both met.
-                if self.freeze_hold_hops[k] >= length_hops && self.freeze_accum[k] >= resistance {
-                    self.freeze_target[k]    = bins[k];
-                    self.freeze_port_t[k]    = 0.0;
-                    self.freeze_hold_hops[k] = 0;
-                    self.freeze_accum[k]     = 0.0;
+                if ch.freeze_hold_hops[k] >= length_hops && ch.freeze_accum[k] >= resistance {
+                    ch.freeze_target[k]    = bins[k];
+                    ch.freeze_port_t[k]    = 0.0;
+                    ch.freeze_hold_hops[k] = 0;
+                    ch.freeze_accum[k]     = 0.0;
                     // PLPV: re-snap the frozen unwrapped phase for THIS bin.
                     // Magnitude enters portamento via freeze_port_t; phase
                     // snaps instantly (v1 simplification — see top of process()).
                     if let Some(unwrapped) = plpv {
-                        self.frozen_unwrapped[k] = unwrapped[k].get();
+                        ch.frozen_unwrapped[k] = unwrapped[k].get();
                     }
                 }
             }
 
-            let wet = self.frozen_bins[k];
+            let wet = ch.frozen_bins[k];
             let mix = curves.get(4).and_then(|c| c.get(k)).copied().unwrap_or(1.0).clamp(0.0, 1.0);
 
             #[cfg(any(test, feature = "probe"))]
@@ -270,11 +308,11 @@ impl SpectralModule for FreezeModule {
                 // the accumulator stays in the same modulo space as the
                 // pipeline's unwrapped phase — required for indefinite
                 // numerical stability.
-                self.frozen_unwrapped[k] = crate::dsp::plpv::principal_arg(
-                    self.frozen_unwrapped[k] + two_pi_hop_over_n * (k as f32)
+                ch.frozen_unwrapped[k] = crate::dsp::plpv::principal_arg(
+                    ch.frozen_unwrapped[k] + two_pi_hop_over_n * (k as f32)
                 );
                 let dry_p    = unwrapped[k].get();
-                let frozen_p = self.frozen_unwrapped[k];
+                let frozen_p = ch.frozen_unwrapped[k];
                 // Geodesic phase blend on the unit circle, the same shape
                 // the pvx reference uses for ambient phase mixing
                 // (`xp.angle((1-mix)·e^{iφ₁} + mix·e^{iφ₂})`). This is
@@ -305,13 +343,7 @@ impl SpectralModule for FreezeModule {
         // Zero all captured/interpolation state and release any frozen snapshot.
         // The next process() call will re-capture from live audio, as if the module
         // was freshly instantiated.
-        for b in self.frozen_bins.iter_mut()  { *b = num_complex::Complex::new(0.0, 0.0); }
-        for b in self.freeze_target.iter_mut() { *b = num_complex::Complex::new(0.0, 0.0); }
-        self.freeze_port_t.fill(1.0);
-        self.freeze_hold_hops.fill(0);
-        self.freeze_accum.fill(0.0);
-        self.frozen_unwrapped.fill(0.0);
-        self.freeze_captured = false;
+        for ch in self.channels.iter_mut() { ch.clear(); }
     }
 
     fn tail_length(&self) -> u32 { self.fft_size as u32 }

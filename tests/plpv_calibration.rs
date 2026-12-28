@@ -343,8 +343,12 @@ fn freeze_plpv_off_writes_to_bins_only() {
     // observe a change. (If we only ran one hop, output would equal input even
     // on the working path, masking any bug.)
     let mut bins = initial_bins.clone();
-    m.process(0, StereoLink::Linked, FxChannelTarget::All,
-              &mut bins, None, &curves_vec, &mut supp, None, &ctx);
+    for _ in 0..4 {
+        // The capture takes the fourth hop with signal (a full analysis window).
+        bins.copy_from_slice(&initial_bins);
+        m.process(0, StereoLink::Linked, FxChannelTarget::All,
+                  &mut bins, None, &curves_vec, &mut supp, None, &ctx);
+    }
 
     // Second hop: feed a *different* input. With mix=1.0, output should equal
     // the frozen snapshot (≈ initial_bins), not the new input.
@@ -400,8 +404,12 @@ fn freeze_plpv_on_writes_to_unwrapped_only() {
 
     // First hop: captures the initial frozen state and seeds frozen_unwrapped.
     let mut bins = initial_bins.clone();
-    m.process(0, StereoLink::Linked, FxChannelTarget::All,
-              &mut bins, None, &curves_vec, &mut supp, None, &ctx);
+    for _ in 0..4 {
+        // The capture takes the fourth hop with signal (a full analysis window).
+        bins.copy_from_slice(&initial_bins);
+        m.process(0, StereoLink::Linked, FxChannelTarget::All,
+                  &mut bins, None, &curves_vec, &mut supp, None, &ctx);
+    }
 
     // Second hop with a *different* live input. The magnitude path is still
     // active (frozen ≠ live), so bins[] will be modified — the rewrap test

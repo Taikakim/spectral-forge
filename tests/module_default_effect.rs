@@ -43,7 +43,6 @@ fn defaults_dynamics() {
 }
 
 #[test]
-#[ignore = "pending: Task 9 triage (level at FFT 8192 -9.2 dB)"]
 fn defaults_freeze() {
     big_stack(|| check_module(T::Freeze));
 }
@@ -521,5 +520,25 @@ fn contrast_past_audible_across_input_levels() {
             }
         }
         assert!(fails.is_empty(), "{fails:#?}");
+    });
+}
+
+/// Freeze holds its level across FFT sizes and input levels: the first snapshot waits for a full
+/// window, and the default threshold lets ordinary programme retrigger, so the level does not
+/// depend on what one start-up frame contained.
+#[test]
+fn freeze_level_holds_across_fft_sizes_and_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for fft in [512usize, 1024, 2048, 4096, 8192] {
+            for db in [-20.0f32, 0.0, 10.0] {
+                let (change, level) = measure_scaled(T::Freeze, &|_| {}, db, fft);
+                eprintln!("Freeze @{fft} {db:+} dB: change {change:.1}, level {level:.1}");
+                if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB && change >= CHANGE_MIN_DB) {
+                    fails.push(format!("@{fft} {db:+} dB: change {change:.1}, level {level:.1} dB"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }

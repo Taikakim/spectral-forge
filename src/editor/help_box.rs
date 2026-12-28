@@ -707,7 +707,7 @@ fn single_mode_curve_help(ty: ModuleType, curve_idx: usize) -> &'static str {
 
         // Freeze — 5 curves. SC: yes.
         (ModuleType::Freeze, 0) => "Freeze · Length — per-bin freeze duration. Longer = the captured moment holds for more hops before releasing back to live audio.",
-        (ModuleType::Freeze, 1) => "Freeze · Threshold — per-bin gate. Bins below threshold pass live; bins at/above are eligible to freeze. Sidechain (when patched) replaces the bin's magnitude in the comparison.",
+        (ModuleType::Freeze, 1) => "Freeze · Threshold — a bin louder than this takes a new snapshot once Length has passed; quieter bins keep what they hold. A new slot loads about -60 dBFS.",
         (ModuleType::Freeze, 2) => "Freeze · Portamento — glide time from the live magnitude to the frozen magnitude when a bin enters freeze. Range 0..750 ms (neutral curve gain = 150 ms). 0 ms = instant snap.",
         (ModuleType::Freeze, 3) => "Freeze · Resistance — how strongly the frozen bin resists being overwritten by louder live audio. 0 = a louder transient retriggers the freeze; 1 = the freeze is locked.",
         (ModuleType::Freeze, 4) => "Freeze · Mix — per-bin wet/dry between the frozen and live signal.",
