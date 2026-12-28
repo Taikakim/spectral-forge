@@ -152,12 +152,7 @@ impl SpectralModule for FreezeModule {
             let has_signal = bins.iter().any(|b| b.norm_sqr() > floor * floor);
             ch.signal_hops = if has_signal { ch.signal_hops + 1 } else { 0 };
         }
-        if !ch.freeze_captured && ch.signal_hops < OVERLAP {
-            suppression_out.fill(0.0);
-            return;
-        }
-
-        if !ch.freeze_captured {
+        if !ch.freeze_captured && ch.signal_hops >= OVERLAP {
             // Capture the current frame as initial frozen state.
             ch.frozen_bins.copy_from_slice(bins);
             ch.freeze_target.copy_from_slice(bins);
@@ -194,6 +189,7 @@ impl SpectralModule for FreezeModule {
 
         for k in 0..n {
             let dry = bins[k];
+            let mix = curves.get(4).and_then(|c| c.get(k)).copied().unwrap_or(1.0).clamp(0.0, 1.0);
 
             // Map per-bin curve gains to physical parameter values.
             let length_ms   = (curves.get(0).and_then(|c| c.get(k)).copied().unwrap_or(1.0)
@@ -229,6 +225,11 @@ impl SpectralModule for FreezeModule {
                 probe_threshold_db  = threshold_db;
                 probe_portamento_ms = port_ms;
                 probe_resistance    = resistance;
+                probe_mix_pct       = mix * 100.0;
+            }
+
+            if !ch.freeze_captured {
+                continue; // the input passes until the first capture
             }
 
             if ch.freeze_port_t[k] < 1.0 {
@@ -278,12 +279,6 @@ impl SpectralModule for FreezeModule {
             }
 
             let wet = ch.frozen_bins[k];
-            let mix = curves.get(4).and_then(|c| c.get(k)).copied().unwrap_or(1.0).clamp(0.0, 1.0);
-
-            #[cfg(any(test, feature = "probe"))]
-            if k == n / 2 {
-                probe_mix_pct = mix * 100.0;
-            }
 
             bins[k] = Complex::new(
                 dry.re * (1.0 - mix) + wet.re * mix,

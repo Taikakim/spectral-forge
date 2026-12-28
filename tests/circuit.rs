@@ -153,7 +153,7 @@ fn circuit_module_spec_present() {
     assert_eq!(spec.display_name, "Circuit");
     assert_eq!(spec.num_curves, 5);
     assert_eq!(spec.curve_labels.len(), 5);
-    assert_eq!(spec.curve_labels, &["AMOUNT", "THRESH", "SPREAD", "RELEASE", "MIX"]);
+    assert_eq!(spec.curve_labels, &["Amount", "Threshold", "Spread", "Release", "Mix"]);
     assert!(!spec.supports_sidechain, "Circuit v1 has no sidechain modes");
     assert!(!spec.wants_sidechain);
 }
