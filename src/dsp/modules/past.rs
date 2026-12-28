@@ -91,10 +91,10 @@ pub fn active_layout(mode: u8) -> CurveLayout {
 
 fn granular_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "How much of the historical bin replaces the current bin. 0 = current only, 1 = historical only. Adds with upstream BinPhysics `crystallization`.",
-        1 => "Per-bin lookback into history. 0 = now, 1 = oldest available frame.",
-        2 => "Per-bin gate. Bins whose current magnitude falls below the threshold pass through unchanged.",
-        3 => "Smear — continuous 3-bin frequency blend of the historical read. 0 = sharp, 1 = full neighbour-average. Smooths bin-leakage across narrow partials.",
+        0 => "Granular · Blend — how much of the past bin replaces the current one, on bins above Threshold. 100% = only the past. Upstream crystallization adds to it.",
+        1 => "Granular · Age — per-bin lookback into history. 0% = newest frame, 100% = the oldest the buffer holds (History Depth); dry until the buffer has filled.",
+        2 => "Granular · Threshold — bins quieter than this now pass through unchanged. Loads at about -60 dBFS.",
+        3 => "Granular · Smear — spreads the past read over 3 bins, keeping its energy. 0% = sharp, 100% = each bin takes the mean power of itself and its neighbours.",
         4 => "Per-bin wet/dry.",
         _ => "",
     }
@@ -103,8 +103,8 @@ fn granular_help_for(curve_idx: u8) -> &'static str {
 fn decay_sorter_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
         0 => "Per-bin output gain on the rearranged signal.",
-        2 => "Per-bin floor — bins below this magnitude are excluded from sorting.",
-        3 => "Smooth — 3-bin blend on the rearranged output. 0 = sharp sort boundaries, 1 = blurred. Use to soften the step-function character of the sort.",
+        2 => "DecaySorter · Threshold — bins quieter than this are left out of the sort. Loads at about -60 dBFS.",
+        3 => "DecaySorter · Smooth — spreads the sorted output over 3 bins, keeping its energy. 0% = sharp sort boundaries, 100% = mean power of 3 bins: a softer step.",
         4 => "Per-bin wet/dry of sorted output vs. original.",
         _ => "",
     }
@@ -112,10 +112,10 @@ fn decay_sorter_help_for(curve_idx: u8) -> &'static str {
 
 fn convolution_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Per-bin convolution strength. Multiplied by upstream BinPhysics `flux` if present (gates by recent change).",
-        1 => "Per-bin delay into history. Low bins can sample old, high bins recent, or any other shape.",
-        2 => "Per-bin gate on the current frame's magnitude.",
-        3 => "Kernel — widens the convolution kernel. 0 = single-bin point convolution, 1 = full 3-bin average of the historical read. Wider = broader spectral self-resonance.",
+        0 => "Convolution · Depth — 100% = each bin's level is the geometric mean of now and the delayed past (at most +6 dB). 0% = dry. Scaled by upstream flux if present.",
+        1 => "Convolution · Delay — per-bin age of the past frame. 0% = newest, 100% = the oldest the buffer holds (History Depth); dry until the buffer has filled.",
+        2 => "Convolution · Threshold — bins quieter than this now pass through unchanged. Loads at about -60 dBFS.",
+        3 => "Convolution · Kernel — widens the past read over 3 bins, keeping its energy. 0% = single bin, 100% = mean power of 3 bins: broader spectral self-resonance.",
         4 => "Per-bin wet/dry.",
         _ => "",
     }
@@ -124,8 +124,8 @@ fn convolution_help_for(curve_idx: u8) -> &'static str {
 fn reverse_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
         0 => "Per-bin keep during the reverse read.",
-        2 => "Per-bin gate.",
-        3 => "Smear — 3-bin frequency blend of the reversed read. 0 = sharp, 1 = full neighbour-average. Smooths the reversed playback's spectral profile.",
+        2 => "Reverse · Threshold — bins quieter than this now pass through unchanged. Loads at about -60 dBFS.",
+        3 => "Reverse · Smear — spreads the reversed read over 3 bins, keeping its energy. 0% = sharp, 100% = mean power of each bin and its two neighbours.",
         4 => "Per-bin wet/dry.",
         _ => "",
     }
@@ -134,7 +134,7 @@ fn reverse_help_for(curve_idx: u8) -> &'static str {
 fn stretch_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
         0 => "Per-bin keep during the stretched read.",
-        3 => "Smear — 3-bin frequency blend of the stretched read. 0 = sharp, 1 = full neighbour-average. Smooths the stretch playback at the cost of transient definition.",
+        3 => "Stretch · Smear — spreads the stretched read over 3 bins, keeping its energy. 0% = sharp, 100% = mean power of 3 bins, at the cost of transient definition.",
         4 => "Per-bin wet/dry.",
         _ => "",
     }
@@ -163,6 +163,30 @@ const MAX_NUM_BINS_LOCAL: usize = crate::dsp::pipeline::MAX_NUM_BINS;
 /// user-facing musical range is 0.25..4.0 (see spec §7.1).
 const STRETCH_RATE_MIN: f32 = 0.05;
 const STRETCH_RATE_MAX: f32 = 4.0;
+
+/// Convolution: the delayed bin counts for at most this many times the current bin's magnitude,
+/// so a loud past cannot lift a quiet present by more than 6 dB (the output is their geometric mean).
+const CONV_MAX_RATIO: f32 = 4.0;
+
+/// SPREAD/Smear on a history read: move bin `k`'s power toward the mean power of bins
+/// `k-1..=k+1`, keeping bin `k`'s phase. Summed over the spectrum this preserves energy at any
+/// FFT size; a complex average of the neighbours does not, because adjacent bins of a windowed
+/// partial are in anti-phase and cancel (-6 dB at Smear 100 %).
+#[inline]
+fn smear_bin(frame: &[Complex<f32>], k: usize, smear: f32) -> Complex<f32> {
+    let centre = frame[k];
+    if smear <= 0.0 || k == 0 || k + 1 >= frame.len() { return centre; }
+    let power = centre.norm_sqr();
+    let mean = (frame[k - 1].norm_sqr() + power + frame[k + 1].norm_sqr()) / 3.0;
+    let out = (power + (mean - power) * smear).max(0.0).sqrt();
+    if power > 1e-20 { centre * (out / power.sqrt()) } else { Complex::new(out, 0.0) }
+}
+
+/// TIME curve (0..1) to a history age in frames: 1.0 is the oldest frame the buffer holds.
+#[inline]
+fn time_to_age(time: f32, hist: &HistoryBuffer) -> usize {
+    (time.clamp(0.0, 1.0) * hist.capacity_frames().saturating_sub(1) as f32).round() as usize
+}
 
 /// Mode-specific scalar controls for Past. Replaces the curve-averaging hacks
 /// in Reverse and Stretch with honest per-slot scalars; gates the soft-clip
@@ -418,8 +442,6 @@ impl PastModule {
         ctx: &ModuleContext<'_>,
     ) {
         let n = bins.len().min(ctx.num_bins);
-        // TIME maps [0..1] to [0..capacity_frames] historic frames.
-        let max_age = hist.capacity_frames() as f32;
         // FFT bin magnitudes need the same fft_size/4 calibration the Freeze
         // module uses so the threshold curve's dBFS values match what the user
         // sees on the curve display.
@@ -434,22 +456,11 @@ impl PastModule {
             let thr_gain = threshold.get(k).copied().unwrap_or(1.0);
             let thr_lin  = curve_gain_to_threshold_lin(thr_gain) * norm_factor;
             if mag_sq < thr_lin * thr_lin { continue; }
-            let age = (time.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0) * max_age).round() as usize;
+            let age = time_to_age(time.get(k).copied().unwrap_or(0.0), hist);
             let frame = match hist.read_frame(ch, age) { Some(f) => f, None => continue };
             if k >= frame.len() { continue; }
-            // Continuous 3-bin smear (E-2 Granular): blend the historical
-            // read with the average of its frequency neighbours, weighted
-            // by SPREAD ∈ [0, 1]. SPREAD=0 keeps the sharp historical
-            // bin; SPREAD=1 fully replaces with the neighbour average.
-            let val = {
-                let smear = spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                if smear > 0.0 && k > 0 && k + 1 < frame.len() {
-                    let neighbour_avg = (frame[k - 1] + frame[k + 1]) * 0.5;
-                    frame[k] * (1.0 - smear) + neighbour_avg * smear
-                } else {
-                    frame[k]
-                }
-            };
+            // Continuous 3-bin smear (E-2 Granular), weighted by SPREAD ∈ [0, 1].
+            let val = smear_bin(frame, k, spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0));
             let replacement = val * effective_amount;
             let m_val = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
             bins[k] = bins[k] * (1.0 - m_val) + replacement * m_val;
@@ -535,9 +546,7 @@ impl PastModule {
             for k in (low_k + 1)..(max_dest - 1) {
                 let smear = spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 if smear > 0.0 {
-                    let next = bins[k + 1];
-                    let neighbour_avg = (prev + next) * 0.5;
-                    let smoothed = bins[k] * (1.0 - smear) + neighbour_avg * smear;
+                    let smoothed = smear_bin(&[prev, bins[k], bins[k + 1]], 1, smear);
                     prev = bins[k];
                     bins[k] = smoothed;
                 } else {
@@ -552,7 +561,6 @@ impl PastModule {
         amount: &[f32], time: &[f32], threshold: &[f32], spread: &[f32], mix: &[f32], ctx: &ModuleContext<'_>,
     ) {
         let n = bins.len().min(ctx.num_bins);
-        let max_age = hist.capacity_frames() as f32;
         let norm_factor = ctx.fft_size as f32 / 4.0;
         let flux = ctx.bin_physics.map(|p| &p.flux[..]);
         for k in 0..n {
@@ -561,25 +569,22 @@ impl PastModule {
             let thr_lin  = curve_gain_to_threshold_lin(thr_gain) * norm_factor;
             if mag_sq < thr_lin * thr_lin { continue; }
             let flux_gate = flux.and_then(|f| f.get(k).copied()).unwrap_or(1.0).clamp(0.0, 1.0);
-            let bin_amount = amount.get(k).copied().unwrap_or(0.0) * flux_gate;
+            let bin_amount = (amount.get(k).copied().unwrap_or(0.0) * flux_gate).clamp(0.0, 1.0);
             if bin_amount < 1e-6 { continue; }
-            let age = (time.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0) * max_age).round() as usize;
+            let age = time_to_age(time.get(k).copied().unwrap_or(0.0), hist);
             let frame = match hist.read_frame(ch, age) { Some(f) => f, None => continue };
             if k >= frame.len() { continue; }
-            // Convolution kernel widening (E-2 Convolution): SPREAD blends
-            // the per-bin convolution kernel from a 1-bin point (frame[k])
-            // toward a 3-bin neighbour-average for broader spectral
-            // self-resonance.
-            let kernel = {
-                let smear = spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                if smear > 0.0 && k > 0 && k + 1 < frame.len() {
-                    let neighbour_avg = (frame[k - 1] + frame[k + 1]) * 0.5;
-                    frame[k] * (1.0 - smear) + neighbour_avg * smear
-                } else {
-                    frame[k]
-                }
-            };
-            let conv = bins[k] * kernel * bin_amount;
+            // Convolution kernel widening (E-2 Convolution): SPREAD takes the kernel from the
+            // 1-bin point toward the 3-bin neighbourhood.
+            let kernel = smear_bin(frame, k, spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0));
+            // A raw product of two FFT bins has squared units (+50 dB on a loud bin). Take the
+            // geometric mean of the two magnitudes instead, which scales with the input. Depth
+            // moves the magnitude from dry toward it and adds that share of the kernel's phase.
+            let mag = mag_sq.sqrt();
+            if mag < 1e-12 { continue; }
+            let ratio = (kernel.norm() / mag).min(CONV_MAX_RATIO);
+            let conv = bins[k]
+                * Complex::from_polar(ratio.powf(0.5 * bin_amount), kernel.arg() * bin_amount);
             let m_val = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
             bins[k] = bins[k] * (1.0 - m_val) + conv * m_val;
         }
@@ -609,15 +614,7 @@ impl PastModule {
             if k >= frame.len() { continue; }
             let bin_amount = amount.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             // Smear the reversed read on the frequency axis (E-2 Reverse).
-            let read = {
-                let smear = spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                if smear > 0.0 && k > 0 && k + 1 < frame.len() {
-                    let neighbour_avg = (frame[k - 1] + frame[k + 1]) * 0.5;
-                    frame[k] * (1.0 - smear) + neighbour_avg * smear
-                } else {
-                    frame[k]
-                }
-            };
+            let read = smear_bin(frame, k, spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0));
             let value = read * bin_amount;
             let m_val = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
             bins[k] = bins[k] * (1.0 - m_val) + value * m_val;
@@ -663,21 +660,12 @@ impl PastModule {
             let bin_amount = amount.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             if bin_amount < 1e-6 { continue; }
 
-            // Frequency-axis smear of the stretched read (E-2 Stretch):
-            // SPREAD blends the fractional-read scratch sample with its
-            // neighbour-average for smoother stretch playback at the cost
-            // of transient definition. scratch isn't mutated in this
-            // loop so neighbour reads are safe.
-            let mut sample = {
-                let scratch = &self.channels[ch].sort_scratch;
-                let smear = spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                if smear > 0.0 && k > 0 && k + 1 < n {
-                    let neighbour_avg = (scratch[k - 1] + scratch[k + 1]) * 0.5;
-                    scratch[k] * (1.0 - smear) + neighbour_avg * smear
-                } else {
-                    scratch[k]
-                }
-            };
+            // Frequency-axis smear of the stretched read (E-2 Stretch). scratch isn't mutated
+            // in this loop, so neighbour reads are safe.
+            let mut sample = smear_bin(
+                &self.channels[ch].sort_scratch[..n], k,
+                spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0),
+            );
 
             // Phase rotation: 2π · if_offset · (rate - 1) cycles.
             let if_off = if_offset.get(k).copied().unwrap_or(0.0);

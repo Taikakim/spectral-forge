@@ -96,7 +96,7 @@ impl SpectralContrastEngine {
             self.gr_db[k] = Self::contrast_gain(deviation_db, ratio, knee_db);
         }
 
-        self.smooth_and_apply(bins, params, sample_rate, gr_smoothing_st, suppression_out);
+        self.smooth_and_apply(bins, params, sample_rate, gr_smoothing_st, false, suppression_out);
     }
 
     /// Temporal kernel — per-bin deviation from each bin's own long-running mean.
@@ -131,7 +131,7 @@ impl SpectralContrastEngine {
             let knee_db = params.knee_db[k].max(0.0);
             self.gr_db[k] = Self::contrast_gain(deviation_db, ratio, knee_db);
         }
-        self.smooth_and_apply(bins, params, sample_rate, gr_smoothing_st, suppression_out);
+        self.smooth_and_apply(bins, params, sample_rate, gr_smoothing_st, false, suppression_out);
     }
 
     /// Tilt kernel — per-bin deviation from a fitted 1/f^alpha reference slope.
@@ -174,7 +174,7 @@ impl SpectralContrastEngine {
             let knee_db = params.knee_db[k].max(0.0);
             self.gr_db[k] = Self::contrast_gain(deviation_db, ratio, knee_db);
         }
-        self.smooth_and_apply(bins, params, sample_rate, gr_smoothing_st, suppression_out);
+        self.smooth_and_apply(bins, params, sample_rate, gr_smoothing_st, true, suppression_out);
     }
 
     /// Pass 3 + Pass 4 from the original process_bins, factored so all three
@@ -185,6 +185,7 @@ impl SpectralContrastEngine {
         params: &BinParams<'_>,
         sample_rate: f32,
         gr_smoothing_st: f32,  // RENAMED — controls Pass 3 GR-mask smoothing only
+        keep_level: bool,      // Tilt only — hold the hop's energy at or below the input's
         suppression_out: &mut [f32],
     ) {
         let n   = bins.len();
@@ -215,10 +216,31 @@ impl SpectralContrastEngine {
                 + (1.0 - coeff_slow) * effective_gr;
         }
 
+        // Tilt measures against one global baseline, so the bins that carry the energy all sit
+        // above it and are all boosted (+11 dB on a full mix at 2:1). Lower the whole mask by
+        // this hop's own energy gain: the contrast between bins is unchanged, and because the
+        // offset comes from the frame it is applied to there is nothing to pump or overshoot.
+        let mut level_db = 0.0f32;
+        if keep_level {
+            let (mut e_in, mut e_out) = (0.0f32, 0.0f32);
+            for k in 0..n {
+                let power = bins[k].norm_sqr();
+                if 10.0 * power.max(1e-20).log10() < params.threshold_db[k] { continue; }
+                let auto_comp = if params.auto_makeup { -self.auto_makeup_db[k] } else { 0.0 };
+                let db = (self.smooth_buf[k] + params.makeup_db[k] + auto_comp).clamp(-80.0, 40.0);
+                e_in  += power;
+                e_out += power * 10.0f32.powf(db / 10.0);
+            }
+            if e_out > e_in && e_in > 0.0 {
+                level_db = 10.0 * (e_in / e_out).log10();
+            }
+        }
+
         // Pass 4 — apply with THRESHOLD bypass floor (from Task 0)
         for k in 0..n {
             let auto_comp   = if params.auto_makeup { -self.auto_makeup_db[k] } else { 0.0 };
-            let total_db    = (self.smooth_buf[k] + params.makeup_db[k] + auto_comp).clamp(-80.0, 40.0);
+            let total_db    = (self.smooth_buf[k] + params.makeup_db[k] + auto_comp).clamp(-80.0, 40.0)
+                + level_db;
             let linear_gain = 10.0f32.powf(total_db / 20.0);
 
             let mag_db   = 20.0 * bins[k].norm().max(1e-10).log10();
@@ -226,7 +248,7 @@ impl SpectralContrastEngine {
             let mix      = params.mix[k].clamp(0.0, 1.0) * (1.0 - bypass_t);
 
             bins[k] = bins[k] * (1.0 - mix + mix * linear_gain);
-            suppression_out[k] = (-self.smooth_buf[k]).max(0.0);
+            suppression_out[k] = (-(self.smooth_buf[k] + level_db)).max(0.0);
         }
     }
 }

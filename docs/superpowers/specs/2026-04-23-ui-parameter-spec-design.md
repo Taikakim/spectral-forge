@@ -535,7 +535,7 @@ The slider text shows `axis_aware_lerp(cfg, anchors, v)`. The graph response use
 
 ### 9.2 `default_nodes_for_curve(idx)` is Dynamics-specific
 
-`curve_idx == 1` returns RATIO-style defaults (high shelf at 20 Hz, y=0.334) which produces a ~2× boost in the baseline curve gain across the audible band. For any module whose curve at index 1 isn't actually a ratio (Mid-Side EXPANSION, Future TIME, Punch WIDTH, Rhythm DIVISION, Geometry MODE_CAP, Kinetics MASS, Harmony THRESHOLD, etc.) this boost manifests as the "graph parks at 200 % / slider shows 100 %" desync. `default_nodes_for_module_curve` now routes only Dynamics through the legacy fallback; everyone else gets `default_nodes()` (flat y=0).
+`curve_idx == 1` returns RATIO-style defaults (high shelf at 20 Hz, y=0.334) which produces a ~2× boost in the baseline curve gain across the audible band. For any module whose curve at index 1 isn't actually a ratio (Mid-Side EXPANSION, Future TIME, Punch WIDTH, Rhythm DIVISION, Geometry MODE_CAP, Kinetics MASS, Harmony THRESHOLD, etc.) this boost manifests as the "graph parks at 200 % / slider shows 100 %" desync. `default_nodes_for_module_curve` now routes only Dynamics through the legacy fallback; everyone else gets `default_nodes()` (flat y=0). Since 2026-12-28 (audible defaults) two more curves load non-flat: Contrast Ratio (Dynamics' shelf, about 2:1) and Past Threshold (high shelf, about -60 dBFS). Saved projects keep their stored nodes.
 
 ### 9.3 egui temp-data keys must use stable Ids across writers/readers
 

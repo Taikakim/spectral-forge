@@ -127,6 +127,10 @@ pub fn default_nodes_for_curve(curve_idx: usize) -> [CurveNode; 6] {
     }
 }
 
+/// High-shelf node height of Past's default Threshold: -5.14 dB of curve gain, which
+/// `curve_to_threshold_db` reads as -60 dBFS.
+const PAST_THRESHOLD_DEFAULT_Y: f32 = -0.286;
+
 /// Module-aware default nodes for a freshly-assigned slot. Lets per-module
 /// calibrations (e.g. Past's Age and Smear) start from a neutral midpoint so
 /// the offset slider has headroom in both directions, instead of starting at
@@ -162,8 +166,18 @@ pub fn default_nodes_for_module_curve(
     // comb of bumps. The non-neutral baseline can't be expressed in the
     // current bell+shelf math; the right fix would be a global-gain
     // parameter, not per-bell offsets.
-    if module_type == ModuleType::Dynamics {
+    // Contrast's Ratio is the second exception: at 1:1 all three of its modes are a no-op, so a
+    // fresh slot loads Dynamics' ≈ 2:1 shelf (the display shows the ratio itself).
+    if module_type == ModuleType::Dynamics
+        || (module_type == ModuleType::Contrast && curve_idx == 1)
+    {
         default_nodes_for_curve(curve_idx)
+    } else if module_type == ModuleType::Past && curve_idx == 2 {
+        // Past's gate at the neutral -20 dBFS passes little but the kick of a full mix, so
+        // every gated mode was close to a no-op. A fresh slot loads it at about -60 dBFS.
+        let mut nodes = default_nodes();
+        nodes[5] = CurveNode { x: 0.0, y: PAST_THRESHOLD_DEFAULT_Y, q: 0.3 };
+        nodes
     } else {
         default_nodes()
     }

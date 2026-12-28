@@ -151,7 +151,7 @@ fn decay_sorter_long_ringing_bin_lands_at_low_output_bin() {
 }
 
 #[test]
-fn convolution_amplifies_when_history_aligns() {
+fn convolution_takes_geometric_mean_of_now_and_delayed_capped() {
     use spectral_forge::dsp::history_buffer::HistoryBuffer;
     use spectral_forge::dsp::modules::past::{PastModule, PastMode};
     use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
@@ -190,9 +190,16 @@ fn convolution_amplifies_when_history_aligns() {
     m.process(0, StereoLink::Linked, FxChannelTarget::All,
               &mut bins, None, &curves, &mut supp, None, &ctx);
 
-    // current 3.0 * historic 2.0 = 6.0 at AMOUNT=1, MIX=1.
-    assert!((bins[50].re - 6.0).abs() < 0.5,
-        "expected ~6.0, got {}", bins[50].re);
+    // Geometric mean of current 3.0 and historic 2.0 at Depth=1, Mix=1.
+    assert!((bins[50].re - 6.0_f32.sqrt()).abs() < 1e-3,
+        "expected ~2.449, got {}", bins[50].re);
+
+    // A historic bin far louder than the current one counts for 4x at most: +6 dB.
+    bins[50] = Complex::new(0.01, 0.0);
+    m.process(0, StereoLink::Linked, FxChannelTarget::All,
+              &mut bins, None, &curves, &mut supp, None, &ctx);
+    assert!((bins[50].norm() - 0.02).abs() < 1e-5,
+        "expected the +6 dB cap, got {}", bins[50].norm());
 }
 
 #[test]

@@ -719,7 +719,7 @@ fn single_mode_curve_help(ty: ModuleType, curve_idx: usize) -> &'static str {
 
         // Contrast — 6 curves (Dynamics-mirror, 2026-05-08). SC: no.
         (ModuleType::Contrast, 0) => "Contrast · Threshold — per-bin level above which contrast engages (dBFS). Same calibration as Dynamics threshold.",
-        (ModuleType::Contrast, 1) => "Contrast · Ratio — per-bin contrast ratio 1..20. 1 = no contrast; higher sharpens peaks more aggressively.",
+        (ModuleType::Contrast, 1) => "Contrast · Ratio — per-bin 1..20, loads about 2:1. 1 = none; higher sharpens peaks against the Mode reference. Tilt also lowers the whole hop so it gets no louder.",
         (ModuleType::Contrast, 2) => "Contrast · Attack — per-bin attack-time multiplier on the global Atk knob (Contrast group below).",
         (ModuleType::Contrast, 3) => "Contrast · Release — per-bin release-time multiplier on the global Rel knob.",
         (ModuleType::Contrast, 4) => "Contrast · Knee — soft-knee width in dB (0..48). Smooths the threshold transition.",

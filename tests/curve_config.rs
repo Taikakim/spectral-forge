@@ -204,7 +204,8 @@ fn past_config_returns_calibrated_display_per_curve() {
     assert!(is_identity(oob.offset_fn), "OOB should route to off_identity");
 }
 
-/// All PAST curves use the universal neutral default (y=0). Earlier code seeded
+/// PAST curves use the universal neutral default (y=0), except Threshold (curve 2), whose high
+/// shelf loads at about -60 dBFS so the gated modes reach more than the kick of a full mix. Earlier code seeded
 /// PAST Age + Smear at y=-0.334 to "centre at 50%", but bells are bandwidth-
 /// limited and don't sum to a flat non-neutral curve — the result was a comb of
 /// bumps rather than a flat line. Pins the all-neutral convention so a future
@@ -214,7 +215,12 @@ fn past_default_nodes_centre_age_and_floor_smear() {
     use spectral_forge::editor::curve::default_nodes_for_module_curve;
     use spectral_forge::dsp::modules::ModuleType;
 
-    for c in 0..7 {
+    let threshold = default_nodes_for_module_curve(ModuleType::Past, 2);
+    let gain = spectral_forge::editor::curve::compute_curve_response(&threshold, 1025, 48000.0, 2048);
+    let db = spectral_forge::dsp::modules::freeze::curve_to_threshold_db(gain[43]); // ~1 kHz
+    assert!((db + 60.0).abs() < 1.0, "Past Threshold should load near -60 dBFS, got {db}");
+
+    for c in [0, 1, 3, 4, 5, 6] {
         let nodes = default_nodes_for_module_curve(ModuleType::Past, c);
         for n in &nodes {
             assert_eq!(n.y, 0.0,

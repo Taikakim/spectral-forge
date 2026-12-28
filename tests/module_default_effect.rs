@@ -55,7 +55,6 @@ fn defaults_phase_smear() {
 }
 
 #[test]
-#[ignore = "pending: Task 8: Contrast and Past"]
 fn defaults_contrast() {
     big_stack(|| check_module(T::Contrast));
 }
@@ -205,7 +204,6 @@ fn defaults_life() {
 }
 
 #[test]
-#[ignore = "pending: Task 8: Contrast and Past"]
 fn defaults_past() {
     big_stack(|| check_module(T::Past));
 }
@@ -486,5 +484,42 @@ fn life_velocity_modes_ignore_the_other_channel() {
             }
         }
         assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// Contrast and Past hold the level rule at -20 and +10 dB input, and the modes that were no-ops
+/// stay audible there and at FFT 8192 (Past's gate is absolute, so a threshold set too high would
+/// close on a quiet input or on the smaller per-bin peaks of a long window). Past's Smear keeps the
+/// history read's energy: a complex neighbour average lost up to 6 dB.
+#[test]
+fn contrast_past_audible_across_input_levels() {
+    big_stack(|| {
+        let mut fails = Vec::new();
+        for ty in [T::Contrast, T::Past] {
+            for (mode, f) in modes_of(ty) {
+                let (c0, l0) = measure(ty, &*f, false, DEFAULT_FFT);
+                let runs = [
+                    ("FFT 8192", measure(ty, &*f, false, 8192)),
+                    ("-20 dB", measure_scaled(ty, &*f, -20.0, DEFAULT_FFT)),
+                    ("+10 dB", measure_scaled(ty, &*f, 10.0, DEFAULT_FFT)),
+                ];
+                eprintln!("{ty:?} {mode:<12} change {c0:>6.1} level {l0:>5.1} | {runs:?}");
+                for (tag, (change, level)) in runs {
+                    if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB) {
+                        fails.push(format!("{ty:?} {mode} {tag}: level {level:.1} dB"));
+                    }
+                    if !(change >= CHANGE_MIN_DB) {
+                        fails.push(format!("{ty:?} {mode} {tag}: change {change:.1} dB"));
+                    }
+                }
+                if ty == T::Past && mode != "DecaySorter" {
+                    let (_, sharp) = measure_with_curve(ty, &*f, 3, 0.0, DEFAULT_FFT);
+                    if !((l0 - sharp).abs() <= 3.0) {
+                        fails.push(format!("{mode}: Smear moves the level from {sharp:.1} to {l0:.1} dB"));
+                    }
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{fails:#?}");
     });
 }
