@@ -37,6 +37,7 @@ const SILENCE_BLOCKS: usize = 120;
 const SILENCE_SKIP: usize = 40;
 pub const DEFAULT_FFT: usize = 2048;
 const BIG_FFT: usize = 8192;
+const SMALL_FFT: usize = 512;
 
 /// How the rig publishes slot 0's curves.
 #[derive(Clone, Copy)]
@@ -289,7 +290,12 @@ pub fn measure_channels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), link: St
 
 /// Every curve of slot 0 flat at `gain`: (all output finite, level dB against the empty slot).
 pub fn measure_flat(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), gain: f32, fft: usize) -> (bool, f32) {
-    let (_, level, finite) = run(ty, set_mode, false, fft, Curves::Flat(gain), 1.0);
+    measure_flat_sc(ty, set_mode, false, gain, fft)
+}
+
+/// `measure_flat`, optionally with the sidechain connected.
+pub fn measure_flat_sc(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, gain: f32, fft: usize) -> (bool, f32) {
+    let (_, level, finite) = run(ty, set_mode, sc, fft, Curves::Flat(gain), 1.0);
     (finite, level)
 }
 
@@ -390,7 +396,8 @@ pub fn exempt_from_level(ty: T, sc: bool) -> bool {
 
 /// Runs every rule for every mode of `ty` and panics once with a table of all failures:
 /// default change + level at FFT 2048 (and with a sidechain when the module supports one),
-/// level at FFT 8192, extremes (every curve flat at 0.0 and at 2.0, FFT 2048), silence.
+/// level at FFT 512 and 8192, extremes (every curve flat at 0.0 and at 2.0, FFT 2048; also with a
+/// sidechain when the module supports one), silence.
 pub fn check_module(ty: T) {
     let mut fails: Vec<(String, String, String)> = Vec::new();
     let in_range = |v: f32, lo: f32, hi: f32| v >= lo && v <= hi; // false for NaN
@@ -409,15 +416,22 @@ pub fn check_module(ty: T) {
         if module_spec(ty).supports_sidechain {
             default_run(true, " (SC)", &mut note);
         }
-        let (_, level) = measure(ty, &*f, false, BIG_FFT);
-        if !in_range(level, LEVEL_MIN_DB, LEVEL_MAX_DB) {
-            note(&format!("level @FFT{BIG_FFT} in {LEVEL_MIN_DB}..{LEVEL_MAX_DB} dB"), format!("{level:.1} dB"));
+        for fft in [SMALL_FFT, BIG_FFT] {
+            let (_, level) = measure(ty, &*f, false, fft);
+            if !in_range(level, LEVEL_MIN_DB, LEVEL_MAX_DB) {
+                note(&format!("level @FFT{fft} in {LEVEL_MIN_DB}..{LEVEL_MAX_DB} dB"), format!("{level:.1} dB"));
+            }
         }
-        for gain in [0.0f32, 2.0] {
-            let (finite, level) = measure_flat(ty, &*f, gain, DEFAULT_FFT);
-            if !finite || !(level <= EXTREME_MAX_DB) {
-                note(&format!("extreme flat {gain} finite, level <= {EXTREME_MAX_DB} dB"),
-                     format!("finite={finite}, level {level:.1} dB"));
+        let sc_runs: &[bool] = if module_spec(ty).supports_sidechain { &[false, true] } else { &[false] };
+        for &sc in sc_runs {
+            let tag = if sc { " (SC)" } else { "" };
+            for gain in [0.0f32, 2.0] {
+                let (finite, level) = measure_flat_sc(ty, &*f, sc, gain, DEFAULT_FFT);
+                // Gain's sidechain runs keep only the finite rule (see `exempt_from_level`).
+                if !finite || !(exempt_from_level(ty, sc) || level <= EXTREME_MAX_DB) {
+                    note(&format!("extreme flat {gain}{tag} finite, level <= {EXTREME_MAX_DB} dB"),
+                         format!("finite={finite}, level {level:.1} dB"));
+                }
             }
         }
         let peak = silence_peak_dbfs(ty, &*f);
