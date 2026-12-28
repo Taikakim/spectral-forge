@@ -661,7 +661,7 @@ impl FxMatrix {
             let snapshot = can_reach_master;
             for src in 0..8 {
                 if snapshot[src] { continue; }
-                for mid in 0..8 {
+                for mid in src + 1..8 {
                     if route_matrix.send[src][mid].abs() > 0.001 && snapshot[mid] {
                         can_reach_master[src] = true;
                         break;
@@ -684,8 +684,9 @@ impl FxMatrix {
             if s == 0 {
                 self.mix_buf[..num_bins].copy_from_slice(&complex_buf[..num_bins]);
             }
-            for src in 0..(MAX_SLOTS - 1) {
-                if src == s { continue; }
+            // Forward-only: a back send would read the later slot's previous output (in stereo,
+            // the other channel's) and feed back without bound.
+            for src in 0..s {
                 let send = route_matrix.send[src][s];
                 if send.abs() < 0.001 { continue; }
                 // Copy source into scratch, apply amp, then accumulate.
@@ -721,8 +722,7 @@ impl FxMatrix {
                 // mix_phys was reset_active at end of previous slot (or in reset() for first hop).
                 // Mix upstream physics outputs into mix_phys per the same route weights as audio.
                 // s == 0: no upstream physics; mix_phys stays at zero/default.
-                for u in 0..(MAX_SLOTS - 1) {
-                    if u == s { continue; }
+                for u in 0..s {
                     let send = route_matrix.send[u][s];
                     if send.abs() < 0.001 { continue; }
                     // slot_phys[u] and mix_phys are disjoint struct fields — safe split borrow.
