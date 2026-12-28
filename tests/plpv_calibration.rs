@@ -269,16 +269,12 @@ fn phase_smear_plpv_on_writes_to_unwrapped_only() {
     m.process(0, StereoLink::Linked, FxChannelTarget::All,
               &mut bins, None, &curves_vec, &mut supp, None, &ctx);
 
-    // PLPV ON → bins must be byte-identical to the input. The Pipeline's rewrap
-    // stage (not run in this test) is what produces the audible effect; the
-    // module itself must NOT write bins on this path.
-    for k in 0..num_bins {
-        assert_eq!(bins[k].re, initial_bins[k].re,
-            "PLPV-on must not write bins[{k}].re: got {} expected {}",
-            bins[k].re, initial_bins[k].re);
-        assert_eq!(bins[k].im, initial_bins[k].im,
-            "PLPV-on must not write bins[{k}].im: got {} expected {}",
-            bins[k].im, initial_bins[k].im);
+    // PLPV ON → the module writes no phase into bins (the Pipeline's rewrap stage, not run in
+    // this test, would discard it). Only the magnitude carries the static level make-up:
+    // at full randomisation and mix that is x2 (+6 dB).
+    for k in 1..num_bins - 1 {
+        assert_eq!(bins[k].im, 0.0, "PLPV-on must not write phase into bins[{k}]");
+        assert!((bins[k].re - 2.0).abs() < 1e-5, "bins[{k}] make-up: got {}", bins[k].re);
     }
 
     // PLPV ON → at least one interior unwrapped[] entry must have changed

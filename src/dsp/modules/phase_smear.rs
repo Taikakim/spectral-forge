@@ -4,6 +4,24 @@ use crate::dsp::utils::xorshift64;
 use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
 use super::{ModuleContext, ModuleType, SpectralModule};
 
+/// Power of the decorrelated part of randomised frames relative to the coherent part after
+/// overlap-add: sum w^4 / (sum w^2)^2 for Hann analysis and synthesis at 4x overlap (-6 dB).
+const INCOHERENT_POWER: f32 = 0.25;
+
+/// Mean of cos(theta) for theta uniform in [-a, a]: the share of a bin that stays coherent.
+#[inline]
+fn coherent_share(a: f32) -> f32 {
+    if a.abs() < 1e-3 { 1.0 } else { a.sin() / a }
+}
+
+/// Static per-bin gain that restores the level randomisation loses in the overlap-add, for an
+/// output of expected amplitude `coherent` plus a random part of amplitude `random` (relative
+/// to the input bin).
+#[inline]
+fn smear_makeup(coherent: f32, random_sq: f32) -> f32 {
+    (coherent * coherent + INCOHERENT_POWER * random_sq).max(INCOHERENT_POWER).recip().sqrt()
+}
+
 pub struct PhaseSmearModule {
     rng_state: u64,
     peak_env: Vec<f32>,
@@ -117,8 +135,8 @@ impl SpectralModule for PhaseSmearModule {
             //             = unwrapped[k] + mix·rand_phase
             // The legacy path uses a complex-space lerp on (re, im). These are
             // intentionally different audible algorithms — the phase-space lerp
-            // preserves magnitude exactly and keeps future hops continuing from
-            // the modified phase.
+            // keeps each bin's magnitude (up to the static make-up) and is discarded
+            // after this hop.
             match plpv {
                 Some(unwrapped) => {
                     // Only modify the global phase accumulator when the bin has signal.
@@ -126,17 +144,23 @@ impl SpectralModule for PhaseSmearModule {
                     // phase delta would corrupt the pipeline's unwrapped_phase buffer and
                     // apply phase smear to the master output regardless of routing.
                     if bins[k].norm_sqr() > 1e-20 {
-                        unwrapped[k].set(unwrapped[k].get() + rand_phase * mix);
+                        unwrapped[k].set(crate::dsp::plpv::principal_arg(
+                            unwrapped[k].get() + rand_phase * mix));
+                        // The re-wrap stage takes the magnitude from bins[k].
+                        let c = coherent_share(scale * mix);
+                        bins[k] *= smear_makeup(c, 1.0 - c * c);
                     }
                 }
                 None => {
                     let dry = bins[k];
                     let (mag, phase) = (dry.norm(), dry.arg());
                     let wet = Complex::from_polar(mag, phase + rand_phase);
+                    let c = coherent_share(scale);
+                    let makeup = smear_makeup(1.0 - mix + mix * c, mix * mix * (1.0 - c * c));
                     bins[k] = Complex::new(
                         dry.re * (1.0 - mix) + wet.re * mix,
                         dry.im * (1.0 - mix) + wet.im * mix,
-                    );
+                    ) * makeup;
                 }
             }
 

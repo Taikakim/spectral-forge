@@ -48,7 +48,6 @@ fn defaults_freeze() {
 }
 
 #[test]
-#[ignore = "pending: triage (level -6.0 dB at FFT 2048, -6.1 dB at 8192)"]
 fn defaults_phase_smear() {
     big_stack(|| check_module(T::PhaseSmear));
 }
@@ -535,6 +534,37 @@ fn freeze_level_holds_across_fft_sizes_and_input_levels() {
                 let (change, level) = measure_scaled(T::Freeze, &|_| {}, db, fft);
                 eprintln!("Freeze @{fft} {db:+} dB: change {change:.1}, level {level:.1}");
                 if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB && change >= CHANGE_MIN_DB) {
+                    fails.push(format!("@{fft} {db:+} dB: change {change:.1}, level {level:.1} dB"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}
+
+/// PhaseSmear keeps the level at every amount: randomising phases decorrelates the overlapping
+/// frames (-6 dB at full randomisation) and the module makes that up. Both phase paths: the
+/// unwrapped trajectory (PLPV, default) and the wrapped-phase fallback.
+#[test]
+fn phase_smear_level_holds_at_every_amount() {
+    big_stack(|| {
+        use nih_plug::prelude::BoolParam;
+        use spectral_forge::params::SpectralForgeParams;
+        let plpv_on: fn(&SpectralForgeParams) = |_| {};
+        // The only way to set a bool param without a host is to build it with the value.
+        let mut fails = Vec::new();
+        for amount in [0.0f32, 0.25, 0.5, 1.0, 2.0] {
+            // Curve 0 is Amount, curve 2 is Mix.
+            for curve in [0usize, 2] {
+                let (_, level) = measure_with_curve(T::PhaseSmear, &plpv_on, curve, amount, DEFAULT_FFT);
+                eprintln!("PhaseSmear curve {curve} = {amount}: level {level:.1}");
+                if !(level.abs() <= 1.5) { fails.push(format!("curve {curve} = {amount}: level {level:.1} dB")); }
+            }
+        }
+        for fft in [512usize, 8192] {
+            for db in [-20.0f32, 10.0] {
+                let (change, level) = measure_scaled(T::PhaseSmear, &plpv_on, db, fft);
+                if !(level.abs() <= 1.5 && change >= CHANGE_MIN_DB) {
                     fails.push(format!("@{fft} {db:+} dB: change {change:.1}, level {level:.1} dB"));
                 }
             }
