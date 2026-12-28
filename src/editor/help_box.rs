@@ -441,8 +441,8 @@ fn multi_mode_curve_help(ty: ModuleType, mode: u8, curve_idx: usize) -> &'static
         (ModuleType::Modulate, 0, 5) => "Phase Phaser · Mix — blend of the rotated and the original bin. Partial mixes comb the spectrum, as a phaser does; 100 % is a pure phase rotation.",
         // 1=BinSwapper  curves: AMOUNT(0), REACH(1), THRESH(3), MIX(5)
         (ModuleType::Modulate, 1, 0) => "Bin Swapper · Swap Amount — fraction of bin energy displaced to its REACH-offset partner. 0 = no swap, 1 = full swap.",
-        (ModuleType::Modulate, 1, 1) => "Bin Swapper · Swap Reach — bin offset to swap with. Small = neighbour swap; large = drag energy across the spectrum.",
-        (ModuleType::Modulate, 1, 3) => "Bin Swapper · Threshold — gate. Only bins above this magnitude participate in swaps.",
+        (ModuleType::Modulate, 1, 1) => "Bin Swapper · Swap Reach — how far up the partner bin is: about 117 Hz at 100 %, the same at every FFT size. Small = neighbour swap; large = drag energy across the spectrum.",
+        (ModuleType::Modulate, 1, 3) => "Bin Swapper · Threshold — gate. A swap happens when the bin or its partner is above this level (100 % is about -74 dBFS).",
         (ModuleType::Modulate, 1, 5) => "Bin Swapper · Mix — wet/dry between swapped and original.",
         // 2=RmFmMatrix  curves: AMOUNT(0), REACH(1), THRESH(3), MIX(5)  — sidechain-driven
         (ModuleType::Modulate, 2, 0) => "RM/FM Matrix · RM/FM Blend — 0 = ring-mod (bins weighted by the sidechain), 100 % = FM (bins frequency-shifted by the sidechain). SC-required: feed a carrier into this slot's sidechain.",

@@ -1083,3 +1083,31 @@ fn modulate_fm_network_keeps_an_earlier_slots_rotation() {
     assert_eq!(cells[700].get(), 0.7);
     assert_eq!(cells[300].get(), 0.0);
 }
+
+/// Swap Reach is a distance in Hz (about 117 Hz at Reach 1): 5 bins at FFT 2048 / 48 kHz, 20 bins
+/// at 8192, 1 bin at 512. A fixed bin count moved the spectrum 4x further at 512 than at 2048.
+#[test]
+fn modulate_bin_swapper_reach_is_the_same_distance_at_every_fft_size() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::modulate::{ModulateModule, ModulateMode};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    for (fft, offset) in [(512usize, 1usize), (2048, 5), (8192, 20)] {
+        let mut module = ModulateModule::new();
+        module.reset(48_000.0, fft);
+        module.set_mode(ModulateMode::BinSwapper);
+        let num_bins = fft / 2 + 1;
+        let mut bins = vec![Complex::new(0.0f32, 0.0); num_bins];
+        bins[100] = Complex::new(2.0, 0.0);
+        let full = vec![2.0_f32; num_bins];
+        let one = vec![1.0_f32; num_bins];
+        let zeros = vec![0.0_f32; num_bins];
+        let curves: Vec<&[f32]> = vec![&full, &one, &zeros, &zeros, &zeros, &full];
+        let mut supp = vec![0.0_f32; num_bins];
+        let ctx = ModuleContext::new(48_000.0, fft, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
+        module.process(0, StereoLink::Linked, FxChannelTarget::All,
+                       &mut bins, None, &curves, &mut supp, None, &ctx);
+        assert!(bins[100 - offset].norm() > 1.9, "FFT {fft}: bin {} should hold the spike", 100 - offset);
+    }
+}

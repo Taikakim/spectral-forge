@@ -572,3 +572,23 @@ fn phase_smear_level_holds_at_every_amount() {
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }
+
+/// Bin Swapper's offset is a fixed distance in Hz, so its level holds at every FFT size and input
+/// level (a fixed bin count lost the bass at small FFT sizes).
+#[test]
+fn bin_swapper_level_holds_across_fft_sizes_and_input_levels() {
+    big_stack(|| {
+        let (_, f) = modes_of(T::Modulate).into_iter().find(|(m, _)| m == "BinSwapper").unwrap();
+        let mut fails = Vec::new();
+        for fft in [512usize, 1024, 2048, 4096, 8192] {
+            for db in [-20.0f32, 0.0, 10.0] {
+                let (change, level) = measure_scaled(T::Modulate, &*f, db, fft);
+                eprintln!("BinSwapper @{fft} {db:+} dB: change {change:.1}, level {level:.1}");
+                if !(level >= LEVEL_MIN_DB && level <= LEVEL_MAX_DB && change >= CHANGE_MIN_DB) {
+                    fails.push(format!("@{fft} {db:+} dB: change {change:.1}, level {level:.1} dB"));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{}", fails.join("\n"));
+    });
+}

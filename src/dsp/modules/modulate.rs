@@ -169,9 +169,16 @@ fn apply_phase_phaser(
 
 // ── Bin Swapper kernel ────────────────────────────────────────────────────
 
+/// Distance to the partner bin at Swap Reach 100 %: 5 bins of an FFT 2048 at 48 kHz.
+const SWAP_REACH_HZ: f32 = 5.0 * 48_000.0 / 2048.0;
+/// Gate at Threshold 100 %, in `unit_mag` units (-74 dBFS; 0.1 raw magnitude at FFT 2048).
+const SWAP_THRESH_UNITS: f32 = 0.1 / 512.0;
+
 fn apply_bin_swapper(
     bins: &mut [Complex<f32>],
     scratch: &mut [Complex<f32>],
+    bin_hz: f32,
+    unit: f32,
     curves: &[&[f32]],
 ) {
     let amount_c = curves[0];
@@ -187,19 +194,18 @@ fn apply_bin_swapper(
     for k in 0..num_bins {
         let amount = amount_c[k].clamp(0.0, 1.0);
         let reach  = reach_c[k].clamp(0.0, 4.0);
-        let offset = (reach * 5.0).round() as i32;       // up to 20 bins offset
-        let thresh = thresh_c[k].clamp(0.0, 4.0) * 0.1; // magnitude floor
+        let offset = (reach * SWAP_REACH_HZ / bin_hz).round() as i32; // up to about 470 Hz
+        let thresh = thresh_c[k].clamp(0.0, 4.0) * SWAP_THRESH_UNITS * unit;
         let mix    = mix_c[k].clamp(0.0, 1.0);    // 0..1
-
-        let cur_mag = scratch[k].norm();
-        if cur_mag < thresh {
-            // Below threshold: leave bin untouched.
-            continue;
-        }
 
         let target_idx = (k as i32 + offset).clamp(0, num_bins as i32 - 1) as usize;
         let dry   = scratch[k];
         let other = scratch[target_idx];
+        // Skip only when both ends are quiet: gating on `k` alone removed a loud partial from
+        // its own bin without landing it on a quiet destination.
+        if dry.norm() < thresh && other.norm() < thresh {
+            continue;
+        }
         let wet   = dry * (1.0 - amount) + other * amount;
         bins[k]   = dry * (1.0 - mix) + wet * mix;
     }
@@ -1123,7 +1129,7 @@ impl SpectralModule for ModulateModule {
             }
             ModulateMode::BinSwapper => {
                 let scratch = &mut self.swap_scratch[channel];
-                apply_bin_swapper(bins, scratch, curves);
+                apply_bin_swapper(bins, scratch, ctx.sample_rate / ctx.fft_size as f32, unit, curves);
             }
             ModulateMode::RmFmMatrix => {
                 if let Some(sc) = sidechain {
