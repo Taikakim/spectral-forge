@@ -23,6 +23,19 @@ impl ScStft {
         }
     }
 
+    /// Advances by `len` samples of silence without handing out any block: the path for a
+    /// disconnected aux, where nothing analyses them. Never allocates.
+    pub fn advance(&mut self, len: usize) {
+        let size = self.block.len();
+        let n = len.min(size);
+        let first = n.min(size - self.pos);
+        for ring in &mut self.ring {
+            ring[self.pos..self.pos + first].fill(0.0);
+            ring[..n - first].fill(0.0);
+        }
+        self.pos = (self.pos + len % size) % size;
+    }
+
     /// Advances by `len` samples of `input` (`None` = silence; otherwise both slices hold at
     /// least `len` samples). At each hop boundary `on_block(channel, block)` gets the last
     /// `fft_size` samples of channel 0, then of channel 1. Never allocates.
@@ -34,6 +47,7 @@ impl ScStft {
         mut on_block: impl FnMut(usize, &mut [f32]),
     ) {
         let size = self.block.len();
+        debug_assert!(size % hop == 0, "fft size {size} is not a multiple of the hop {hop}");
         let mut done = 0;
         while done < len {
             let to_hop = hop - self.pos % hop;

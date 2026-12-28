@@ -11,6 +11,7 @@ use spectral_forge::bridge::SharedState;
 use spectral_forge::dsp::modules::ModuleType;
 use spectral_forge::dsp::pipeline::{Pipeline, MAX_NUM_BINS};
 use spectral_forge::dsp::pitch_hub::{ChordSnap, PitchSource};
+use spectral_forge::dsp::sc_stft::ScStft;
 use spectral_forge::params::SpectralForgeParams;
 
 const HOP: usize = FFT / 4;
@@ -170,7 +171,9 @@ fn disconnecting_the_aux_returns_to_self_keying() {
 }
 
 /// The sidechain tracker's frames stay in step with the main hops when the aux input comes and
-/// goes between small blocks (`Pipeline::process` debug-asserts it).
+/// goes between small blocks (`Pipeline::process` debug-asserts it). This is a guard for that
+/// exact assert, not a regression test: it also passes on the code from before the sync fix,
+/// whose assert allowed a slack of one hop, and it checks nothing in release builds.
 #[test]
 fn sidechain_tracker_frames_stay_in_step() {
     big_stack(|| {
@@ -188,4 +191,41 @@ fn sidechain_tracker_frames_stay_in_step() {
             }
         }
     });
+}
+
+/// An aux buffer shorter than the block does not put the sidechain out of phase: the framer still
+/// advances by the whole block (the exact step assert in `Pipeline::process`, debug builds).
+#[test]
+fn short_aux_buffer_stays_in_step() {
+    big_stack(|| {
+        let mut r = rig(&[(0, PitchSource::SidechainNotes, ChordSnap::ByBin)]);
+        for b in 0..100usize {
+            let x = tone(&[G2, B2, D3], b * HOP, HOP);
+            let mut main = [x.clone(), x.clone()];
+            let n = if b % 7 == 3 { HOP - 100 } else { HOP };
+            let mut aux = [x[..n].to_vec(), x[..n].to_vec()];
+            process_block(&mut r, &mut main, Some(&mut aux));
+        }
+    });
+}
+
+/// `ScStft::advance` leaves the framer where the same stretch of silence through `process` would.
+#[test]
+fn advancing_equals_processing_silence() {
+    let signal: Vec<f32> = (0..64).map(|i| i as f32 + 1.0).collect();
+    for skip in [1usize, 3, 4, 15, 16, 17, 40] {
+        let run = |advance: bool| {
+            let mut s = ScStft::new(16);
+            let mut blocks: Vec<Vec<f32>> = Vec::new();
+            s.process(Some([&signal[..], &signal[..]]), 21, 4, |_, _| {});
+            if advance {
+                s.advance(skip);
+            } else {
+                s.process(None, skip, 4, |_, _| {});
+            }
+            s.process(Some([&signal[..], &signal[..]]), 30, 4, |_, b| blocks.push(b.to_vec()));
+            blocks
+        };
+        assert_eq!(run(true), run(false), "skip {skip}");
+    }
 }

@@ -704,7 +704,7 @@ impl Pipeline {
 
             let has_aux = aux.inputs.get(0).map(|a| a.samples() > 0).unwrap_or(false);
             if !has_aux {
-                self.sc_stft.process(None, block_size as usize, hop, |_, _| {});
+                self.sc_stft.advance(block_size as usize);
                 for src in &mut self.sc_envelopes  { for v in src.iter_mut() { *v = 0.0; } }
                 for src in &mut self.sc_env_states { for v in src.iter_mut() { *v = 0.0; } }
             } else {
@@ -723,7 +723,7 @@ impl Pipeline {
                 let sc_input: [&[f32]; 2] = [&sc_input[0][..], &sc_input[sc_input.len() - 1][..]];
                 let sc_len = (block_size as usize).min(sc_input[0].len());
 
-                self.sc_stft.process(Some(sc_input), sc_len, hop, |channel, block| {
+                let mut on_sc_block = |channel: usize, block: &mut [f32]| {
                     for (s, &w) in block.iter_mut().zip(window.iter()) {
                         *s *= w;
                     }
@@ -785,7 +785,11 @@ impl Pipeline {
                             }
                         }
                     }
-                });
+                };
+                self.sc_stft.process(Some(sc_input), sc_len, hop, &mut on_sc_block);
+                // An aux shorter than the block: the rest is silence, analysed like the aux so the
+                // framer and the tracker frames stay in step with the main STFT.
+                self.sc_stft.process(None, block_size as usize - sc_len, hop, &mut on_sc_block);
             }
             sc_active = self.sc_envelopes[ScSource::LR as usize].iter().any(|&v| v > 1e-9);
         }

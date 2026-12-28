@@ -80,7 +80,8 @@ pub fn process_block_with(
     let mut aux_in: Vec<Buffer> = Vec::new();
     if let Some(aux) = aux {
         unsafe {
-            aux_buf.set_slices(n, |s| {
+            // Its own length: a test may hand in an aux shorter than the block.
+            aux_buf.set_slices(aux[0].len(), |s| {
                 let (a, b) = aux.split_at_mut(1);
                 *s = vec![&mut a[0][..], &mut b[0][..]];
             });
