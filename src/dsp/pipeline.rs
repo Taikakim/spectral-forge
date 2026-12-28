@@ -3,6 +3,7 @@ use realfft::RealFftPlanner;
 use nih_plug::util::StftHelper;
 use crate::bridge::SharedState;
 use crate::dsp::modulation_ring::{RingTransformState, RING_KEY_COUNT};
+use crate::dsp::sc_stft::ScStft;
 use crate::dsp::modules::PeakInfo;
 use crate::params::{FxChannelTarget, ScChannel, StereoLink};
 
@@ -82,7 +83,7 @@ pub struct Pipeline {
     /// FFT output buffers for the 2-channel SC STFT. Shape: [2 channels][num_bins].
     sc_complex_bufs: Vec<Vec<Complex<f32>>>,
     /// Single 2-channel SC STFT.
-    sc_stft: StftHelper,
+    sc_stft: ScStft,
     /// Per-channel, per-slot SC magnitude slice; slot_sc_input[channel][slot][bin]. Pre-allocated.
     slot_sc_input: Vec<Vec<Vec<f32>>>,
     /// PLPV: previous wrapped phase per channel. [channel][bin]
@@ -218,7 +219,7 @@ impl Pipeline {
         let sc_complex_bufs: Vec<Vec<Complex<f32>>> = (0..2)
             .map(|_| vec![Complex::new(0.0f32, 0.0f32); num_bins])
             .collect();
-        let sc_stft = StftHelper::new(2, fft_size, 0);
+        let sc_stft = ScStft::new(fft_size);
         // Per-channel, per-slot SC magnitude slices (gained copies of the source envelope).
         let slot_sc_input: Vec<Vec<Vec<f32>>> = (0..2)
             .map(|_| (0..9).map(|_| vec![0.0f32; MAX_NUM_BINS]).collect())
@@ -400,7 +401,7 @@ impl Pipeline {
         }
 
         self.stft = StftHelper::new(num_channels, fft_size, 0);
-        self.sc_stft = StftHelper::new(2, fft_size, 0);
+        self.sc_stft = ScStft::new(fft_size);
         self.dry_delay.fill(0.0);
         self.dry_delay_write = 0;
         for sc in &mut self.sc_envelopes  { sc.fill(0.0); }
@@ -689,7 +690,10 @@ impl Pipeline {
         self.pitch_hub.update_midi(&self.held_notes);
 
         // ── Process single stereo sidechain input ──
-        let mut sc_active = false;
+        // `sc_stft` advances by every block, aux or not, so it completes its hops on the same
+        // samples as the main STFT. `sc_envelopes` holds the last sidechain state until the next
+        // sidechain hop, so blocks shorter than a hop still see it.
+        let sc_active;
         {
             let hop = fft_size / OVERLAP;
             let fft_plan = self.fft_plan.clone();
@@ -700,11 +704,13 @@ impl Pipeline {
 
             let has_aux = aux.inputs.get(0).map(|a| a.samples() > 0).unwrap_or(false);
             if !has_aux {
+                self.sc_stft.process(None, block_size as usize, hop, |_, _| {});
                 for src in &mut self.sc_envelopes  { for v in src.iter_mut() { *v = 0.0; } }
                 for src in &mut self.sc_env_states { for v in src.iter_mut() { *v = 0.0; } }
             } else {
-                // Zero the output envelopes (peak-capture accumulators) — state is preserved.
-                for src in &mut self.sc_envelopes { for v in src.iter_mut() { *v = 0.0; } }
+                // `sc_envelopes` peak-captures over the hops of one block. It is cleared by the
+                // block's first hop, not by the block: a block without a hop keeps the last one.
+                let mut first_hop = true;
 
                 let sc_complex_bufs = &mut self.sc_complex_bufs;
                 let sc_env_states = &mut self.sc_env_states;
@@ -712,7 +718,12 @@ impl Pipeline {
                 let sc_bank       = &mut self.partial_bank;
                 let sc_tracker_cfg = self.tracker_cfg;
 
-                self.sc_stft.process_overlap_add(&mut aux.inputs[0], OVERLAP, |channel, block| {
+                let sc_input = aux.inputs[0].as_slice_immutable();
+                // A mono aux feeds both analysis channels.
+                let sc_input: [&[f32]; 2] = [&sc_input[0][..], &sc_input[sc_input.len() - 1][..]];
+                let sc_len = (block_size as usize).min(sc_input[0].len());
+
+                self.sc_stft.process(Some(sc_input), sc_len, hop, |channel, block| {
                     for (s, &w) in block.iter_mut().zip(window.iter()) {
                         *s *= w;
                     }
@@ -740,6 +751,10 @@ impl Pipeline {
 
                     // Only run envelope update on the second channel, once we have both L and R in sc_complex_bufs.
                     if channel == 1 {
+                        if first_hop {
+                            for src in sc_envelopes.iter_mut() { src.fill(0.0); }
+                            first_hop = false;
+                        }
                         let hops_per_sec = sample_rate / hop as f32;
                         let atk_t = sc_attack_ms.max(0.1) * 0.001 * hops_per_sec;
                         let rel_t = sc_release_ms.max(1.0) * 0.001 * hops_per_sec;
@@ -771,9 +786,8 @@ impl Pipeline {
                         }
                     }
                 });
-
-                sc_active = self.sc_envelopes[ScSource::LR as usize].iter().any(|&v| v > 1e-9);
             }
+            sc_active = self.sc_envelopes[ScSource::LR as usize].iter().any(|&v| v > 1e-9);
         }
 
         shared.sidechain_active.store(sc_active, std::sync::atomic::Ordering::Relaxed);
@@ -1628,16 +1642,13 @@ impl Pipeline {
             }
         });
 
-        // Both STFTs use latency 0 and the same N, so they complete the same number of
-        // hops per block, and main hop i read sidechain frame i. If the aux input appeared
-        // after the main STFT was already mid-hop, the sidechain STFT started out of phase
-        // and a block can differ by one hop (the lookup clamps), so allow a slack of 1.
-        // (sc_stft only advances while aux is present, so its hop phase can lag the main STFT.)
+        // Both STFTs have the same N and advance by the same samples every block, so they complete
+        // the same hops and main hop i reads sidechain frame i.
         // Skipped when the ring is full: blocks over its capacity drop the extra frames.
         debug_assert!(
             !sc_track
                 || self.partial_bank.sc_len() >= self.partial_bank.sc_capacity()
-                || self.partial_bank.sc_len().abs_diff(sc_hop_idx[0]) <= 1,
+                || self.partial_bank.sc_len() == sc_hop_idx[0],
             "sidechain partial frames ({}) out of step with main hops ({})",
             self.partial_bank.sc_len(),
             sc_hop_idx[0],

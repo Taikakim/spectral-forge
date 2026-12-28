@@ -293,9 +293,8 @@ impl PartialTrackerBank {
 
     /// Sidechain partials of hop `hop_in_block` for pipeline channel `ch`. The hop index
     /// clamps to the last stored frame. When tracking is active this block but the ring is
-    /// still empty (the sidechain STFT completed no hop yet, since its hop phase can differ
-    /// from the main STFT's), returns the sidechain tracker's last partials instead. Empty
-    /// when sidechain tracking is not active (no aux / gate off).
+    /// still empty (no sidechain hop completed in this block), returns the sidechain tracker's
+    /// last partials instead. Empty when sidechain tracking is not active (no aux / gate off).
     pub fn sc_frame(&self, hop_in_block: usize, ch: usize) -> &[Partial] {
         if !self.sc_ring.is_empty() {
             return self.sc_ring.frame(hop_in_block, ch);
