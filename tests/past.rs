@@ -410,3 +410,47 @@ fn past_threshold_at_neutral_gain_gates_by_dbfs_not_raw_magnitude() {
     assert!(bins[100].im.abs() < 1e-3,
         "bin above the -20 dBFS gate should be granular-replaced (im ≈ 0), got {:?}", bins[100]);
 }
+
+/// Phase spec §3: a delayed frame whose phase crosses ±π from hop to hop must not make the output
+/// jump. At a fractional Depth, scaling the wrapped angle (or blending its unit vector toward 1)
+/// jumps by up to π at the wrap.
+#[test]
+fn convolution_phase_is_continuous_across_the_wrap_at_half_depth() {
+    use spectral_forge::dsp::history_buffer::HistoryBuffer;
+    use spectral_forge::dsp::modules::past::{PastModule, PastMode};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+    use std::f32::consts::{PI, TAU};
+
+    let mut h = HistoryBuffer::new(1, 32, 256);
+    let mut m = PastModule::new(48000.0, 2048);
+    m.set_mode(PastMode::Convolution);
+    let amount    = vec![0.5_f32; 256];
+    let time      = vec![0.0_f32; 256];
+    let threshold = vec![0.0_f32; 256];
+    let spread    = vec![0.0_f32; 256];
+    let mix       = vec![1.0_f32; 256];
+    let curves: Vec<&[f32]> = vec![&amount, &time, &threshold, &spread, &mix];
+    let mut supp = vec![0.0_f32; 256];
+
+    const STEP: f32 = 0.1;
+    let mut previous: Option<f32> = None;
+    for hop in 0..20 {
+        let mut frame = vec![Complex::new(0.0, 0.0); 256];
+        frame[50] = Complex::from_polar(2.0, PI - 1.0 + STEP * hop as f32); // crosses +π
+        h.write_hop(0, &frame);
+        h.advance_after_all_channels_written();
+        let mut bins = vec![Complex::new(0.0, 0.0); 256];
+        bins[50] = Complex::new(3.0, 0.0);
+        let mut ctx = ModuleContext::new(48000.0, 2048, 256, 10.0, 100.0, 1.0, 0.5, false, false);
+        ctx.history = Some(&h);
+        m.process(0, StereoLink::Linked, FxChannelTarget::All,
+                  &mut bins, None, &curves, &mut supp, None, &ctx);
+        let phase = bins[50].arg();
+        if let Some(p) = previous {
+            let d = (phase - p + PI).rem_euclid(TAU) - PI;
+            assert!(d.abs() <= STEP + 1e-3, "hop {hop}: phase step {d} for an H step of {STEP}");
+        }
+        previous = Some(phase);
+    }
+}

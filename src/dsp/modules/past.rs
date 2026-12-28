@@ -93,49 +93,49 @@ fn granular_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
         0 => "Granular · Blend — how much of the past bin replaces the current one, on bins above Threshold. 100% = only the past. Upstream crystallization adds to it.",
         1 => "Granular · Age — per-bin lookback into history. 0% = newest frame, 100% = the oldest the buffer holds (History Depth); dry until the buffer has filled.",
-        2 => "Granular · Threshold — bins quieter than this now pass through unchanged. Loads at about -60 dBFS.",
+        2 => "Granular · Threshold — bins quieter than this now pass through unchanged. A fresh slot loads at about -60 dBFS.",
         3 => "Granular · Smear — spreads the past read over 3 bins, keeping its energy. 0% = sharp, 100% = each bin takes the mean power of itself and its neighbours.",
-        4 => "Per-bin wet/dry.",
+        4 => "Granular · Mix — per-bin wet/dry between the input and the Blend result. 0% = dry.",
         _ => "",
     }
 }
 
 fn decay_sorter_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Per-bin output gain on the rearranged signal.",
-        2 => "DecaySorter · Threshold — bins quieter than this are left out of the sort. Loads at about -60 dBFS.",
+        0 => "DecaySorter · Level — per-bin gain on the sorted signal, taken from the bin it came from. 100% = unity.",
+        2 => "DecaySorter · Threshold — bins quieter than this are left out of the sort. A fresh slot loads at about -60 dBFS.",
         3 => "DecaySorter · Smooth — spreads the sorted output over 3 bins, keeping its energy. 0% = sharp sort boundaries, 100% = mean power of 3 bins: a softer step.",
-        4 => "Per-bin wet/dry of sorted output vs. original.",
+        4 => "DecaySorter · Mix — per-bin wet/dry of the sorted output against the input. 0% = dry.",
         _ => "",
     }
 }
 
 fn convolution_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Convolution · Depth — 100% = each bin's level is the geometric mean of now and the delayed past (at most +6 dB). 0% = dry. Scaled by upstream flux if present.",
+        0 => "Convolution · Depth — level from now (0%) to the geometric mean of now and past (100%, at most +6 dB). Above 0% the past phase is added. Scaled by flux if present.",
         1 => "Convolution · Delay — per-bin age of the past frame. 0% = newest, 100% = the oldest the buffer holds (History Depth); dry until the buffer has filled.",
-        2 => "Convolution · Threshold — bins quieter than this now pass through unchanged. Loads at about -60 dBFS.",
+        2 => "Convolution · Threshold — bins quieter than this now pass through unchanged. A fresh slot loads at about -60 dBFS.",
         3 => "Convolution · Kernel — widens the past read over 3 bins, keeping its energy. 0% = single bin, 100% = mean power of 3 bins: broader spectral self-resonance.",
-        4 => "Per-bin wet/dry.",
+        4 => "Convolution · Mix — per-bin wet/dry between the input and the convolved bin. 0% = dry.",
         _ => "",
     }
 }
 
 fn reverse_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Per-bin keep during the reverse read.",
-        2 => "Reverse · Threshold — bins quieter than this now pass through unchanged. Loads at about -60 dBFS.",
+        0 => "Reverse · Keep — per-bin level of the reversed read. 100% = as recorded.",
+        2 => "Reverse · Threshold — bins quieter than this now pass through unchanged. A fresh slot loads at about -60 dBFS.",
         3 => "Reverse · Smear — spreads the reversed read over 3 bins, keeping its energy. 0% = sharp, 100% = mean power of each bin and its two neighbours.",
-        4 => "Per-bin wet/dry.",
+        4 => "Reverse · Mix — per-bin wet/dry between the input and the reversed read. 0% = dry.",
         _ => "",
     }
 }
 
 fn stretch_help_for(curve_idx: u8) -> &'static str {
     match curve_idx {
-        0 => "Per-bin keep during the stretched read.",
+        0 => "Stretch · Keep — per-bin level of the stretched read. 100% = as recorded; 0% leaves the input.",
         3 => "Stretch · Smear — spreads the stretched read over 3 bins, keeping its energy. 0% = sharp, 100% = mean power of 3 bins, at the cost of transient definition.",
-        4 => "Per-bin wet/dry.",
+        4 => "Stretch · Mix — per-bin wet/dry between the input and the stretched read. 0% = dry.",
         _ => "",
     }
 }
@@ -169,7 +169,7 @@ const STRETCH_RATE_MAX: f32 = 4.0;
 const CONV_MAX_RATIO: f32 = 4.0;
 
 /// SPREAD/Smear on a history read: move bin `k`'s power toward the mean power of bins
-/// `k-1..=k+1`, keeping bin `k`'s phase. Summed over the spectrum this preserves energy at any
+/// `k-1..=k+1`, keeping bin `k`'s phase (the louder neighbour's if bin `k` is empty). Summed over the spectrum this preserves energy at any
 /// FFT size; a complex average of the neighbours does not, because adjacent bins of a windowed
 /// partial are in anti-phase and cancel (-6 dB at Smear 100 %).
 #[inline]
@@ -179,7 +179,12 @@ fn smear_bin(frame: &[Complex<f32>], k: usize, smear: f32) -> Complex<f32> {
     let power = centre.norm_sqr();
     let mean = (frame[k - 1].norm_sqr() + power + frame[k + 1].norm_sqr()) / 3.0;
     let out = (power + (mean - power) * smear).max(0.0).sqrt();
-    if power > 1e-20 { centre * (out / power.sqrt()) } else { Complex::new(out, 0.0) }
+    if power > 1e-20 { return centre * (out / power.sqrt()); }
+    // An empty centre has no phase of its own; a fixed 0 would repeat on every hop.
+    let (a, b) = (frame[k - 1], frame[k + 1]);
+    let donor = if a.norm_sqr() >= b.norm_sqr() { a } else { b };
+    let donor_mag = donor.norm();
+    if donor_mag > 0.0 { donor * (out / donor_mag) } else { Complex::new(0.0, 0.0) }
 }
 
 /// TIME curve (0..1) to a history age in frames: 1.0 is the oldest frame the buffer holds.
@@ -579,12 +584,13 @@ impl PastModule {
             let kernel = smear_bin(frame, k, spread.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0));
             // A raw product of two FFT bins has squared units (+50 dB on a loud bin). Take the
             // geometric mean of the two magnitudes instead, which scales with the input. Depth
-            // moves the magnitude from dry toward it and adds that share of the kernel's phase.
+            // moves the magnitude from dry toward it. The phase is the product's at any Depth
+            // above 0: a share of arg H would jump each time arg H wrapped at ±π.
             let mag = mag_sq.sqrt();
             if mag < 1e-12 { continue; }
             let ratio = (kernel.norm() / mag).min(CONV_MAX_RATIO);
             let conv = bins[k]
-                * Complex::from_polar(ratio.powf(0.5 * bin_amount), kernel.arg() * bin_amount);
+                * Complex::from_polar(ratio.powf(0.5 * bin_amount), kernel.arg());
             let m_val = mix.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
             bins[k] = bins[k] * (1.0 - m_val) + conv * m_val;
         }

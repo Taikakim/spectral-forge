@@ -125,3 +125,80 @@ fn contrast_scalars_round_trip_through_fx_matrix() {
     assert!((read_back.tilt_slope_db_per_oct - (-3.0)).abs() < 1e-6);
     assert!((read_back.gr_smoothing_st - 4.0).abs() < 1e-6);
 }
+
+/// Tilt's level match is one broadband offset per hop, so a kick must not duck the hats and the
+/// rest of the top end: above 4 kHz each hop stays within 3 dB of the same material without kicks.
+#[test]
+fn tilt_level_match_does_not_duck_the_top_end_on_a_kick() {
+    const N: usize = 2048;
+    const HOP: usize = N / 4;
+    const SR: f32 = 48_000.0;
+    const BINS: usize = N / 2 + 1;
+
+    // Saw chord and noise bed with a hat every 0.25 s; `kick` adds a kick every 0.5 s.
+    let signal = |kick: bool| -> Vec<f32> {
+        let mut rng = 0x1234_5678u32;
+        (0..SR as usize * 2)
+            .map(|i| {
+                let t = i as f32 / SR;
+                let mut s = 0.0f32;
+                for f in [130.81f32, 164.81, 196.0, 261.63] {
+                    for h in 1..=40 {
+                        s += (std::f32::consts::TAU * f * h as f32 * t).sin() / h as f32;
+                    }
+                }
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                let noise = rng as f32 / u32::MAX as f32 - 0.5;
+                let hat = noise * (-(t % 0.25) * 60.0).exp() * 1.5;
+                let mut v = s * 0.25 + noise * 0.3 + hat;
+                if kick {
+                    let kt = t % 0.5;
+                    v += (-kt * 30.0).exp()
+                        * (std::f32::consts::TAU * (50.0 + 80.0 * (-kt * 40.0).exp()) * kt).sin()
+                        * 3.0;
+                }
+                v * 0.088
+            })
+            .collect()
+    };
+
+    // Per-hop output energy above 4 kHz.
+    let fft = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(N);
+    let top = |x: &[f32]| -> Vec<f32> {
+        let mut engine = SpectralContrastEngine::new();
+        engine.reset(SR, N);
+        let (threshold, ratio, attack) = (vec![-20.0f32; BINS], vec![2.0f32; BINS], vec![10.0f32; BINS]);
+        let (release, knee, zero, mix) =
+            (vec![100.0f32; BINS], vec![6.0f32; BINS], vec![0.0f32; BINS], vec![1.0f32; BINS]);
+        let params = BinParams {
+            threshold_db: &threshold, ratio: &ratio, attack_ms: &attack, release_ms: &release,
+            knee_db: &knee, makeup_db: &zero, mix: &mix,
+            sensitivity: 0.0, auto_makeup: false, smoothing_semitones: 0.5,
+            peaks: None, plpv_dynamics_enabled: false,
+        };
+        let mut supp = vec![0.0f32; BINS];
+        let lo = (4_000.0 * N as f32 / SR) as usize;
+        let mut out = Vec::new();
+        for start in (0..x.len() - N).step_by(HOP) {
+            let mut frame: Vec<f32> = (0..N)
+                .map(|i| {
+                    let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos();
+                    x[start + i] * w
+                })
+                .collect();
+            let mut bins = fft.make_output_vec();
+            fft.process(&mut frame, &mut bins).unwrap();
+            engine.process_bins_tilt(&mut bins, &params, N, SR, 0.0, 1.0, &mut supp);
+            out.push(bins[lo..].iter().map(|c| c.norm_sqr()).sum());
+        }
+        out
+    };
+
+    let without = top(&signal(false));
+    let with = top(&signal(true));
+    let worst = without.iter().zip(&with)
+        .map(|(a, b)| 10.0 * (b / a).log10())
+        .fold(0.0f32, |w, d| if d.abs() > w.abs() { d } else { w });
+    eprintln!("Tilt top end, kick vs no kick: worst hop {worst:.2} dB");
+    assert!(worst.abs() <= 3.0, "a kick moves the top end by {worst:.1} dB");
+}
