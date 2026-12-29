@@ -116,8 +116,9 @@ src/
     theme.rs          — ALL visual constants (colours, sizes). Edit only here.
     mod.rs            — pub use
   dsp/
-    pipeline.rs       — Pipeline: variable-FFT STFT overlap-add, M/S encode, 4-aux sidechain
-                        STFT, slot curve application, delta monitor, FxMatrix call
+    pipeline.rs       — Pipeline: variable-FFT STFT overlap-add, M/S encode, one sidechain
+                        framer fed from the aux input, slot curve application, delta monitor,
+                        FxMatrix call
     sc_stft.rs        — ScStft: sidechain framer, same hop timing as the main StftHelper;
                         advances on silence while the aux is absent
     fx_matrix.rs      — FxMatrix: RouteMatrix-driven slot dispatch and inter-slot mixing
@@ -238,7 +239,7 @@ GUI curve editor → compute_curve_response() → curve_tx[slot][curve] (triple_
                                                      ├─ curve_rx[slot][curve].read()
                                                      │    apply_curve_transform(tilt, offset)
                                                      │    → slot_curve_cache[slot][curve]
-                                                     ├─ sc_stfts[0..4] for aux sidechains
+                                                     ├─ sc_stft (ScStft) from the aux input
                                                      ├─ STFT overlap-add (realfft)
                                                      │    FxMatrix::process_hop(channel, bins,
                                                      │        sc_args, slot_targets,
@@ -385,6 +386,6 @@ own responsibility; see existing modules for the pattern.
 - `triple_buffer::Output::read()` takes `&mut self` — each call must be a separate statement.
 - `slot_curve_cache` in `Pipeline` is `Vec<Vec<Vec<f32>>>` (9 slots × 7 curves × MAX_NUM_BINS). Only `[0..num_bins]` is valid for the current FFT size.
 - `FxMatrix::process_hop` temporarily `take()`s each slot out of `self.slots[s]` to avoid a simultaneous borrow of `slots` and `slot_out`. Always `put` it back unconditionally.
-- The 4 aux sidechain STFTs (`sc_stfts[0..4]`) are separate `StftHelper` instances. Each is indexed by the same `i` used in `slot_sidechain` params.
+- The sidechain framer is one `ScStft` (`sc_stft`), not a `StftHelper`. It is fed from the aux input (`aux.inputs[0]`, a stereo port). Per-slot sidechain choices resolve to an `ScSource` (L / R / LR / M / S) via `resolve_sc_source`.
 - All visual constants live in `editor/theme.rs` — do not hardcode colours or sizes elsewhere.
 - `assert_eq!(m.num_curves(), module_spec(ty).num_curves)` is debug-asserted in `create_module()` — keep these in sync when adding a new module.

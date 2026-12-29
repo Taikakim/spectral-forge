@@ -5,6 +5,10 @@ from the `feature/next-gen-modules-plans` branch if in doubt). Written 2026-12-2
 heard in a host yet: it was checked by the survey tests (`tests/module_default_effect.rs`) and by
 reading code, not by ear. The design is in `specs/2026-12-27-audible-defaults-design.md`.
 
+Build: a build from commit dc6e805 was installed 2026-12-29 03:30 at
+`~/.clap/spectral/dev/spectral_dev.clap`. A build older than 703b5eb will not pass items 11, 12,
+17-19 (they test the Freeze, Phase Smear, back-send and Bin Swapper fixes from that commit).
+
 How to read it: each item is one action and one thing to listen or look for. If something sounds
 wrong, note the item number, the module and mode, the FFT size, the stereo mode and the buffer size,
 and tell me.
@@ -13,7 +17,8 @@ Setup for everything below: a track with a rich loop (drums plus a pad or a chor
 bass, mids and top end), Spectral Forge on the track, one slot with the module. Assign the module
 fresh, so the slot loads its default curves. FFT 2048, stereo Linked, MIX at 100 %. Listen to the
 slot against the same loop with the slot bypassed or removed. Check that the loop is still there,
-changed in a way you can hear, and not quieter or louder by more than a few dB.
+changed in a way you can hear, and not quieter or louder by more than a few dB. Past modes at Age /
+Delay 100 % need at least 4 s of loop before you judge them (item 10).
 
 ## 1. Each changed mode, on a rich loop
 
@@ -25,7 +30,7 @@ mode names are the ones in the popup.
    loudest partials. Listen for a drift, not a change in level.
 2. **Circuit:** BBD Bins, Spectral Schmitt, Crossover Distortion, Vactrol, Transformer Saturation,
    Power Sag, Component Drift, PCB Crosstalk, Slew Distortion, Bias Fuzz. Bias Fuzz is a heavy
-   colour by design. Power Sag sits about 3.7 dB down at the default. BBD Bins: with the loop
+   colour by design. Power Sag sits about 3 dB down at the default. BBD Bins: with the loop
    stopped, the output should be silent (no hiss).
 3. **Life:** Viscosity, Surface Tension, Crystallization, Archimedes, Non-Newtonian, Stiction,
    Yield, Capillary, Sandpaper, Brownian. Archimedes: listen for ducking on the loud parts.
@@ -48,13 +53,16 @@ mode names are the ones in the popup.
    2 dB. Listen for that dip. A new Contrast slot starts at about 2:1 on Ratio.
 10. **Past:** Granular, DecaySorter, Convolution, Reverse, Stretch. DecaySorter and Reverse: strong
     defaults, the sound changes a lot. Past Threshold loads at about -60 dBFS on a new slot.
+    Granular and Convolution at Age / Delay 100 % stay dry until the history fills (about 4 s):
+    let the loop play at least 4 s before judging.
 11. **Freeze:** Freeze level sits near the +3 dB limit at some FFT sizes, so check the level on
     the meter. Stereo: each channel should freeze on its own (not one channel playing the other's
     frame). A new slot loads Threshold at about -60 dBFS: it should freeze after a moment of signal,
     not on the first sample.
 12. **Phase Smear:** up to +6 dB louder than before at default; check the level against the bypass.
-    With its PLPV toggle off and the global PLPV on, expect no audible smear (it is a known issue
-    that predates this work; note it, do not chase it).
+    With its PLPV toggle off (a Bitwig parameter-list entry, not in the plugin UI) and the global
+    PLPV on, expect no audible smear. This is a known issue that predates this work; note it, do not
+    chase it.
 
 ## 2. Rhythm: transport running
 

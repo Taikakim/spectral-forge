@@ -1,4 +1,4 @@
-> **Status (2026-12-29): IMPLEMENTED** (deviations in "As built" at the end; Bitwig check pending: `docs/superpowers/2026-12-27-audible-defaults-bitwig-checklist.md`). Approved by Kim 2026-12-27 in conversation
+> **Status (2026-12-29): IN PROGRESS (built 2026-12-29; Bitwig check pending)** (deviations in "As built" at the end; Bitwig check pending: `docs/superpowers/2026-12-27-audible-defaults-bitwig-checklist.md`). Approved by Kim 2026-12-27 in conversation
 > ("1 ok, 2 yes, 3 yes"). Plan: `docs/superpowers/plans/2026-12-27-audible-defaults.md`.
 
 # Audible defaults for every module mode — design
@@ -73,8 +73,10 @@ Deviations and additions:
   for margin (its level sat on the -6 limit at FFT 8192 and at +10 dB). Circuit's make-up gain
   falls fast and rises slowly in the dB domain, and holds through short gaps. A fast rise pumped the
   background on every kick. Harmony Formant Rotation and Lifter moved their
-  neutral point: Shift Ratio, Envelope Gain and Pitch Gain are identity at 75 %, so the 100 % natural
-  line in Harmony's curve 4 no longer marks identity. Punch Direct's depth is 0..0.3 over Carve Depth
+  neutral point: Shift Ratio (Formant Rotation curve 4), Envelope Gain (Lifter curve 3) and Pitch Gain
+  (Lifter curve 4) are identity at 75 %, so the 100 % natural line on those curves no longer marks
+  identity. Open item: Lifter's gain range above 100 % (1.4 to 1.8) cannot be reached on the 0-100 %
+  display axis. Punch Direct's depth is 0..0.3 over Carve Depth
   gain 0..1, and 0.3..1.0 over 1..2.
 - **New default curve shapes** (Contrast Ratio about 2:1, Past Threshold and Freeze Threshold about
   -60 dBFS) apply only to freshly assigned slots. Saved slots keep their stored nodes.
@@ -82,10 +84,13 @@ Deviations and additions:
   Ferromagnetism, Thermal, Tuning Fork) and Modulate (Phase Phaser, Gravity Phaser, PLL Tear, RM/FM)
   were discarded by the pipeline. They now act on the unwrapped trajectory, and their accumulators
   are wrapped each hop (`specs/2026-05-06-phase-handling.md` §7).
-- **Task 9 triage (not in the original plan):** Freeze state per channel, first capture after a
-  full window of signal; Phase Smear static make-up gain (up to +6 dB); Bin Swapper Reach in Hz; back
+- **Task 9 triage (not in the original plan):** Freeze state per channel, first capture once its
+  window is at least about 3/4 full of signal; Phase Smear static make-up gain (up to +6 dB); Bin Swapper Reach in Hz; back
   sends forward-only. The matrix help says back sends are silent; the engine had let them feed back
   and grow.
+- **FxMatrix velocity per channel (Task 4 fix round):** `FxMatrix::prev_mags` is kept per channel, so
+  Life Stiction and Non-Newtonian read their own channel's velocity. They differed in Independent and
+  Mid/Side stereo before (CHANGELOG "Fixed").
 - **Sidechain sync (Kim's report, not in the plan):** `src/dsp/sc_stft.rs` keeps sidechain frames in
   step with the main STFT at any buffer size and while the aux starts; "sidechain active" no longer
   flickers. Tests in `tests/sidechain_sync.rs`.

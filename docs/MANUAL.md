@@ -329,8 +329,9 @@ The routing matrix shows all 9 slots. Slot 8 is always the **Master** output.
 - **Diagonal cells** show the module type for each slot. Click to select that slot for editing.
 - **Off-diagonal cells** set the send amplitude from one slot to another (0.0 = no connection,
   1.0 = full). The default routing is serial: slot 0 → 1 → 2 → Master.
-- **Lower triangle** (row > column): forward sends (current hop).
-- **Upper triangle** (row < column): feedback sends (one-hop delayed).
+- Rows are sources and columns are destinations.
+- **Upper triangle** (row < column): forward sends (current hop).
+- **Lower triangle** (row > column): back sends. They are silent.
 
 Nothing is routed to Master unless explicitly connected. If no sends reach slot 8, the output is silence.
 
@@ -357,7 +358,7 @@ none silences or blows up the signal.
 - Gain, Mid/Side and T/S Split stay neutral at their defaults. Their effect comes from the curves
   you draw.
 - Sidechain modes need a sidechain input. Without one, Punch (Direct and Inverse) and Modulate's
-  RM/FM Matrix and Diode RM are not expected to change the signal.
+  RM/FM Matrix and Diode RM pass the signal unchanged.
 - Rhythm (Euclidean, Arpeggiator, Phase Reset) needs the host transport running.
 
 ### Harmony › Chordification
