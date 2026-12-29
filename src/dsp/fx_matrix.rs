@@ -162,6 +162,7 @@ impl FxMatrix {
         for buf in &mut self.slot_supp   { buf.fill(0.0); }
         for buf in &mut self.virtual_out { buf.fill(Complex::new(0.0, 0.0)); }
         self.mix_buf.fill(Complex::new(0.0, 0.0));
+        self.prev_mags.fill(0.0);
         // Vactrol caps, Schmitt latches, Slew histories — all cleared so user-facing
         // Reset honours its "clear all module state" promise. RT-safe (in-place fills).
         self.clear_amp_state();
@@ -950,5 +951,18 @@ impl FxMatrix {
         debug_assert!(slot < MAX_SLOTS);
         self.writer_bits[slot] = true;
         self.bin_physics_in_use = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_state_zeroes_the_velocity_history() {
+        let mut m = FxMatrix::new(48_000.0, 2048, &[ModuleType::Empty; 9]);
+        m.prev_mags.fill(1.0);
+        m.clear_state();
+        assert!(m.prev_mags.iter().all(|&v| v == 0.0));
     }
 }

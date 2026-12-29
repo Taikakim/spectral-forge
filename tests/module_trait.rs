@@ -2893,7 +2893,7 @@ fn freeze_keeps_state_per_channel() {
 /// The first snapshot is taken on the fourth hop with signal (a window at least about 3/4 full);
 /// silent hops do not count, and the input passes until then.
 #[test]
-fn freeze_first_capture_waits_for_a_full_window_of_signal() {
+fn freeze_first_capture_waits_for_a_window_about_three_quarters_full() {
     // 6 silent hops, then a ramp 10, 20, 30, 40, 50...
     let out = freeze_two_channels(30, 1.0, &|_, h| if h < 6 { 0.0 } else { 10.0 * (h - 5) as f32 });
     assert!((out[7][0] - 20.0).abs() < 0.1, "passes live before the capture: {}", out[7][0]);
