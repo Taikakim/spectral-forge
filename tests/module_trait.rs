@@ -2890,8 +2890,8 @@ fn freeze_keeps_state_per_channel() {
     assert!((last[1] - 10.0).abs() < 0.1, "right holds its own snapshot: {}", last[1]);
 }
 
-/// The first snapshot is taken after four hops with signal (a full window); silent hops do not
-/// count, and the input passes until then.
+/// The first snapshot is taken on the fourth hop with signal (a window at least about 3/4 full);
+/// silent hops do not count, and the input passes until then.
 #[test]
 fn freeze_first_capture_waits_for_a_full_window_of_signal() {
     // 6 silent hops, then a ramp 10, 20, 30, 40, 50...

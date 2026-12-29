@@ -194,7 +194,10 @@ fn apply_bin_swapper(
     for k in 0..num_bins {
         let amount = amount_c[k].clamp(0.0, 1.0);
         let reach  = reach_c[k].clamp(0.0, 4.0);
-        let offset = (reach * SWAP_REACH_HZ / bin_hz).round() as i32; // up to about 470 Hz
+        // Up to about 470 Hz; at least one bin, or wide bins (high sample rate, small FFT) round
+        // the reach to the bin itself.
+        let mut offset = (reach * SWAP_REACH_HZ / bin_hz).round() as i32;
+        if amount > 0.0 && reach > 0.0 { offset = offset.max(1); }
         let thresh = thresh_c[k].clamp(0.0, 4.0) * SWAP_THRESH_UNITS * unit;
         let mix    = mix_c[k].clamp(0.0, 1.0);    // 0..1
 

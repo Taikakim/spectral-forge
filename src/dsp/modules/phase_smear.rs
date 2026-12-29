@@ -5,7 +5,9 @@ use crate::dsp::pipeline::{MAX_NUM_BINS, OVERLAP};
 use super::{ModuleContext, ModuleType, SpectralModule};
 
 /// Power of the decorrelated part of randomised frames relative to the coherent part after
-/// overlap-add: sum w^4 / (sum w^2)^2 for Hann analysis and synthesis at 4x overlap (-6 dB).
+/// overlap-add. Randomised phases spread a frame's energy evenly over the frame, so the ratio is
+/// mean(w^2) / sum over the overlapping frames of w^2 = 0.375 / 1.5 for Hann at 4x overlap
+/// (-6 dB), for tones and noise alike.
 const INCOHERENT_POWER: f32 = 0.25;
 
 /// Mean of cos(theta) for theta uniform in [-a, a]: the share of a bin that stays coherent.
@@ -95,9 +97,10 @@ impl SpectralModule for PhaseSmearModule {
         // Phase 4.3b — bind the PLPV trajectory once. When this is `Some`, the
         // Pipeline's re-wrap stage afterwards recomputes
         //   bins[k] = polar(|bins[k]|, principal_arg(unwrapped[k]))
-        // so on that path we MUST NOT write bins[k] (it would be discarded);
-        // instead we mutate the unwrapped trajectory directly. When `None`, we
-        // fall through to the legacy wrapped-phase + complex-space mix.
+        // so on that path we must not write phase into bins[k] (it would be
+        // discarded): the phase goes onto the unwrapped trajectory and bins[k]'s
+        // magnitude carries the make-up. When `None`, we fall through to the
+        // legacy wrapped-phase + complex-space mix.
         // LLVM hoists the per-iteration `match` into a single ptr-or-null check.
         let plpv = if self.plpv_enabled { ctx.unwrapped_phase } else { None };
 
@@ -156,7 +159,13 @@ impl SpectralModule for PhaseSmearModule {
                     let (mag, phase) = (dry.norm(), dry.arg());
                     let wet = Complex::from_polar(mag, phase + rand_phase);
                     let c = coherent_share(scale);
-                    let makeup = smear_makeup(1.0 - mix + mix * c, mix * mix * (1.0 - c * c));
+                    // With only this module's toggle off, the pipeline's re-wrap still runs
+                    // and replaces the phase written here: there is no smear to make up for.
+                    let makeup = if ctx.unwrapped_phase.is_some() {
+                        1.0
+                    } else {
+                        smear_makeup(1.0 - mix + mix * c, mix * mix * (1.0 - c * c))
+                    };
                     bins[k] = Complex::new(
                         dry.re * (1.0 - mix) + wet.re * mix,
                         dry.im * (1.0 - mix) + wet.im * mix,

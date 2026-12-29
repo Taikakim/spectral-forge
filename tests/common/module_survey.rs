@@ -134,11 +134,16 @@ fn run(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, cur
 /// `run`, with the reference being the same module and mode with `reference` curves instead of an
 /// empty slot (so `change` is how far `curves` moved the output from `reference`'s).
 fn run_vs(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), sc: bool, fft: usize, curves: Curves, input_gain: f32, reference: Option<Curves>) -> (f32, f32, bool) {
-    let mut wet = make_rig(ty, set_mode, fft, curves);
-    let mut dry = match reference {
+    let wet = make_rig(ty, set_mode, fft, curves);
+    let dry = match reference {
         Some(r) => make_rig(ty, set_mode, fft, r),
         None => make_rig(T::Empty, &|_| {}, fft, Curves::Defaults),
     };
+    run_rigs(wet, dry, sc, input_gain)
+}
+
+/// The measurement loop of `run_vs` on two prepared rigs.
+fn run_rigs(mut wet: Rig, mut dry: Rig, sc: bool, input_gain: f32) -> (f32, f32, bool) {
     let (mut e_ref, mut e_diff, mut e_wet) = (0.0f64, 0.0f64, 0.0f64);
     let mut finite = true;
     for b in 0..BLOCKS {
@@ -286,6 +291,16 @@ pub fn measure_channels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), link: St
         }
     }
     [0, 1].map(|ch| (10.0 * (ew[ch].max(1e-30) / er[ch].max(1e-30)).log10()) as f32)
+}
+
+/// (change dB, level dB) like `measure_with_curve` without a sidechain, with `tweak` applied to
+/// the module rig's params (for settings `set_mode` cannot reach, such as a non-default bool).
+pub fn measure_with_params(ty: T, tweak: &dyn Fn(&mut SpectralForgeParams), curve: usize, gain: f32, fft: usize) -> (f32, f32) {
+    let mut wet = make_rig(ty, &|_| {}, fft, Curves::DefaultsWith(curve, gain));
+    tweak(&mut wet.params);
+    let dry = make_rig(T::Empty, &|_| {}, fft, Curves::Defaults);
+    let (change, level, _) = run_rigs(wet, dry, false, 1.0);
+    (change, level)
 }
 
 /// Every curve of slot 0 flat at `gain`: (all output finite, level dB against the empty slot).

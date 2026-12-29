@@ -144,9 +144,11 @@ impl SpectralModule for FreezeModule {
         // Full phase-portamento can land in a later phase if needed.
         let plpv = if plpv_enabled { ctx.unwrapped_phase } else { None };
 
-        // The first capture waits until the analysis window is full of signal: the first hops after
-        // a reset are mostly zeros, and a bin that never crosses the threshold holds its first
-        // capture for good (which cost up to 11 dB at large FFT sizes). Until then the input passes.
+        // The first capture waits for OVERLAP hops with signal: the first hops after a reset are
+        // mostly zeros, and a bin that never crosses the threshold holds its first capture for
+        // good (which cost up to 11 dB at large FFT sizes). The first of those hops may hold only
+        // a tail, so the window is at least about 3/4 full. Waiting one hop more captured a
+        // louder frame and broke the level rule (+4.2 dB at FFT 2048). Until then the input passes.
         if !ch.freeze_captured {
             let floor = CAPTURE_FLOOR_AMP * ctx.fft_size as f32 / 4.0;
             let has_signal = bins.iter().any(|b| b.norm_sqr() > floor * floor);

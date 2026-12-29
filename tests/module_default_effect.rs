@@ -544,7 +544,9 @@ fn freeze_level_holds_across_fft_sizes_and_input_levels() {
 
 /// PhaseSmear keeps the level at every amount: randomising phases decorrelates the overlapping
 /// frames (-6 dB at full randomisation) and the module makes that up. Both phase paths: the
-/// unwrapped trajectory (PLPV, default) and the wrapped-phase fallback.
+/// unwrapped trajectory (PLPV, default) and the wrapped-phase one (global PLPV off). With only
+/// the module's own toggle off, the pipeline's re-wrap discards the random phases, so nothing
+/// may be made up there.
 #[test]
 fn phase_smear_level_holds_at_every_amount() {
     big_stack(|| {
@@ -552,6 +554,10 @@ fn phase_smear_level_holds_at_every_amount() {
         use spectral_forge::params::SpectralForgeParams;
         let plpv_on: fn(&SpectralForgeParams) = |_| {};
         // The only way to set a bool param without a host is to build it with the value.
+        let plpv_off: fn(&mut SpectralForgeParams) =
+            |p| p.plpv_enable = BoolParam::new("PLPV Enable", false);
+        let toggle_off: fn(&mut SpectralForgeParams) =
+            |p| p.plpv_phase_smear_enable = BoolParam::new("PhaseSmear PLPV", false);
         let mut fails = Vec::new();
         for amount in [0.0f32, 0.25, 0.5, 1.0, 2.0] {
             // Curve 0 is Amount, curve 2 is Mix.
@@ -559,6 +565,12 @@ fn phase_smear_level_holds_at_every_amount() {
                 let (_, level) = measure_with_curve(T::PhaseSmear, &plpv_on, curve, amount, DEFAULT_FFT);
                 eprintln!("PhaseSmear curve {curve} = {amount}: level {level:.1}");
                 if !(level.abs() <= 1.5) { fails.push(format!("curve {curve} = {amount}: level {level:.1} dB")); }
+                let (_, level) = measure_with_params(T::PhaseSmear, &plpv_off, curve, amount, DEFAULT_FFT);
+                eprintln!("PhaseSmear wrapped-phase path, curve {curve} = {amount}: level {level:.1}");
+                if !(level.abs() <= 1.5) { fails.push(format!("wrapped-phase path, curve {curve} = {amount}: level {level:.1} dB")); }
+                let (_, level) = measure_with_params(T::PhaseSmear, &toggle_off, curve, amount, DEFAULT_FFT);
+                eprintln!("PhaseSmear toggle off, curve {curve} = {amount}: level {level:.1}");
+                if !(level >= LEVEL_MIN_DB && level <= 1.5) { fails.push(format!("toggle off, curve {curve} = {amount}: level {level:.1} dB")); }
             }
         }
         for fft in [512usize, 8192] {

@@ -1111,3 +1111,31 @@ fn modulate_bin_swapper_reach_is_the_same_distance_at_every_fft_size() {
         assert!(bins[100 - offset].norm() > 1.9, "FFT {fft}: bin {} should hold the spike", 100 - offset);
     }
 }
+
+/// At 192 kHz with FFT 512 a bin is 375 Hz wide, more than the reach: the partner is still one bin
+/// away, not the bin itself (which made the mode do nothing). Reach 0 stays a no-op.
+#[test]
+fn modulate_bin_swapper_reaches_at_least_one_bin() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::modulate::{ModulateModule, ModulateMode};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    for (reach, lands_at) in [(1.0f32, 99usize), (0.0, 100)] {
+        let mut module = ModulateModule::new();
+        module.reset(192_000.0, 512);
+        module.set_mode(ModulateMode::BinSwapper);
+        let num_bins = 257;
+        let mut bins = vec![Complex::new(0.0f32, 0.0); num_bins];
+        bins[100] = Complex::new(2.0, 0.0);
+        let full = vec![2.0_f32; num_bins];
+        let reach_c = vec![reach; num_bins];
+        let zeros = vec![0.0_f32; num_bins];
+        let curves: Vec<&[f32]> = vec![&full, &reach_c, &zeros, &zeros, &zeros, &full];
+        let mut supp = vec![0.0_f32; num_bins];
+        let ctx = ModuleContext::new(192_000.0, 512, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
+        module.process(0, StereoLink::Linked, FxChannelTarget::All,
+                       &mut bins, None, &curves, &mut supp, None, &ctx);
+        assert!(bins[lands_at].norm() > 1.9, "reach {reach}: bin {lands_at} should hold the spike");
+    }
+}
