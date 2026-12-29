@@ -256,7 +256,7 @@ GUI curve editor → compute_curve_response() → curve_tx[slot][curve] (triple_
 ## Real-time safety rules (NEVER break these)
 
 - **No allocation on the audio thread.** `Vec::clone()`, `Vec::new()`, `collect()` are all forbidden inside `Pipeline::process()`, `FxMatrix::process_hop()`, and any `SpectralModule::process()`. Use pre-allocated buffers.
-- **No locking on the audio thread.** Use `try_lock()` only in the GUI thread. Audio reads curves via lock-free triple-buffer (`curve_rx[s][c].read()`). `slot_curve_meta`, `slot_targets`, `slot_sidechain`, `route_matrix`, and `slot_gain_mode` use `try_lock()` with a fallback so they never block.
+- **No locking on the audio thread.** Use `try_lock()` only in the GUI thread. Audio reads curves via lock-free triple-buffer (`curve_rx[s][c].read()`). `slot_curve_meta`, `slot_targets`, `route_matrix`, and `slot_gain_mode` use `try_lock()` with a fallback so they never block.
 - **No I/O on the audio thread.** No file access, no `println!`.
 - `assert_process_allocs` feature is enabled in Cargo.toml — it will abort if the audio thread allocates.
 - The `guard::flush_denormals()` call at the top of `process()` sets FTZ+DAZ CPU flags each block to prevent denormal slowdowns.
