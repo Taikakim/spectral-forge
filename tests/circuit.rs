@@ -998,3 +998,39 @@ fn circuit_saturators_do_not_pump_the_background_on_a_kick() {
         assert!(diff.abs() <= 3.0, "{:?}: kicks move the background by {:.1} dB", mode, diff);
     }
 }
+
+/// One hop of silence-or-quiet must not move the make-up gain, at any FFT size: the gap hold is
+/// 40 ms but at least one hop (at FFT 8192 a hop is 42.7 ms).
+#[cfg(feature = "probe")]
+#[test]
+fn circuit_makeup_gain_holds_through_a_one_hop_gap_at_every_fft_size() {
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::circuit::{CircuitMode, CircuitModule};
+    use spectral_forge::dsp::modules::SpectralModule;
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    for fft in [1024usize, 2048, 4096, 8192, 16384] {
+        let num_bins = fft / 2 + 1;
+        let unit = 0.01 * fft as f32 / 4.0;
+        let mut module = CircuitModule::new();
+        module.reset(48_000.0, fft);
+        module.set_mode(CircuitMode::TransformerSaturation);
+        let one = vec![1.0_f32; num_bins];
+        let spread = vec![0.0_f32; num_bins];
+        let mix = vec![2.0_f32; num_bins];
+        let curves: Vec<&[f32]> = vec![&one, &one, &spread, &one, &mix];
+        let mut supp = vec![0.0_f32; num_bins];
+        let ctx = ModuleContext::new(48_000.0, fft, num_bins, 10.0, 100.0, 1.0, 0.5, false, false);
+        let mut hop = |level: f32| {
+            let mut bins = vec![Complex::new(0.0, 0.0); num_bins];
+            for k in (20..200).step_by(20) { bins[k] = Complex::new(level * unit, 0.0); }
+            module.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut supp, None, &ctx);
+            module.probe_state(0).makeup_gain
+        };
+        let mut loud = 1.0;
+        for _ in 0..100 { loud = hop(20.0); }
+        assert!(loud > 1.1, "FFT {fft}: the loud passage needs make-up, got {loud}");
+        let gap = hop(0.1); // 46 dB under: a gap
+        assert!((gap - loud).abs() < 1e-4, "FFT {fft}: gain moved in a one-hop gap: {loud} -> {gap}");
+    }
+}

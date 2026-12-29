@@ -205,13 +205,18 @@ pub fn measure_scaled_sc(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), input_d
 /// loud passage), and over the last 100 blocks of the quiet run (settled). Per-block dB, so a short
 /// overshoot counts by its duration, not by its energy.
 pub fn measure_step(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, lo_db: f32) -> (f32, f32) {
+    measure_step_at(ty, set_mode, hi_db, lo_db, DEFAULT_FFT)
+}
+
+/// `measure_step` at FFT size `fft`.
+pub fn measure_step_at(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, lo_db: f32, fft: usize) -> (f32, f32) {
     const HI: usize = 94;       // 1 s
     const LO: usize = 420;      // 4.5 s
     const EARLY: usize = 28;    // 0.3 s
-    const LATENCY: usize = DEFAULT_FFT / BLOCK + 1;
+    let latency: usize = fft / BLOCK + 1;
     const SETTLED: usize = 100;
-    let mut wet = make_rig(ty, set_mode, DEFAULT_FFT, Curves::Defaults);
-    let mut dry = make_rig(T::Empty, &|_| {}, DEFAULT_FFT, Curves::Defaults);
+    let mut wet = make_rig(ty, set_mode, fft, Curves::Defaults);
+    let mut dry = make_rig(T::Empty, &|_| {}, fft, Curves::Defaults);
     let (mut sum_e, mut n_e, mut sum_s, mut n_s) = (0.0f64, 0usize, 0.0f64, 0usize);
     for b in 0..HI + LO {
         let g = 10f32.powf(if b < HI { hi_db } else { lo_db } / 20.0);
@@ -221,7 +226,7 @@ pub fn measure_step(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, 
         let mut c = x;
         process_block(&mut wet, &mut a, None);
         process_block(&mut dry, &mut c, None);
-        let early = b >= HI + LATENCY && b < HI + LATENCY + EARLY;
+        let early = b >= HI + latency && b < HI + latency + EARLY;
         let settled = b >= HI + LO - SETTLED;
         if early || settled {
             let (mut ew, mut er) = (0.0f64, 0.0f64);
@@ -243,8 +248,13 @@ pub fn measure_step(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), hi_db: f32, 
 /// FFT `DEFAULT_FFT`. For tests that shape the input over time (gaps, steps, silence). The output
 /// lags the input by `DEFAULT_FFT` samples.
 pub fn block_levels(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), blocks: usize, gain: &dyn Fn(usize) -> f32) -> Vec<f32> {
-    let mut wet = make_rig(ty, set_mode, DEFAULT_FFT, Curves::Defaults);
-    let mut dry = make_rig(T::Empty, &|_| {}, DEFAULT_FFT, Curves::Defaults);
+    block_levels_at(ty, set_mode, blocks, gain, DEFAULT_FFT)
+}
+
+/// `block_levels` at FFT size `fft` (the output then lags by `fft` samples).
+pub fn block_levels_at(ty: T, set_mode: &dyn Fn(&SpectralForgeParams), blocks: usize, gain: &dyn Fn(usize) -> f32, fft: usize) -> Vec<f32> {
+    let mut wet = make_rig(ty, set_mode, fft, Curves::Defaults);
+    let mut dry = make_rig(T::Empty, &|_| {}, fft, Curves::Defaults);
     let mut out = Vec::with_capacity(blocks);
     for b in 0..blocks {
         let mut x = rich(b * BLOCK, BLOCK, 1);

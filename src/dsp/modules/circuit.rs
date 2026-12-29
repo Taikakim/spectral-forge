@@ -100,7 +100,7 @@ const GAP_DB: f32 = 20.0;
 /// How long a gap holds the gain (s). A gap shorter than this (a staccato rest, a drum hit's
 /// decay between notes) keeps the gain, so the next note starts at its gain; a lasting drop (a
 /// breakdown, a fade, a reverb tail) is released after it, and the gain falls to the quiet
-/// frames' need.
+/// frames' need. Never shorter than one hop.
 const GAP_HOLD_S: f32 = 0.04;
 /// Time constants (s) of the running level.
 const REF_RISE_S: f32 = 0.1;
@@ -151,7 +151,8 @@ fn smoothed_makeup(st: &mut Makeup, e_in: f32, e_out: f32, hop_dt: f32) -> f32 {
         st.ref_db += (level_db - st.ref_db) * hop_alpha(hop_dt, tau);
     }
 
-    if !gap || st.gap_s > GAP_HOLD_S {
+    // The hold is at least one hop: at FFT 8192 and up a hop is longer than GAP_HOLD_S.
+    if !gap || st.gap_s > GAP_HOLD_S.max(hop_dt) {
         if silent {
             if st.gain.warm {
                 st.gain.db += (0.0 - st.gain.db) * hop_alpha(hop_dt, SILENT_RELAX_S);
