@@ -181,3 +181,52 @@ fn thermal_heat_after_a_silent_intro_stays_in_the_calibrated_range() {
     assert!(hottest > 0.5, "nothing heated: {hottest}");
     assert!(hottest < 4.5, "heat pinned near the ceiling after a silent intro: {hottest}");
 }
+
+/// Runs one hop on every module and checks the first against the second: level within -6..+3 dB
+/// and, since both start the target mode from empty state, no residual beyond -40 dB.
+fn assert_matches_fresh(switched: &mut KineticsModule, fresh: &mut KineticsModule, input: &[Complex<f32>]) {
+    for hop in 0..12 {
+        let mut a = input.to_vec();
+        let mut b = input.to_vec();
+        run(switched, &mut a, None, None);
+        run(fresh, &mut b, None, None);
+        let level = 10.0 * (energy(&a) / energy(&b)).log10();
+        let diff: f32 = a.iter().zip(&b).map(|(x, y)| (x - y).norm_sqr()).sum();
+        let residual = 10.0 * (diff.max(1e-30) / energy(&b)).log10();
+        assert!((-6.0..=3.0).contains(&level), "hop {hop}: level {level:.1} dB vs fresh");
+        assert!(residual < -40.0, "hop {hop}: residual {residual:.1} dB vs fresh");
+    }
+}
+
+#[test]
+fn mode_change_from_hooke_to_gravity_well_starts_from_empty_state() {
+    // Orbital Phase keeps no integrator state, so `fresh` has settled curves and empty state.
+    let mut switched = module(KineticsMode::Hooke);
+    let mut fresh = module(KineticsMode::OrbitalPhase);
+    for _ in 0..100 {
+        run(&mut switched, &mut comb(), None, None);
+        run(&mut fresh, &mut comb(), None, None);
+    }
+    switched.set_mode(KineticsMode::GravityWell);
+    fresh.set_mode(KineticsMode::GravityWell);
+    assert_matches_fresh(&mut switched, &mut fresh, &comb());
+}
+
+#[test]
+fn inertial_mass_round_trip_does_not_replay_the_loud_passage() {
+    let quiet: Vec<Complex<f32>> = comb().iter().map(|c| c * 0.01).collect();
+    let mut switched = module(KineticsMode::InertialMass);
+    let mut fresh = module(KineticsMode::OrbitalPhase);
+    for _ in 0..100 {
+        run(&mut switched, &mut comb(), None, None);
+        run(&mut fresh, &mut comb(), None, None);
+    }
+    switched.set_mode(KineticsMode::OrbitalPhase);
+    for _ in 0..10 {
+        run(&mut switched, &mut quiet.clone(), None, None);
+        run(&mut fresh, &mut quiet.clone(), None, None);
+    }
+    switched.set_mode(KineticsMode::InertialMass);
+    fresh.set_mode(KineticsMode::InertialMass);
+    assert_matches_fresh(&mut switched, &mut fresh, &quiet);
+}

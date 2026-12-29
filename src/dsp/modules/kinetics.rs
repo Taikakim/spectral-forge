@@ -181,7 +181,8 @@ const THERMAL_COOL_RATE_SCALE: f32 = 2.0;
 /// `heat_in = HEATING * (mag / loudest)^2 * THERMAL_HEAT_RATE * dt`. At Cooling 100 % the loudest
 /// bin settles at `THERMAL_HEAT_RATE / THERMAL_COOL_RATE_SCALE` = 3.
 const THERMAL_HEAT_RATE: f32 = 6.0;
-/// Smallest "loudest bin" magnitude heat is normalised by (about -80 dBFS at FFT 2048).
+/// Smallest "loudest bin" magnitude heat is normalised by (about -114 dBFS at FFT 2048, where a
+/// full-scale sine peaks at magnitude 512).
 const THERMAL_LOUDEST_FLOOR: f32 = 1e-3;
 /// Maximum temperature per bin. Prevents unbounded accumulation on loud sustained signals.
 const THERMAL_TEMP_CEILING: f32 = 10.0;
@@ -451,7 +452,23 @@ impl KineticsModule {
         }
     }
 
-    pub fn set_mode(&mut self, mode: KineticsMode) { self.mode = mode; }
+    /// Called every block. On an actual change the per-mode state is zeroed (fills only, no
+    /// allocation): each kernel reads it in its own units, so another mode's leftovers would burst.
+    pub fn set_mode(&mut self, mode: KineticsMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        for ch in 0..2 {
+            self.displacement[ch].fill(0.0);
+            self.velocity[ch].fill(0.0);
+            self.prev_phase[ch].fill(0.0);
+            self.mag_smooth[ch].fill(0.0);
+            self.temperature_local[ch].fill(0.0);
+            self.prev_kepe[ch].fill(0.0);
+            self.kepe_rose_last_hop[ch].fill(false);
+        }
+    }
     pub fn set_well_source(&mut self, src: WellSource) { self.well_source = src; }
     pub fn set_mass_source(&mut self, src: MassSource) { self.mass_source = src; }
 }
