@@ -489,7 +489,7 @@ module's generic slot name (Harmony › Chordification: AMOUNT → "Pull Strengt
 | Depth | how strongly the effect is applied (generic, when nothing more specific fits) |
 | Strength | force of a pull, push or spring |
 | Drive | input level into a saturator or clipper |
-| Reach | how far, in bins, energy moves, swaps or leaks |
+| Reach | how far energy moves, swaps or leaks. Bin Swapper's Reach is a distance in Hz, the same at every FFT size |
 | Width | width of a notch, well or window |
 | Decay | fall-off between successive generated partials |
 | Release | recovery time |

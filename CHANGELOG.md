@@ -10,6 +10,51 @@ prerelease cycle, not strict SemVer).
 
 ## [Unreleased] — 2026-12-22
 
+### Audible defaults — 2026-12-29
+
+Every mode now does something audible at the curves a freshly assigned slot loads with, on a rich
+signal, and none silences or blows up the signal. Gain, Mid/Side and T/S Split stay neutral at
+their defaults; Dynamics is unchanged.
+
+**Saved projects that use these modes will sound different.** The lines below say what 100 % now
+does. Curves already stored in a saved slot are kept as they were.
+
+- **Kinetics:** every mode audible. Hooke no longer runs to its cap (+26 dB at defaults). Orbital
+  Phase, Ferromagnetism, Thermal Expansion and Tuning Fork now act; they did nothing in the plugin
+  with PLPV on (the default).
+- **Circuit:** every mode audible. Vactrol is no longer silent. Transformer Saturation and Bias
+  Fuzz keep their level. BBD Bins no longer hisses on silence. Power Sag and Component Drift act.
+- **Life:** every mode audible. Stiction no longer goes silent (Friction 100 % halves stuck bins;
+  200 % silences them). Archimedes ducks on loud material. Non-Newtonian, Brownian, Surface
+  Tension, Capillary and Yield are recalibrated.
+- **Modulate:** every mode audible. Phase Phaser, Gravity Phaser, PLL Tear and RM/FM Matrix now
+  move the phase trajectory. Ground Loop is a real hum that follows the programme level. FM Network
+  and Diode RM no longer depend on FFT size.
+- **Future:** Print-Through adds its delayed leak to the dry signal (was about -36 dB) and holds a
+  sustained tone to +3 dB. Geometry: Chladni follows frequency; Helmholtz traps are about an octave
+  wide. Punch Direct (with a sidechain) carves 30 % at each peak at 100 %; 200 % mutes.
+- **Harmony:** Formant Rotation, Lifter and Companding audible. Formant Rotation's Shift Ratio:
+  75 % is no shift, 100 % is a major third up, 200 % is 2.0x.
+- **Contrast:** every mode audible. A new Contrast slot loads Ratio at about 2:1. Tilt no longer
+  boosts the energy-carrying bins to match level.
+- **Past:** every mode audible. Age/Delay at 100 % reaches the oldest frame. Convolution takes the
+  geometric mean of now and delayed (capped at +6 dB) with a continuous phase. Smear keeps each
+  bin's own phase. A new Past slot loads Threshold at about -60 dBFS.
+- **Freeze:** state is per channel in stereo. The first capture waits for a full window of signal.
+  A new Freeze slot loads Threshold at about -60 dBFS.
+- **Phase Smear:** static make-up gain, so it is up to +6 dB louder than before (overlap-add loss).
+- **Routing matrix:** back sends (a cell feeding an earlier slot) are now silent, as the grid's help
+  always said. They used to feed back and could run away.
+- **Bin Swapper:** Reach is a distance in Hz (about 117 Hz at 100 %), the same at every FFT size.
+  Before it was in bins, so it sounded different away from FFT 2048.
+- The new default curve shapes (Contrast Ratio, Past Threshold, Freeze Threshold) apply only to
+  freshly assigned slots.
+
+### Fixed
+
+- Sidechain: frames stay in step with the main STFT at any host buffer size and whenever the aux
+  input starts. "Sidechain active" no longer flickers.
+
 ### Harmony — pitch source hub
 
 - **Pitch source** per Harmony slot (Chordification only): Spectrum (default), Notes,

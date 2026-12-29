@@ -118,6 +118,8 @@ src/
   dsp/
     pipeline.rs       — Pipeline: variable-FFT STFT overlap-add, M/S encode, 4-aux sidechain
                         STFT, slot curve application, delta monitor, FxMatrix call
+    sc_stft.rs        — ScStft: sidechain framer, same hop timing as the main StftHelper;
+                        advances on silence while the aux is absent
     fx_matrix.rs      — FxMatrix: RouteMatrix-driven slot dispatch and inter-slot mixing
     guard.rs          — flush_denormals(), sanitize() (clamp NaN/Inf before FFT)
     partial_tracker/  — causal sinusoidal partial tracker (lazy, gated per block)

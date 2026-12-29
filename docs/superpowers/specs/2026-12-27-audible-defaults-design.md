@@ -1,4 +1,4 @@
-> **Status (2026-12-27): APPROVED — not started.** Approved by Kim 2026-12-27 in conversation
+> **Status (2026-12-29): IMPLEMENTED** (deviations in "As built" at the end; Bitwig check pending: `docs/superpowers/2026-12-27-audible-defaults-bitwig-checklist.md`). Approved by Kim 2026-12-27 in conversation
 > ("1 ok, 2 yes, 3 yes"). Plan: `docs/superpowers/plans/2026-12-27-audible-defaults.md`.
 
 # Audible defaults for every module mode — design
@@ -61,3 +61,38 @@ Exemptions from the audibility rule (the level and extreme rules still apply):
   setting". Per-mode help states what 100 % does.
 - Gain › Add with a sidechain (+18 dB) is outside this work (Gain is exempt and adds the sidechain
   by design); listed for Kim.
+
+## As built (2026-12-29)
+
+Commits run from `d2c74c4` to `703b5eb` (`git log --oneline 29d0cb2..HEAD`). Per-task numbers are in
+`.superpowers/sdd/2026-12-27-audible-defaults/` (local scratch, not in git).
+
+Deviations and additions:
+
+- **Per-mode recalibrations went further than the failing list in places.** Life Yield was retuned
+  for margin (its level sat on the -6 limit at FFT 8192 and at +10 dB). Circuit's make-up gain
+  falls fast and rises slowly in the dB domain, and holds through short gaps. A fast rise pumped the
+  background on every kick. Harmony Formant Rotation and Lifter moved their
+  neutral point: Shift Ratio, Envelope Gain and Pitch Gain are identity at 75 %, so the 100 % natural
+  line in Harmony's curve 4 no longer marks identity. Punch Direct's depth is 0..0.3 over Carve Depth
+  gain 0..1, and 0.3..1.0 over 1..2.
+- **New default curve shapes** (Contrast Ratio about 2:1, Past Threshold and Freeze Threshold about
+  -60 dBFS) apply only to freshly assigned slots. Saved slots keep their stored nodes.
+- **Phase fixes.** With PLPV on, the phase rotations of Kinetics (Orbital,
+  Ferromagnetism, Thermal, Tuning Fork) and Modulate (Phase Phaser, Gravity Phaser, PLL Tear, RM/FM)
+  were discarded by the pipeline. They now act on the unwrapped trajectory, and their accumulators
+  are wrapped each hop (`specs/2026-05-06-phase-handling.md` §7).
+- **Task 9 triage (not in the original plan):** Freeze state per channel, first capture after a
+  full window of signal; Phase Smear static make-up gain (up to +6 dB); Bin Swapper Reach in Hz; back
+  sends forward-only. The matrix help says back sends are silent; the engine had let them feed back
+  and grow.
+- **Sidechain sync (Kim's report, not in the plan):** `src/dsp/sc_stft.rs` keeps sidechain frames in
+  step with the main STFT at any buffer size and while the aux starts; "sidechain active" no longer
+  flickers. Tests in `tests/sidechain_sync.rs`.
+- **Harness additions:** the survey rig resets parameter smoothers as a host does; level is checked
+  at FFT 512 and the flat-curve extremes run with a sidechain too.
+- **Not checked by the harness:** Rhythm (needs the transport). Covered by the Bitwig checklist.
+- **Left as is:** the 10 `--features probe` failures in `tests/calibration_roundtrip.rs` (stale
+  expectations; they failed before this work). The PhaseSmear PLPV toggle has no audible effect while
+  global PLPV is on (pre-existing; a pipeline decision is open). Gain › Add with a sidechain (listed
+  above) is unchanged.

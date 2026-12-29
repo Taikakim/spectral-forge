@@ -188,7 +188,7 @@ in real audio.
 |---|---|---|
 | Freeze | reference, blends frozen vs live | Yes (since 2026-05-06) — complex blend |
 | PhaseSmear | reference, adds randomised offset in-place | N/A — no own accumulator |
-| Modulate | source for `unwrap_local` (or computes locally if `None`) | Yes when accumulating per-hop |
+| Modulate | Phase Phaser, Gravity Phaser, PLL Tear and RM/FM add their rotation on the unwrapped trajectory (`apply_gain`, `rotate_blend`; Ground Loop and FM Network use `bin_on_trajectory` / `add_tone`); with PLPV on they do not write phase into `bins` (without PLPV the bin is multiplied by the complex gain). Source for `unwrap_local` when `None` | Yes — every own accumulator wrapped to (-π, π] each hop |
 | Harmony › Chordification, By note | writes: each moved bin's phase is set to `bins[k].arg()` (the harmonics rotated by `wrap(h·θ)`); per-note accumulator θ | Yes — `principal_arg` after each update |
 
 When adding a new module that consumes phase: read this section and §3

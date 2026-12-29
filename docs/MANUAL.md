@@ -349,6 +349,17 @@ Nothing is routed to Master unless explicitly connected. If no sends reach slot 
 | Harmony           | Pitch / harmonic restructuring (see Harmony › Chordification) |
 | Master            | Terminal output slot (slot 8, always present)             |
 
+### Defaults
+
+Every mode does something audible as it loads, at the curve settings a new slot starts with, and
+none silences or blows up the signal.
+
+- Gain, Mid/Side and T/S Split stay neutral at their defaults. Their effect comes from the curves
+  you draw.
+- Sidechain modes need a sidechain input. Without one, Punch (Direct and Inverse) and Modulate's
+  RM/FM Matrix and Diode RM are not expected to change the signal.
+- Rhythm (Euclidean, Arpeggiator, Phase Reset) needs the host transport running.
+
 ### Harmony › Chordification
 
 Chordification snaps energy toward the chord. Open the slot's Harmony popup (the Mode button) to
