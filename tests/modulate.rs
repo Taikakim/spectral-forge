@@ -1139,3 +1139,39 @@ fn modulate_bin_swapper_reaches_at_least_one_bin() {
         assert!(bins[lands_at].norm() > 1.9, "reach {reach}: bin {lands_at} should hold the spike");
     }
 }
+
+/// FM Network's amplitude modulation is magnitude only. With PLPV the trajectory phase differs from
+/// the bin's analysis phase; a complex blend of the two at partial Mix would dip (to zero when they
+/// are opposed).
+#[test]
+fn modulate_fm_network_partial_mix_keeps_the_carrier_magnitude() {
+    use std::cell::Cell;
+    use num_complex::Complex;
+    use spectral_forge::dsp::modules::modulate::{ModulateMode, ModulateModule};
+    use spectral_forge::dsp::modules::{ModuleContext, SpectralModule};
+    use spectral_forge::params::{FxChannelTarget, StereoLink};
+
+    let n = 1025;
+    let mut m = ModulateModule::new();
+    m.reset(48_000.0, 2048);
+    m.set_mode(ModulateMode::FmNetwork);
+    let mut bins: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); n];
+    bins[100] = Complex::new(1.0, 0.0);
+    bins[50] = Complex::new(0.5, 0.0);
+    let if_buf: Vec<f32> = (0..n).map(|k| (k as f32) * 48_000.0 / 2048.0).collect();
+    let if_static: &'static [f32] = Box::leak(if_buf.into_boxed_slice());
+    let one = vec![1.0_f32; n];
+    let zero = vec![0.0_f32; n]; // depth 0: amplitude factor 1, no sidebands
+    let half = vec![0.5_f32; n];
+    let curves: Vec<&[f32]> = vec![&one, &one, &one, &one, &zero, &half];
+    let mut sup = vec![0.0_f32; n];
+    let mut ctx = ModuleContext::new(48_000.0, 2048, n, 10.0, 100.0, 1.0, 0.5, false, false);
+    ctx.instantaneous_freq = Some(if_static);
+    let cells: Vec<Cell<f32>> = (0..n).map(|_| Cell::new(std::f32::consts::PI)).collect();
+    ctx.unwrapped_phase = Some(&cells[..]);
+    m.process(0, StereoLink::Linked, FxChannelTarget::All, &mut bins, None, &curves, &mut sup, None, &ctx);
+
+    for (k, want) in [(100, 1.0_f32), (50, 0.5)] {
+        assert!((bins[k].norm() - want).abs() < 1e-3, "bin {k}: magnitude {} (want {want})", bins[k].norm());
+    }
+}

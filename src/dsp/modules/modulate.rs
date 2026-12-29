@@ -1079,9 +1079,9 @@ impl ModulateModule {
 
             // AM-modulate carrier amplitude by the modulator's relative level × depth.
             let am_factor = 1.0 + depth * rel * mod_phase.cos();
-            let new_carrier_mag = carrier.mag * am_factor.max(0.0);
-            let new_carrier = Complex::from_polar(new_carrier_mag, carrier_phase);
-            bins[carrier.bin] = bins[carrier.bin] * (1.0 - mix_v) + new_carrier * mix_v;
+            // Magnitude only: the trajectory phase can differ from the bin's, and a complex blend
+            // of the two would dip.
+            bins[carrier.bin] *= (1.0 - mix_v) + mix_v * am_factor.max(0.0);
 
             // Emit sidebands at carrier ± modulator frequencies.
             let upper_freq = carrier_freq + mod_freq;
