@@ -46,6 +46,7 @@ Numbered for cross-reference. Status: 🔴 critical · 🟠 important · 🟡 no
 | 16 | ✅ | Freeze PORTAMENTO range — D-1b (commit `4aa0600` + correction `dba2265`): mapping changed to `curve * 150 ms`, clamped to `1..750 ms` (1 ms floor per user request). | user msg |
 | 17 | ✅ | Virtual node range -2..+2 with red directional triangle indicator at rect edge when off-rect (commits `8801840`, `590d41c`). | user msg |
 | 18 | ✅ | Offset-aware drag — resolved structurally by virtual node range (#17); the wider underlying y space gives full drag headroom regardless of offset position. | user msg + screenshot |
+| 19 | 🟡 | Circuit gain timing at FFT 1024: Transformer Saturation (onset, step) and Bias Fuzz (step) overshoot up to 3.24 dB against the 3 dB limit; `gain_timing_tolerance_db` in tests/module_default_effect.rs allows 3.5 dB at that size only. Retune, then drop the exception. | audible-defaults final re-review 2026-12-29 |
 
 ## Sub-project decomposition
 
