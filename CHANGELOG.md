@@ -89,10 +89,13 @@ slot are kept as they were, so a saved slot takes the new meaning of each curve 
 - **Past:** every mode audible.
   - Granular: Blend 100 % = only the past frame. Age 100 % = the oldest frame in the history, so the
     output stays dry until the history has filled (about 4 s at defaults).
-  - Convolution: Depth 100 % = the geometric mean of now and past, at most +6 dB, with a continuous
-    phase.
+  - Convolution: Depth 100 % = the geometric mean of now and past, at most +6 dB. With PLPV on (the
+    default) Past changes magnitudes only; with PLPV off the added past phase is continuous.
+  - Smear keeps each bin's own phase (an empty bin borrows the louder neighbour's).
   - DecaySorter and Reverse: strong defaults; the sound changes a lot. Stretch is audible at defaults too.
   - A new Past slot loads Threshold at about -60 dBFS.
+- **Life:** Brownian has a small positive energy bias (about +0.3 to +0.5 dB per slot, which adds up
+  in a chain).
 - **Freeze:** state is per channel in stereo. The first capture waits until its window is at least
   about 3/4 full of signal. A new Freeze slot loads Threshold at about -60 dBFS.
 - **Phase Smear:** static make-up gain, so it is up to +6 dB louder than before (overlap-add loss).

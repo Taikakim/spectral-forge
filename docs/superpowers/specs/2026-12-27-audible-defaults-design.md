@@ -75,7 +75,7 @@ Deviations and additions:
   background on every kick. Harmony Formant Rotation and Lifter moved their
   neutral point: Shift Ratio (Formant Rotation curve 4), Envelope Gain (Lifter curve 3) and Pitch Gain
   (Lifter curve 4) are identity at 75 %, so the 100 % natural line on those curves no longer marks
-  identity. Open item: Lifter's gain range above 100 % (1.4 to 1.8) cannot be reached on the 0-100 %
+  identity. Open item: Lifter's Envelope Gain range above 100 % (1.4 to 1.8) cannot be reached on the 0-100 %
   display axis. Punch Direct's depth is 0..0.3 over Carve Depth
   gain 0..1, and 0.3..1.0 over 1..2.
 - **New default curve shapes** (Contrast Ratio about 2:1, Past Threshold and Freeze Threshold about

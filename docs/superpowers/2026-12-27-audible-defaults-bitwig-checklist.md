@@ -7,7 +7,7 @@ reading code, not by ear. The design is in `specs/2026-12-27-audible-defaults-de
 
 Build: a build from commit dc6e805 was installed 2026-12-29 03:30 at
 `~/.clap/spectral/dev/spectral_dev.clap`. A build older than 703b5eb will not pass items 11, 12,
-17-19 (they test the Freeze, Phase Smear, back-send and Bin Swapper fixes from that commit).
+17-19 (they test the Freeze, Phase Smear, back-send and Bin Swapper fixes from the commits up to 703b5eb).
 
 How to read it: each item is one action and one thing to listen or look for. If something sounds
 wrong, note the item number, the module and mode, the FFT size, the stereo mode and the buffer size,
@@ -33,7 +33,7 @@ mode names are the ones in the popup.
    colour by design. Power Sag sits about 3 dB down at the default. BBD Bins: with the loop
    stopped, the output should be silent (no hiss).
 3. **Life:** Viscosity, Surface Tension, Crystallization, Archimedes, Non-Newtonian, Stiction,
-   Yield, Capillary, Sandpaper, Brownian. Archimedes: listen for ducking on the loud parts.
+   Yield, Capillary, Sandpaper, Brownian. Archimedes: listen for ducking on the loud parts, and for zipper noise.
    Brownian: slight drift upward (about +0.3 dB per slot in a chain).
 4. **Modulate:** Phase Phaser, Bin Swapper, RM/FM Matrix, Diode RM, Ground Loop, Gravity Phaser,
    PLL Tear, FM Network. RM/FM Matrix and Diode RM need a sidechain: with none they pass through,

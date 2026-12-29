@@ -190,6 +190,11 @@ in real audio.
 | PhaseSmear | reference, adds randomised offset in-place | N/A — no own accumulator |
 | Modulate | Phase Phaser, Gravity Phaser, PLL Tear and RM/FM add their rotation to the unwrapped trajectory (`apply_gain`, `rotate_blend`). With PLPV on they do not write phase into `bins`; without PLPV the bin is multiplied by the complex gain. Ground Loop and FM Network form absolute sums: they set the sum's phase on the trajectory (`bin_on_trajectory`, `add_tone`). When `ctx.unwrapped_phase` is `None`, Modulate unwraps locally (`unwrap_local`). | Yes — every own accumulator wrapped to (-π, π] each hop |
 | Harmony › Chordification, By note | writes: each moved bin's phase is set to `bins[k].arg()` (the harmonics rotated by `wrap(h·θ)`); per-note accumulator θ | Yes — `principal_arg` after each update |
+| Kinetics › Orbital, Ferromagnetism, Tuning Fork | add a per-hop offset to the unwrapped trajectory (`rotate_bin`; without PLPV the bin is rotated). Ferromagnetism reads phases with `bin_phase` (the wrapped trajectory). DC, Nyquist and silent bins are left alone | Offsets: no own accumulator. Tuning Fork's carrier only drives `sin()` and stays within [-π, π) |
+| Kinetics › Thermal Expansion | adds its accumulated detune offset to the trajectory (`rotate_bin`) | Yes — the offset in `prev_phase` is `wrap_phase`d after each update |
+| Life › Brownian | adds a bounded per-hop offset (a mean-reverting walk, clamped to [-π, π]) to the trajectory; without PLPV the bin is rotated | N/A — no accumulator of signal phase |
+
+Past is magnitude-only under PLPV: it never writes the trajectory, and the re-wrap keeps its magnitudes.
 
 When adding a new module that consumes phase: read this section and §3
 first. If you maintain an accumulator, follow the wrapping rule.
